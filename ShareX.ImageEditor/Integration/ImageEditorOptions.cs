@@ -68,12 +68,15 @@ namespace ShareX.ImageEditor.Integration
         // Uses the smaller, denser toolbar layout of ShareX 21, like the compact region capture toolbar.
         public bool CompactToolbar { get; set; } = false;
         public bool ShowExitConfirmation { get; set; } = true;
+        public bool AutoSaveOnExit { get; set; } = false;
         public bool ZoomToFitOnOpen { get; set; } = false;
         public bool QuickCrop { get; set; } = true;
         // Like ShareX 21 and region capture: right-clicking a shape deletes it instead of opening the context menu.
         public bool RightClickDeletesShape { get; set; } = false;
         public bool AutoCloseEditorOnTask { get; set; } = false;
         public bool AutoCopyImageToClipboard { get; set; } = false;
+        public bool AutoCopyImageToClipboardOnExit { get; set; } = false;
+        public int RecentCaptureEditorWindowSeconds { get; set; } = 60;
         public bool ShowInsertImageDialog { get; set; } = true;
         public bool ShowNotifications { get; set; } = true;
         /// <summary>
