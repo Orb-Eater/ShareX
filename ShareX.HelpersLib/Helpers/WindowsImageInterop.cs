@@ -29,6 +29,7 @@ using System.ComponentModel;
 using System.Drawing;
 using System.Numerics;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 namespace ShareX.HelpersLib;
 
@@ -80,18 +81,86 @@ public static class WindowsImageInterop
         if (window == IntPtr.Zero) window = NativeMethods.GetDesktopWindow();
         IntPtr source = NativeMethods.GetWindowDC(window);
         if (source == IntPtr.Zero) throw new Win32Exception();
+        try { return CaptureFromDC(source, rectangle, drawCursor); }
+        finally { NativeMethods.ReleaseDC(window, source); }
+    }
+
+    // Keep the handles together if GDI refuses to destroy a capture DC during cleanup.
+    private sealed class PendingCaptureCleanup(IntPtr dc, IntPtr selectedBitmap)
+    {
+        ~PendingCaptureCleanup()
+        {
+            if (dc != IntPtr.Zero && NativeMethods.DeleteDC(dc)) dc = IntPtr.Zero;
+            if (dc != IntPtr.Zero || (selectedBitmap != IntPtr.Zero && !NativeMethods.DeleteObject(selectedBitmap)))
+                GC.ReRegisterForFinalize(this);
+        }
+    }
+
+    private static SKBitmap CaptureFromDC(IntPtr source, Rectangle rectangle, Action<IntPtr> drawCursor)
+    {
+        int rowBytes = checked(rectangle.Width * 4);
+        BITMAPINFOHEADER header = new(rectangle.Width, -rectangle.Height, 32)
+        {
+            biSize = 40,
+            biSizeImage = checked((uint)rowBytes * (uint)rectangle.Height)
+        };
+        IntPtr bitmap = IntPtr.Zero;
+        bool bitmapDetached = true;
+        // InstallPixels can invoke the release callback synchronously on failure.
+        void ReleaseBitmap()
+        {
+            IntPtr owned = Interlocked.Exchange(ref bitmap, IntPtr.Zero);
+            if (owned != IntPtr.Zero) NativeMethods.DeleteObject(owned);
+        }
+
         try
         {
-            // No background erase: BitBlt covers the whole surface, the DIB section starts zeroed and SetOpaque turns any gap black.
-            return DrawNative(rectangle.Size, null, dc =>
+            IntPtr pixels;
+            IntPtr dc = NativeMethods.CreateCompatibleDC(source);
+            if (dc == IntPtr.Zero) throw new Win32Exception();
+            IntPtr previous = IntPtr.Zero;
+            try
             {
+                bitmap = NativeMethods.CreateDIBSection(dc, ref header, 0, out pixels, IntPtr.Zero, 0);
+                if (bitmap == IntPtr.Zero || pixels == IntPtr.Zero) throw new Win32Exception();
+                previous = NativeMethods.SelectObject(dc, bitmap);
+                if (previous == IntPtr.Zero || previous == new IntPtr(-1)) throw new Win32Exception();
+                bitmapDetached = false;
                 if (!NativeMethods.BitBlt(dc, 0, 0, rectangle.Width, rectangle.Height, source,
                     rectangle.X, rectangle.Y, NativeRasterOperation.SourceCopy | NativeRasterOperation.CaptureBlt))
                     throw new Win32Exception();
                 drawCursor?.Invoke(dc);
-            });
+                if (!GdiFlush()) throw new InvalidOperationException("Unable to flush GDI capture operations.");
+                if (NativeMethods.SelectObject(dc, previous) != bitmap) throw new Win32Exception();
+                bitmapDetached = true;
+            }
+            finally
+            {
+                if (!bitmapDetached) bitmapDetached = NativeMethods.SelectObject(dc, previous) == bitmap;
+                if (!NativeMethods.DeleteDC(dc))
+                {
+                    _ = new PendingCaptureCleanup(dc, bitmapDetached ? IntPtr.Zero : bitmap);
+                    throw new InvalidOperationException("Unable to release the capture device context.");
+                }
+                bitmapDetached = true;
+            }
+
+            SKBitmap result = new();
+            try
+            {
+                SKImageInfo info = new(rectangle.Width, rectangle.Height, SKColorType.Bgra8888, SKAlphaType.Unpremul);
+                if (!result.InstallPixels(info, pixels, rowBytes, (_, _) => ReleaseBitmap()))
+                    throw new InvalidOperationException("Unable to access Windows image pixels.");
+                SetOpaque(result);
+                return result;
+            }
+            catch { result.Dispose(); throw; }
         }
-        finally { NativeMethods.ReleaseDC(window, source); }
+        catch
+        {
+            if (bitmapDetached) ReleaseBitmap();
+            throw;
+        }
     }
 
     private static unsafe SKBitmap DrawNative(Size size, SKColor? background, Action<IntPtr> draw, Action<SKCanvas> drawBackground = null)
