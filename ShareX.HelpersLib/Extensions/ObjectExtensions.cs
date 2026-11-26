@@ -26,6 +26,7 @@
 // Source: https://github.com/Burtsev-Alexey/net-object-deep-copy
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Reflection;
 
@@ -35,6 +36,13 @@ namespace ShareX.HelpersLib
     {
         private static readonly MethodInfo CloneMethod = typeof(object).GetMethod("MemberwiseClone", BindingFlags.NonPublic | BindingFlags.Instance);
 
+        private static readonly Func<object, object> Clone = CloneMethod.CreateDelegate<Func<object, object>>();
+        private static readonly ConcurrentDictionary<Type, FieldInfo[]> FieldsToCopy = new();
+
+        private static bool IsImmutable(Type type) => type.IsPrimitive() || type.IsEnum ||
+            type == typeof(decimal) || type == typeof(Guid) || type == typeof(DateTime) ||
+            type == typeof(DateTimeOffset) || type == typeof(TimeSpan);
+
         public static bool IsPrimitive(this Type type)
         {
             if (type == typeof(string)) return true;
@@ -43,52 +51,51 @@ namespace ShareX.HelpersLib
 
         public static object Copy(this object originalObject)
         {
-            return InternalCopy(originalObject, new Dictionary<object, object>(new ReferenceEqualityComparer()));
+            return InternalCopy(originalObject, new Dictionary<object, object>(System.Collections.Generic.ReferenceEqualityComparer.Instance));
         }
 
         private static object InternalCopy(object originalObject, IDictionary<object, object> visited)
         {
             if (originalObject == null) return null;
             Type typeToReflect = originalObject.GetType();
-            if (IsPrimitive(typeToReflect)) return originalObject;
-            if (visited.ContainsKey(originalObject)) return visited[originalObject];
+            if (IsImmutable(typeToReflect)) return originalObject;
+            if (visited.TryGetValue(originalObject, out object existing)) return existing;
             if (typeof(Delegate).IsAssignableFrom(typeToReflect)) return null;
-            object cloneObject = CloneMethod.Invoke(originalObject, null);
+            object cloneObject = Clone(originalObject);
             // Register before copying array elements so arrays that reference themselves don't recurse forever.
             visited.Add(originalObject, cloneObject);
             if (typeToReflect.IsArray)
             {
                 Type arrayType = typeToReflect.GetElementType();
-                if (IsPrimitive(arrayType) == false)
+                if (!IsImmutable(arrayType))
                 {
                     Array clonedArray = (Array)cloneObject;
                     clonedArray.ForEach((array, indices) => array.SetValue(InternalCopy(clonedArray.GetValue(indices), visited), indices));
                 }
             }
-            CopyFields(originalObject, visited, cloneObject, typeToReflect);
-            RecursiveCopyBaseTypePrivateFields(originalObject, visited, cloneObject, typeToReflect);
+            else
+            {
+                foreach (FieldInfo field in FieldsToCopy.GetOrAdd(typeToReflect, GetFieldsToCopy))
+                {
+                    object value = field.GetValue(originalObject);
+                    if (value != null) field.SetValue(cloneObject, InternalCopy(value, visited));
+                }
+            }
             return cloneObject;
         }
 
-        private static void RecursiveCopyBaseTypePrivateFields(object originalObject, IDictionary<object, object> visited, object cloneObject, Type typeToReflect)
+        private static FieldInfo[] GetFieldsToCopy(Type type)
         {
-            if (typeToReflect.BaseType != null)
+            List<FieldInfo> fields = new();
+            for (; type != null; type = type.BaseType)
             {
-                RecursiveCopyBaseTypePrivateFields(originalObject, visited, cloneObject, typeToReflect.BaseType);
-                CopyFields(originalObject, visited, cloneObject, typeToReflect.BaseType, BindingFlags.Instance | BindingFlags.NonPublic, info => info.IsPrivate);
+                foreach (FieldInfo field in type.GetFields(BindingFlags.Instance | BindingFlags.Public |
+                    BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+                {
+                    if (!IsImmutable(field.FieldType)) fields.Add(field);
+                }
             }
-        }
-
-        private static void CopyFields(object originalObject, IDictionary<object, object> visited, object cloneObject, Type typeToReflect, BindingFlags bindingFlags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.FlattenHierarchy, Func<FieldInfo, bool> filter = null)
-        {
-            foreach (FieldInfo fieldInfo in typeToReflect.GetFields(bindingFlags))
-            {
-                if (filter != null && filter(fieldInfo) == false) continue;
-                if (IsPrimitive(fieldInfo.FieldType)) continue;
-                object originalFieldValue = fieldInfo.GetValue(originalObject);
-                object clonedFieldValue = InternalCopy(originalFieldValue, visited);
-                fieldInfo.SetValue(cloneObject, clonedFieldValue);
-            }
+            return fields.ToArray();
         }
 
         public static T Copy<T>(this T original)

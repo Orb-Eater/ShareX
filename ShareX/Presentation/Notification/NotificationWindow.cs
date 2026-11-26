@@ -43,6 +43,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using DrawingBitmap = SkiaSharp.SKBitmap;
 using DrawingColor = System.Drawing.Color;
@@ -56,6 +57,7 @@ public partial class NotificationWindow : Window
     private const double MinimumTextWidth = 240;
     private const double MaximumTextWidth = 520;
     private static NotificationWindow? _instance;
+    private static int _pendingShows;
 
     private readonly DispatcherTimer _durationTimer;
     private readonly DispatcherTimer _fadeTimer;
@@ -118,7 +120,7 @@ public partial class NotificationWindow : Window
             return;
         }
 
-        if (config.Image == null)
+        if (config.Image == null && !string.IsNullOrEmpty(config.FilePath))
         {
             config.Image = SkiaImageHelpers.LoadImage(config.FilePath);
         }
@@ -129,34 +131,36 @@ public partial class NotificationWindow : Window
             return;
         }
 
-        Dispatcher.UIThread.Post(() =>
+        Interlocked.Increment(ref _pendingShows);
+        try
         {
-            if (_instance == null)
+            Dispatcher.UIThread.Post(() =>
             {
-                _instance = new NotificationWindow();
-                _instance.LoadConfig(config);
-                _instance.Show();
-            }
-            else
-            {
-                _instance.LoadConfig(config);
-
-                if (!_instance.IsVisible)
+                try
                 {
-                    _instance.Show();
+                    _instance ??= new NotificationWindow();
+                    _instance.LoadConfig(config);
+                    if (!_instance.IsVisible) _instance.Show();
                 }
-            }
-        });
+                finally { Interlocked.Decrement(ref _pendingShows); }
+            });
+        }
+        catch
+        {
+            Interlocked.Decrement(ref _pendingShows);
+            throw;
+        }
     }
 
-    public static async Task CloseActiveWindowAsync()
+    public static Task CloseActiveWindowAsync()
     {
-        if (Application.Current == null)
+        if (Application.Current == null ||
+            (Dispatcher.UIThread.CheckAccess() && _instance == null && Volatile.Read(ref _pendingShows) == 0))
         {
-            return;
+            return Task.CompletedTask;
         }
 
-        await Dispatcher.UIThread.InvokeAsync(() => _instance?.Close());
+        return Dispatcher.UIThread.InvokeAsync(() => _instance?.Close(), DispatcherPriority.Default).GetTask();
     }
 
     public void LoadConfig(NotificationWindowConfig config)
