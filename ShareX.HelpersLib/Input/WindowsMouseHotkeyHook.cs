@@ -43,7 +43,9 @@ namespace ShareX.HelpersLib;
 ///   goes through exactly the same path as a keyboard hotkey (repeat limit, disabled hotkeys, fullscreen rule).
 /// - While the hook is on, a timer re-reads the modifier keys (a missed key-up cannot keep it armed), forgets a release
 ///   that never came, and every 2 s installs a fresh hook before removing the old one, so a hook Windows dropped
-///   (LowLevelHooksTimeout) is replaced without a gap; a failed removal means it was dropped, and is logged.
+///   (LowLevelHooksTimeout) is replaced without a gap; a failed removal (probably a dropped hook) is logged.
+/// - While the hook is off only because a fullscreen app is in front, a 1 s timer (no hook) notices the app leaving
+///   fullscreen without a window switch (Esc out of a fullscreen video, Alt+Enter in a game).
 /// </summary>
 internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
 {
@@ -56,7 +58,9 @@ internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
     private const uint EVENT_SYSTEM_FOREGROUND = 0x0003, WINEVENT_OUTOFCONTEXT = 0x0000;
     private const int THREAD_PRIORITY_TIME_CRITICAL = 15;
     private static readonly nint HWND_MESSAGE = -3;
-    private const nuint GuardTimerId = 1;
+    private const nuint GuardTimerId = 1, QuitTimerId = 2;
+    /// <summary>On quit, a hidden press may wait this long for its release, so the app under the pointer never gets it alone.</summary>
+    private const uint QuitWaitForReleaseMs = 300;
     private const uint ArmedGuardIntervalMs = 250, AlwaysOnGuardIntervalMs = 1000;
     private const long HookRefreshIntervalMs = 2000;
     private const string ClassName = "ShareX.MouseHotkeyHook";
@@ -79,6 +83,7 @@ internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
     private volatile bool started;
     private volatile uint threadNativeId;
     private nint window;
+    private int abandoned;
 
     // Hook-thread state.
     private MouseHotkeyHookCore core;
@@ -89,6 +94,7 @@ internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
     private long lastRefreshTick;
     private int droppedCount;
     private int loggedCallbackErrors;
+    private bool quitPending;
 
     private WindowsMouseHotkeyHook(nint hotkeyWindow, bool fullscreenRule, bool ignorePresses)
     {
@@ -106,6 +112,8 @@ internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
         if (!hook.ready.Wait(TimeSpan.FromSeconds(2)) || !hook.started)
         {
             DebugHelper.WriteLine("Mouse hotkeys: unable to start the mouse hook thread.");
+            // A thread that only got going after the wait must stop by itself instead of running with no owner.
+            Interlocked.Exchange(ref hook.abandoned, 1);
             hook.Dispose();
             return null;
         }
@@ -141,6 +149,7 @@ internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
 
     public void Dispose()
     {
+        Interlocked.Exchange(ref abandoned, 1);
         if (!thread.IsAlive) return;
         nint target = Volatile.Read(ref window);
         if (target == 0 || !PostMessage(target, WM_APP_QUIT, 0, 0))
@@ -169,6 +178,8 @@ internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
                 ready.Set();
                 return;
             }
+            // Full fences on both sides (see Dispose): either Dispose sees the window and posts the quit, or this sees the flag.
+            if (Interlocked.CompareExchange(ref abandoned, 0, 0) != 0) return;
             rawInputActive = RegisterRawKeyboard(window);
             if (!rawInputActive)
             {
@@ -241,7 +252,7 @@ internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
             Log("CreateWindowEx failed, error " + Marshal.GetLastPInvokeError());
             return false;
         }
-        Volatile.Write(ref window, created);
+        Interlocked.Exchange(ref window, created);
         return true;
     }
 
@@ -329,7 +340,18 @@ internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
             core.ClearPressState();
         }
 
-        uint interval = !wants ? 0 : matcher.NeedsHookAlways || !rawInputActive ? AlwaysOnGuardIntervalMs : ArmedGuardIntervalMs;
+        if (quitPending && !core.HasPendingRelease)
+        {
+            Quit();
+            return;
+        }
+
+        // Off only because a fullscreen app is in front: keep checking once a second, so the app leaving fullscreen without
+        // a window switch brings the hotkey back. No hook is installed meanwhile.
+        bool blockedByFullscreen = !wants && fullscreenRule && !ignorePresses && !matcher.IsEmpty
+            && (!rawInputActive || matcher.ShouldArm(core.HeldKeys.Held));
+        uint interval = blockedByFullscreen ? AlwaysOnGuardIntervalMs
+            : !wants ? 0 : matcher.NeedsHookAlways || !rawInputActive ? AlwaysOnGuardIntervalMs : ArmedGuardIntervalMs;
         if (interval != guardInterval)
         {
             if (interval == 0) KillTimer(window, GuardTimerId);
@@ -339,6 +361,26 @@ internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
 
         // Only with the fullscreen rule on does the foreground window decide anything.
         SetForegroundWatch(fullscreenRule && !matcher.IsEmpty);
+    }
+
+    /// <summary>Stops the thread; if a hidden press still waits for its release, waits for it (at most a moment) first.</summary>
+    private void RequestQuit()
+    {
+        if (core != null && core.HasPendingRelease && hook != 0)
+        {
+            quitPending = true;
+            SetTimer(window, QuitTimerId, QuitWaitForReleaseMs, 0);
+            return;
+        }
+        Quit();
+    }
+
+    private void Quit()
+    {
+        quitPending = false;
+        KillTimer(window, QuitTimerId);
+        Cleanup();
+        PostQuitMessage(0);
     }
 
     private void InstallHook()
@@ -377,7 +419,8 @@ internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
         if (!UnhookWindowsHookEx(old))
         {
             droppedCount++;
-            Log("Windows had removed the mouse hook (probably LowLevelHooksTimeout); a new one is in place (" + droppedCount + ").");
+            Log("the old mouse hook could not be removed, so Windows had probably dropped it (LowLevelHooksTimeout); a new one is in place (" +
+                droppedCount + ").");
         }
     }
 
@@ -524,6 +567,9 @@ internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
                     case WM_TIMER when wParam == (nint)GuardTimerId:
                         self.OnGuardTimer();
                         return 0;
+                    case WM_TIMER when wParam == (nint)QuitTimerId:
+                        self.Quit();
+                        return 0;
                     case WM_APP_BINDINGS:
                         self.ApplyBindings();
                         return 0;
@@ -531,8 +577,7 @@ internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
                         self.Evaluate();
                         return 0;
                     case WM_APP_QUIT:
-                        self.Cleanup();
-                        PostQuitMessage(0);
+                        self.RequestQuit();
                         return 0;
                 }
             }
