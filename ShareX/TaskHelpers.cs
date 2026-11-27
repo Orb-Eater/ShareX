@@ -425,17 +425,33 @@ namespace ShareX
             }
         }
 
-        public static ImageData PrepareImage(Image img, TaskSettings taskSettings)
+        public static ImageData PrepareImage(Image img, TaskSettings taskSettings) => PrepareImage(img, taskSettings, default);
+
+        internal static ImageData PrepareImage(Image img, TaskSettings taskSettings, ArraySegment<byte> clipboardPng)
         {
             ImageData imageData = new ImageData();
             EImageFormat imageFormat = Enum.IsDefined(taskSettings.ImageSettings.ImageFormat) ? taskSettings.ImageSettings.ImageFormat : EImageFormat.PNG;
             bool autoUseJPEG = taskSettings.ImageSettings.ImageAutoUseJPEG && imageFormat != EImageFormat.JPEG;
             long jpegSizeLimit = (long)taskSettings.ImageSettings.ImageAutoUseJPEGSize * 1000;
-            imageData.ImageStream = SaveImageAsStream(img, imageFormat, taskSettings.ImageSettings.ImagePNGBitDepth,
-                taskSettings.ImageSettings.ImageJPEGQuality, taskSettings.ImageSettings.ImageGIFQuality,
-                GetPNGEncoderOptions(taskSettings.ImageSettings), taskSettings.ImageSettings.ImageJPEGSubsampling,
-                taskSettings.ImageSettings.ImageBMPBitDepth, GetWebPEncoderOptions(taskSettings.ImageSettings),
-                autoUseJPEG ? jpegSizeLimit : long.MaxValue, out bool pngSizeLimitExceeded);
+            bool pngSizeLimitExceeded = false;
+            var options = GetPNGEncoderOptions(taskSettings.ImageSettings);
+            if (OperatingSystem.IsWindows() && clipboardPng.Count > 0 && imageFormat == EImageFormat.PNG &&
+                taskSettings.ImageSettings.ImagePNGBitDepth == PNGBitDepth.Default &&
+                options.FilterFlags == SKPngEncoderFilterFlags.AllFilters && options.ZLibLevel == 1 &&
+                !ApplicationState.Settings.PNGStripColorSpaceInformation &&
+                (!autoUseJPEG || clipboardPng.Count <= jpegSizeLimit))
+            {
+                imageData.ImageStream = new MemoryStream(clipboardPng.Array, clipboardPng.Offset, clipboardPng.Count, false, true);
+                imageData.ImageStream.Position = imageData.ImageStream.Length;
+            }
+            else
+            {
+                imageData.ImageStream = SaveImageAsStream(img, imageFormat, taskSettings.ImageSettings.ImagePNGBitDepth,
+                    taskSettings.ImageSettings.ImageJPEGQuality, taskSettings.ImageSettings.ImageGIFQuality,
+                    options, taskSettings.ImageSettings.ImageJPEGSubsampling,
+                    taskSettings.ImageSettings.ImageBMPBitDepth, GetWebPEncoderOptions(taskSettings.ImageSettings),
+                    autoUseJPEG ? jpegSizeLimit : long.MaxValue, out pngSizeLimitExceeded);
+            }
             imageData.ImageFormat = imageFormat;
 
             if (autoUseJPEG && (pngSizeLimitExceeded || imageData.ImageStream.Length > jpegSizeLimit))

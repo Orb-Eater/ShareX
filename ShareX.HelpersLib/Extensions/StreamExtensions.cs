@@ -111,7 +111,22 @@ namespace ShareX.HelpersLib
 
                 using (FileStream fileStream = new FileStream(filePath, FileMode.Create, FileAccess.Write, FileShare.Read))
                 {
-                    stream.CopyStreamTo(fileStream);
+                    if (stream.GetType() == typeof(MemoryStream) && ((MemoryStream)stream).TryGetBuffer(out ArraySegment<byte> segment))
+                    {
+                        // Match CopyStreamTo's read-before-write position, including a rejected block.
+                        stream.Position = 0;
+                        for (int offset = 0; offset < segment.Count;)
+                        {
+                            int count = Math.Min(DefaultBufferSize, segment.Count - offset);
+                            stream.Position = offset + count;
+                            fileStream.Write(segment.Array, segment.Offset + offset, count);
+                            offset += count;
+                        }
+                    }
+                    else
+                    {
+                        stream.CopyStreamTo(fileStream);
+                    }
                 }
 
                 return true;

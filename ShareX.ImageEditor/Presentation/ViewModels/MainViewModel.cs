@@ -238,9 +238,16 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
             _ = RequestCopyToClipboardAsync();
         }
 
-        public Task RequestCopyToClipboardAsync()
+        public Func<Task<bool>>? WorkspaceCopyImageAsync { get; set; }
+
+        public Task RequestCopyToClipboardAsync() => TryCopyToClipboardAsync();
+
+        private async Task<bool> TryCopyToClipboardAsync()
         {
-            return InvokeRequestedHandlersAsync(_copyRequested);
+            if (WorkspaceCopyImageAsync is { } copy) return await copy();
+
+            await InvokeRequestedHandlersAsync(_copyRequested);
+            return true;
         }
 
         private void ShowConfirmationDialog()
@@ -1315,7 +1322,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
         [RelayCommand(CanExecute = nameof(CanCopy))]
         private async Task Copy()
         {
-            await RequestCopyToClipboardAsync();
+            if (!await TryCopyToClipboardAsync()) return;
             ShowTaskActionNotification(Strings.MainViewModel_ImageCopiedToClipboard, EditorIcons.ActionCopy);
             CloseAfterTaskActionIfEnabled();
         }

@@ -25,8 +25,6 @@
 
 using System;
 using System.ComponentModel;
-using System.Runtime.InteropServices;
-using System.Text;
 using System.Threading;
 
 namespace ShareX.HelpersLib;
@@ -42,21 +40,74 @@ internal static class WindowsClipboard
     private const int OpenRetryCount = 10;
     private const int OpenRetryDelay = 50;
 
-    public static void SetImage(IntPtr owner, byte[] png, byte[] dib, string html)
+    internal readonly record struct Intent(long Version, IntPtr Owner, uint Sequence);
+    private static long requestVersion;
+
+    // Both calls run on the clipboard window's dispatcher. Opening for the sample preserves the contents.
+    internal static Intent Register(IntPtr window)
     {
-        // A null owner makes SetClipboardData fail after EmptyClipboard.
-        if (owner == IntPtr.Zero) throw new InvalidOperationException("Clipboard owner window is unavailable.");
-        Open(owner);
+        long version = checked(++requestVersion);
+        if (window == IntPtr.Zero) throw new InvalidOperationException("Clipboard owner window is unavailable.");
+        Open(window);
         try
         {
-            if (!NativeMethods.EmptyClipboard()) throw new Win32Exception();
-            SetData(CF_DIB, dib);
-            if (png != null) SetData(RegisterFormat(ClipboardHelpers.FORMAT_PNG), png);
-            if (!string.IsNullOrEmpty(html)) SetData(RegisterFormat(ClipboardDataFormats.Html), Encoding.UTF8.GetBytes(html + "\0"));
+            uint sequence = NativeMethods.GetClipboardSequenceNumber();
+            if (sequence == 0) throw new InvalidOperationException("Clipboard sequence is unavailable.");
+            return new(version, NativeMethods.GetClipboardOwner(), sequence);
         }
-        finally
+        finally { NativeMethods.CloseClipboard(); }
+    }
+
+    internal static bool Commit(IntPtr window, Intent intent, ClipboardHelpers.PreparedClipboardImage image)
+    {
+        if (window == IntPtr.Zero || image.DibHandle == IntPtr.Zero || image.PngHandle == IntPtr.Zero) return false;
+        uint png = RegisterFormat(ClipboardHelpers.FORMAT_PNG);
+        uint html = image.HtmlHandle == IntPtr.Zero ? 0 : RegisterFormat(ClipboardDataFormats.Html);
+        Open(window);
+        try
         {
-            NativeMethods.CloseClipboard();
+            if (requestVersion != intent.Version || NativeMethods.GetClipboardOwner() != intent.Owner ||
+                NativeMethods.GetClipboardSequenceNumber() != intent.Sequence) return false;
+            if (!NativeMethods.EmptyClipboard()) throw new Win32Exception();
+            SetHandle(CF_DIB, ref image.DibHandle);
+            SetHandle(png, ref image.PngHandle);
+            if (html != 0) SetHandle(html, ref image.HtmlHandle);
+            return true;
+        }
+        finally { NativeMethods.CloseClipboard(); }
+    }
+
+    public static unsafe IntPtr AllocHGlobal(ReadOnlySpan<byte> data)
+    {
+        if (data.IsEmpty) return IntPtr.Zero;
+        IntPtr handle = NativeMethods.GlobalAlloc(GMEM_MOVEABLE, (UIntPtr)data.Length);
+        if (handle == IntPtr.Zero) throw new Win32Exception();
+        try
+        {
+            IntPtr pointer = NativeMethods.GlobalLock(handle);
+            if (pointer == IntPtr.Zero) throw new Win32Exception();
+            try
+            {
+                data.CopyTo(new Span<byte>((void*)pointer, data.Length));
+            }
+            finally
+            {
+                NativeMethods.GlobalUnlock(handle);
+            }
+            return handle;
+        }
+        catch
+        {
+            NativeMethods.GlobalFree(handle);
+            throw;
+        }
+    }
+
+    public static void FreeHGlobal(IntPtr handle)
+    {
+        if (handle != IntPtr.Zero)
+        {
+            NativeMethods.GlobalFree(handle);
         }
     }
 
@@ -78,23 +129,10 @@ internal static class WindowsClipboard
         return format;
     }
 
-    private static void SetData(uint format, byte[] data)
+    private static void SetHandle(uint format, ref IntPtr handle)
     {
-        IntPtr handle = NativeMethods.GlobalAlloc(GMEM_MOVEABLE, (UIntPtr)data.Length);
-        if (handle == IntPtr.Zero) throw new Win32Exception();
-        try
-        {
-            IntPtr pointer = NativeMethods.GlobalLock(handle);
-            if (pointer == IntPtr.Zero) throw new Win32Exception();
-            try { Marshal.Copy(data, 0, pointer, data.Length); }
-            finally { NativeMethods.GlobalUnlock(handle); }
-            if (NativeMethods.SetClipboardData(format, handle) == IntPtr.Zero) throw new Win32Exception();
-        }
-        catch
-        {
-            // The system owns the memory only after SetClipboardData succeeds.
-            NativeMethods.GlobalFree(handle);
-            throw;
-        }
+        if (NativeMethods.SetClipboardData(format, handle) == IntPtr.Zero) throw new Win32Exception();
+        // The system owns the memory once SetClipboardData succeeds.
+        handle = IntPtr.Zero;
     }
 }

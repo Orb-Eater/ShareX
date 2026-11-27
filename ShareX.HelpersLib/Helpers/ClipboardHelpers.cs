@@ -28,6 +28,8 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading.Tasks;
+using ShareX.AvaloniaUI.Integration;
 using Bitmap = SkiaSharp.SKBitmap;
 using Image = SkiaSharp.SKBitmap;
 using ImageFormat = SkiaSharp.SKEncodedImageFormat;
@@ -64,16 +66,99 @@ namespace ShareX.HelpersLib
             catch (Exception e) { DebugHelper.WriteException(e, "Clipboard copy text failed."); return false; }
         }
 
-        public static bool CopyImage(Image img, string fileName = null)
+        public static bool CopyImage(Image img, string fileName = null) => CopyImage(img, fileName, out _);
+
+        public static bool CopyImage(Image img, string fileName, out ArraySegment<byte> png)
         {
-            if (img == null) return false;
             try
             {
-                using MemoryStream png = new();
-                img.Save(png, ImageFormat.Png);
-                return AvaloniaClipboard.SetImage(png.ToArray(), OperatingSystem.IsWindows() ? CreateDib(img) : null, CreateImageHtml(fileName));
+                png = DesktopServices.Run(() => CopyImageAsync(img, fileName));
+                return png.Count != 0;
             }
-            catch (Exception e) { DebugHelper.WriteException(e, "Clipboard copy image failed."); return false; }
+            catch (Exception e) { DebugHelper.WriteException(e, "Clipboard copy image failed."); png = default; return false; }
+        }
+
+        public static async Task<ArraySegment<byte>> CopyImageAsync(Image img, string fileName = null)
+        {
+            if (img == null) return default;
+            try
+            {
+                if (!OperatingSystem.IsWindows())
+                {
+                    using MemoryStream portable = new();
+                    img.Save(portable, ImageFormat.Png);
+                    byte[] bytes = portable.ToArray();
+                    // The portable encoder has different settings. Return success only to the copy caller.
+                    return AvaloniaClipboard.SetImage(bytes, CreateImageHtml(fileName)) ? bytes : default;
+                }
+
+                Avalonia.Threading.Dispatcher.UIThread.VerifyAccess();
+                var owner = DesktopServices.GetWindow();
+                IntPtr window = owner.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+                WindowsClipboard.Intent intent = WindowsClipboard.Register(window);
+                using PreparedClipboardImage image = await Task.Run(() => PrepareImageHandles(img, fileName));
+                bool copied = await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() =>
+                    owner.TryGetPlatformHandle()?.Handle == window && WindowsClipboard.Commit(window, intent, image));
+                return copied ? image.Png : default;
+            }
+            catch (Exception e) { DebugHelper.WriteException(e, "Clipboard copy image failed."); return default; }
+        }
+
+        internal sealed class PreparedClipboardImage : IDisposable
+        {
+            internal IntPtr PngHandle;
+            internal IntPtr DibHandle;
+            internal IntPtr HtmlHandle;
+            internal ArraySegment<byte> Png;
+
+            public void Dispose()
+            {
+                if (HtmlHandle != IntPtr.Zero) { WindowsClipboard.FreeHGlobal(HtmlHandle); HtmlHandle = IntPtr.Zero; }
+                if (PngHandle != IntPtr.Zero) { WindowsClipboard.FreeHGlobal(PngHandle); PngHandle = IntPtr.Zero; }
+                if (DibHandle != IntPtr.Zero) { WindowsClipboard.FreeHGlobal(DibHandle); DibHandle = IntPtr.Zero; }
+            }
+        }
+
+        internal static PreparedClipboardImage PrepareImageHandles(Image img, string fileName = null)
+        {
+            PreparedClipboardImage image = new();
+            try
+            {
+                using MemoryStream stream = new();
+                SkiaImageHelpers.SavePNG(img, stream, PNGBitDepth.Default, long.MaxValue,
+                    new SkiaSharp.SKPngEncoderOptions(SkiaSharp.SKPngEncoderFilterFlags.AllFilters, 1));
+                stream.TryGetBuffer(out image.Png);
+                image.PngHandle = WindowsClipboard.AllocHGlobal(image.Png.AsSpan());
+                image.DibHandle = CreateDibHGlobal(img, out _);
+                string html = CreateImageHtml(fileName);
+                if (html != null) image.HtmlHandle = WindowsClipboard.AllocHGlobal(Encoding.UTF8.GetBytes(html + "\0"));
+                return image;
+            }
+            catch { image.Dispose(); throw; }
+        }
+
+        private static IntPtr CreateDibHGlobal(Image img, out int byteCount)
+        {
+            if (HelpersOptions.UseAlternativeClipboardCopyImage && !HelpersOptions.DefaultCopyImageFillBackground)
+            {
+                byte[] alt = ClipboardHelpersEx.ConvertToDib(img);
+                byteCount = alt.Length;
+                return WindowsClipboard.AllocHGlobal(alt);
+            }
+
+            // Fast path: write 24-bpp bottom-up DIB directly into GMEM_MOVEABLE without an intermediate LOH byte[].
+            IntPtr hDib = SkiaImageHelpers.TryCreateOpaqueDibHGlobal(img, false, out byteCount);
+            if (hDib != IntPtr.Zero) return hDib;
+
+            using Bitmap opaque = SkiaImageHelpers.FillBackground(img, Color.White);
+            hDib = SkiaImageHelpers.TryCreateOpaqueDibHGlobal(opaque, knownOpaque: true, out byteCount);
+            if (hDib != IntPtr.Zero) return hDib;
+
+            using MemoryStream bmp = new();
+            opaque.Save(bmp, ImageFormat.Bmp);
+            byte[] fallback = bmp.ToArray()[14..];
+            byteCount = fallback.Length;
+            return WindowsClipboard.AllocHGlobal(fallback);
         }
 
         private static string CreateImageHtml(string fileName)
@@ -81,18 +166,6 @@ namespace ShareX.HelpersLib
             if (!HelpersOptions.UseAlternativeClipboardCopyImage || string.IsNullOrEmpty(fileName)) return null;
             string html = $"<img src=\"{fileName}\"/>";
             return OperatingSystem.IsWindows() ? GenerateHTMLFragment(html) : html;
-        }
-
-        // CF_DIB without the BITMAPFILEHEADER. The default is an opaque 24 bpp bottom-up DIB,
-        // which is what Office and Windows clipboard history expect.
-        private static byte[] CreateDib(Image img)
-        {
-            if (HelpersOptions.UseAlternativeClipboardCopyImage && !HelpersOptions.DefaultCopyImageFillBackground)
-                return ClipboardHelpersEx.ConvertToDib(img);
-            using Bitmap opaque = SkiaImageHelpers.FillBackground(img, Color.White);
-            using MemoryStream bmp = new();
-            opaque.Save(bmp, ImageFormat.Bmp);
-            return bmp.ToArray()[14..];
         }
 
         public static bool CopyFile(string path)

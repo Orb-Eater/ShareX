@@ -609,10 +609,11 @@ namespace ShareX
                 }
             }
 
+            ArraySegment<byte> clipboardPng = default;
             if (Info.TaskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.CopyImageToClipboard))
             {
-                ClipboardHelpers.CopyImage(Image, Info.FileName);
-                DebugHelper.WriteLine("Image copied to clipboard.");
+                if (ClipboardHelpers.CopyImage(Image, Info.FileName, out clipboardPng))
+                    DebugHelper.WriteLine("Image copied to clipboard.");
             }
 
             if (Info.TaskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.PinToScreen))
@@ -631,7 +632,7 @@ namespace ShareX
             if (Info.TaskSettings.AfterCaptureJob.HasFlagAny(AfterCaptureTasks.SaveImageToFile, AfterCaptureTasks.SaveImageToFileWithDialog, AfterCaptureTasks.DoOCR,
                 AfterCaptureTasks.UploadImageToHost, AfterCaptureTasks.AnalyzeImage))
             {
-                ImageData imageData = TaskHelpers.PrepareImage(Image, Info.TaskSettings);
+                ImageData imageData = TaskHelpers.PrepareImage(Image, Info.TaskSettings, clipboardPng);
                 Data = imageData.ImageStream;
                 Info.FileName = Path.ChangeExtension(Info.FileName, imageData.ImageFormat.GetFileExtension());
 

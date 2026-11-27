@@ -377,6 +377,12 @@ public partial class RegionCaptureWindow : Window
         _selectionInfoText = this.FindControl<TextBlock>("SelectionInfoText")!;
     }
 
+    private async Task<bool> CopyWorkspaceImageAsync()
+    {
+        using SKBitmap? snapshot = _editorWorkspace.GetSnapshot();
+        return snapshot != null && (await ClipboardHelpers.CopyImageAsync(snapshot)).Count > 0;
+    }
+
     private void InitializeCaptureWorkspace()
     {
         if (_request == null)
@@ -386,6 +392,7 @@ public partial class RegionCaptureWindow : Window
 
         _viewModel = new MainViewModel(_request.ImageEditorOptions)
         {
+            WorkspaceCopyImageAsync = CopyWorkspaceImageAsync,
             ShowFileMenu = false,
             ShowTaskButtons = false,
             ShowBottomToolbar = false,
