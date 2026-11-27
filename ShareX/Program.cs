@@ -233,7 +233,10 @@ internal static class Program
         MainWindowIntegration.Initialize(hotkeyHost.TrayIconService, showMainWindow);
         SingleInstanceCommandRouter.MarkReady();
         IdleMemoryCoordinator.Initialize();
-        StartupWarmupCoordinator.Schedule();
+        if (ApplicationState.Settings.PrewarmRegionCapture)
+        {
+            StartupWarmupCoordinator.Schedule();
+        }
 
         ShareX.Tools.MouseHighlighterManager.ActivateOnStartup(
             ApplicationState.DefaultTaskSettings.ToolsSettings.MouseHighlighterOptions);

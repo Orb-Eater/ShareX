@@ -40,6 +40,8 @@ namespace ShareX
         public DateTime FirstTimeRunDate = DateTime.Now;
         public bool ShowStartScreen = true;
         public bool ShowIconPackPrompt = true;
+        // Warms the region capture path a few seconds after start, so the first capture is as fast as the rest.
+        public bool PrewarmRegionCapture = true;
         public string FileUploadDefaultDirectory = "";
         public int NameParserAutoIncrementNumber = 0;
         public List<QuickTaskInfo> QuickTaskPresets = QuickTaskInfo.GetDefaultPresets();
