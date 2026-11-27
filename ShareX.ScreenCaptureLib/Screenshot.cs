@@ -40,7 +40,9 @@ namespace ShareX.ScreenCaptureLib
         public bool AutoHideTaskbar { get; set; } = false;
         public bool HDRScreenshotColorCorrection { get; set; } = false;
 
-        public Bitmap CaptureRectangle(Rectangle rect)
+        public Bitmap CaptureRectangle(Rectangle rect) => CaptureRectangle(rect, allowDxgi: true);
+
+        private Bitmap CaptureRectangle(Rectangle rect, bool allowDxgi)
         {
             if (RemoveOutsideScreenArea)
             {
@@ -48,7 +50,7 @@ namespace ShareX.ScreenCaptureLib
                 rect = Rectangle.Intersect(bounds, rect);
             }
 
-            return CaptureRectangleNative(rect, CaptureCursor);
+            return CaptureRectangleNative(NativeMethods.GetDesktopWindow(), rect, CaptureCursor, allowDxgi);
         }
 
         public Bitmap CaptureFullscreen()
@@ -82,7 +84,7 @@ namespace ShareX.ScreenCaptureLib
                         isTaskbarHide = NativeMethods.SetTaskbarVisibilityIfIntersect(false, rect);
                     }
 
-                    return CaptureRectangle(rect);
+                    return CaptureRectangle(rect, allowDxgi: false);
                 }
                 finally
                 {
@@ -110,23 +112,17 @@ namespace ShareX.ScreenCaptureLib
             return CaptureRectangle(bounds);
         }
 
-        private Bitmap CaptureRectangleNative(Rectangle rect, bool captureCursor = false)
+        private Bitmap CaptureRectangleNative(IntPtr handle, Rectangle rect, bool captureCursor, bool allowDxgi)
         {
-            IntPtr handle = NativeMethods.GetDesktopWindow();
-            return CaptureRectangleNative(handle, rect, captureCursor);
-        }
-
-        private Bitmap CaptureRectangleNative(IntPtr handle, Rectangle rect, bool captureCursor = false)
-        {
-            if (rect.Width == 0 || rect.Height == 0)
+            if (rect.Width <= 0 || rect.Height <= 0)
             {
                 return null;
             }
 
+            Bitmap bitmap;
             if (HDRScreenshotColorCorrection)
             {
-                Bitmap bitmap = CaptureRectangleGDI(handle, rect, false);
-
+                bitmap = CaptureRectangleGDI(handle, rect, false);
                 try
                 {
                     HDRScreenCapture.ApplyColorCorrection(bitmap, rect);
@@ -135,24 +131,30 @@ namespace ShareX.ScreenCaptureLib
                 {
                     DebugHelper.WriteException(e, "HDR screenshot color correction failed.");
                 }
-
-                if (captureCursor)
-                {
-                    try
-                    {
-                        CursorData cursorData = new CursorData();
-                        cursorData.DrawCursor(bitmap, rect.Location);
-                    }
-                    catch (Exception e)
-                    {
-                        DebugHelper.WriteException(e, "Cursor capture failed.");
-                    }
-                }
-
-                return bitmap;
+            }
+            else
+            {
+                bool cancelRequest = false;
+                bitmap = allowDxgi && OperatingSystem.IsWindows()
+                    ? DxgiDesktopCapturer.TryCaptureToBitmap(rect, out cancelRequest) : null;
+                if (cancelRequest) return null;
+                if (bitmap == null) return CaptureRectangleGDI(handle, rect, captureCursor);
             }
 
-            return CaptureRectangleGDI(handle, rect, captureCursor);
+            if (captureCursor)
+            {
+                try
+                {
+                    CursorData cursorData = new CursorData();
+                    cursorData.DrawCursor(bitmap, rect.Location);
+                }
+                catch (Exception e)
+                {
+                    DebugHelper.WriteException(e, "Cursor capture failed.");
+                }
+            }
+
+            return bitmap;
         }
 
         private Bitmap CaptureRectangleGDI(IntPtr handle, Rectangle rect, bool captureCursor)

@@ -316,6 +316,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             DebugHelper.WriteException(e, "Screen capture warm-up failed.");
         }
 
+        if (OperatingSystem.IsWindows()) ScreenCaptureLib.DxgiDesktopCapturer.WarmUpDevice();
         ScreenCaptureLib.Presentation.RegionCapture.RegionCaptureIntegration.WarmUp();
 
         DebugHelper.WriteLine($"Region capture warm-up: {System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds:0} ms");

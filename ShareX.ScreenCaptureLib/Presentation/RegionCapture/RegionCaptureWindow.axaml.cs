@@ -2251,7 +2251,7 @@ public partial class RegionCaptureWindow : Window
         foreach (DrawingRectangle lastRegion in lastRegions)
         {
             DrawingRectangle screenRectangle = DrawingRectangle.Intersect(lastRegion, _request.ScreenBounds);
-            if (!screenRectangle.IsEmpty)
+            if (screenRectangle.Width > 0 && screenRectangle.Height > 0)
             {
                 regions.Add(new Rect(
                     screenRectangle.X - _request.ScreenBounds.X,

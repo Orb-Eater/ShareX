@@ -54,48 +54,15 @@ namespace ShareX
         protected async Task<TaskMetadata> ExecuteRegionCaptureAvaloniaAsync(TaskSettings taskSettings)
         {
             Screenshot screenshot = TaskHelpers.GetScreenshot(taskSettings);
-            screenshot.CaptureCursor = false;
-
             bool activeMonitorMode = taskSettings.CaptureSettings.RegionCaptureOptions.ActiveMonitorMode;
             Rectangle screenBounds = activeMonitorMode
                 ? CaptureHelpers.GetActiveScreenBounds()
                 : CaptureHelpers.GetScreenBounds();
 
-            // The capture is already a new bitmap owned by this request, so it is handed over without a copy.
-            SKBitmap frozenScreenshot = activeMonitorMode
-                ? screenshot.CaptureActiveMonitor()
-                : screenshot.CaptureFullscreen();
-
-            SKBitmap cursorBitmap = null;
-            Point cursorPosition = Point.Empty;
-
-            if (taskSettings.CaptureSettings.ShowCursor)
-            {
-                CursorData cursorData = new CursorData();
-                if (cursorData.IsVisible)
-                {
-                    cursorBitmap = cursorData.ToBitmap(frozenScreenshot, screenBounds.Location);
-                    cursorPosition = new Point(
-                        cursorData.DrawPosition.X - screenBounds.X,
-                        cursorData.DrawPosition.Y - screenBounds.Y);
-                }
-            }
-
-            AvaloniaRegionCaptureRequest request = new AvaloniaRegionCaptureRequest
-            {
-                Screenshot = frozenScreenshot,
-                // Screen captures are opaque: WindowsImageInterop.Capture and HDR correction set alpha to 255.
-                ScreenshotIsOpaque = true,
-                ScreenBounds = screenBounds,
-                RegionCaptureOptions = taskSettings.CaptureSettingsReference.RegionCaptureOptions,
-                ImageEditorOptions = taskSettings.ToolsSettingsReference.ImageEditorOptions,
-                EnableAnnotations = !taskSettings.AdvancedSettings.RegionCaptureDisableAnnotation,
-                AllowMultipleRegions = true,
-                CursorBitmap = cursorBitmap,
-                CursorPosition = cursorPosition
-            };
-
-            AvaloniaRegionCaptureResult result = await RegionCaptureIntegration.CaptureAsync(request);
+            AvaloniaRegionCaptureResult result = await RegionCaptureIntegration.CaptureDesktopAsync(screenshot, screenBounds,
+                taskSettings.CaptureSettingsReference.RegionCaptureOptions, taskSettings.ToolsSettingsReference.ImageEditorOptions,
+                !taskSettings.AdvancedSettings.RegionCaptureDisableAnnotation, allowMultipleRegions: true,
+                showCursor: taskSettings.CaptureSettings.ShowCursor);
             if (result == null)
             {
                 return null;

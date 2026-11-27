@@ -109,14 +109,15 @@ namespace ShareX.ScreenCaptureLib
                             DebugHelper.WriteLine("Transparent capture failed. Reason: SetWindowPos fail.");
                             return windowImage == null ? CaptureWindow(handle) : null;
                         }
+                        IntPtr desktop = NativeMethods.GetDesktopWindow();
                         FlushCaptureBackground();
-                        whiteBackground = CaptureRectangleNative(rect);
+                        whiteBackground = CaptureRectangleGDI(desktop, rect, false);
                         window.SetBackground(Color.Black, rect);
                         FlushCaptureBackground();
-                        blackBackground = CaptureRectangleNative(rect);
+                        blackBackground = CaptureRectangleGDI(desktop, rect, false);
                         window.SetBackground(Color.White, rect);
                         FlushCaptureBackground();
-                        whiteBackground2 = CaptureRectangleNative(rect);
+                        whiteBackground2 = CaptureRectangleGDI(desktop, rect, false);
                     }
 
                     Bitmap transparentImage;

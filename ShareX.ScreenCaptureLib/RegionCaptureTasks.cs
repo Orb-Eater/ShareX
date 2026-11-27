@@ -130,31 +130,11 @@ public static class RegionCaptureTasks
     {
         options ??= new RegionCaptureOptions();
 
-        Screenshot screenshot = new Screenshot
-        {
-            CaptureCursor = false
-        };
-
         Rectangle screenBounds = options.ActiveMonitorMode
             ? CaptureHelpers.GetActiveScreenBounds()
             : CaptureHelpers.GetScreenBounds();
 
-        // The capture is already a new bitmap owned by this request, so it is handed over without a copy.
-        SKBitmap frozenScreenshot = options.ActiveMonitorMode
-            ? screenshot.CaptureActiveMonitor()
-            : screenshot.CaptureFullscreen();
-
-        AvaloniaRegionCaptureRequest request = new AvaloniaRegionCaptureRequest
-        {
-            Screenshot = frozenScreenshot,
-            // Screen captures are opaque: WindowsImageInterop.Capture and HDR correction set alpha to 255.
-            ScreenshotIsOpaque = true,
-            ScreenBounds = screenBounds,
-            RegionCaptureOptions = options,
-            ImageEditorOptions = new ImageEditorOptions(),
-            EnableAnnotations = false
-        };
-
-        return await RegionCaptureIntegration.CaptureAsync(request);
+        return await RegionCaptureIntegration.CaptureDesktopAsync(new Screenshot(), screenBounds, options,
+            new ImageEditorOptions(), enableAnnotations: false, allowMultipleRegions: false, showCursor: false);
     }
 }

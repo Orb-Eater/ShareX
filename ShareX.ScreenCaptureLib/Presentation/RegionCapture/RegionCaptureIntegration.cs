@@ -52,6 +52,58 @@ public static class RegionCaptureIntegration
         LastRegionRectangles = regions;
     }
 
+    public static Task<AvaloniaRegionCaptureResult?> CaptureDesktopAsync(Screenshot screenshot,
+        Rectangle bounds, RegionCaptureOptions options, ImageEditorOptions editorOptions,
+        bool enableAnnotations, bool allowMultipleRegions, bool showCursor)
+    {
+        screenshot.CaptureCursor = false;
+        // Capture the exact bounds used for all subsequent image-local coordinates.
+        screenshot.RemoveOutsideScreenArea = false;
+        SKBitmap? pixels = screenshot.CaptureRectangle(bounds);
+        if (pixels == null) return Task.FromResult<AvaloniaRegionCaptureResult?>(null);
+
+        SKBitmap? cursor = null;
+        Point position = Point.Empty;
+        try
+        {
+            if (showCursor)
+            {
+                try
+                {
+                    CursorData data = new();
+                    if (data.IsVisible)
+                    {
+                        position = new Point(data.DrawPosition.X - bounds.X, data.DrawPosition.Y - bounds.Y);
+                        cursor = data.ToBitmap(pixels, bounds.Location);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    DebugHelper.WriteException(ex, "Cursor capture failed.");
+                }
+            }
+
+            return CaptureAsync(new AvaloniaRegionCaptureRequest
+            {
+                Screenshot = pixels,
+                ScreenshotIsOpaque = true,
+                ScreenBounds = bounds,
+                RegionCaptureOptions = options,
+                ImageEditorOptions = editorOptions,
+                EnableAnnotations = enableAnnotations,
+                AllowMultipleRegions = allowMultipleRegions,
+                CursorBitmap = cursor,
+                CursorPosition = position
+            });
+        }
+        catch
+        {
+            cursor?.Dispose();
+            pixels.Dispose();
+            throw;
+        }
+    }
+
     public static Task<AvaloniaRegionCaptureResult?> CaptureAsync(AvaloniaRegionCaptureRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
