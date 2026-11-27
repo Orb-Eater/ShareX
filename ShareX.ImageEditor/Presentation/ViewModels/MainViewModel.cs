@@ -898,8 +898,6 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
         [NotifyCanExecuteChangedFor(nameof(SaveCommand))]
         private string? _imageFilePath;
 
-        public static MainViewModel Current { get; private set; } = null!;
-
         public MainViewModel(ImageEditorOptions? options = null)
         {
             _options = options ?? new ImageEditorOptions();
@@ -910,7 +908,6 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
 
             InitializeToolbarCustomization();
             ToolbarAdapter = new EditorToolbarAdapter(this);
-            Current = this;
             GradientPresets = BuildGradientPresets();
             BackgroundModeOptions = BuildBackgroundModeOptions();
             InitializeBackgroundSettingsFromOptions();

@@ -1,6 +1,7 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:controls="using:ShareX.AvaloniaUI.Controls"
+             xmlns:local="using:ShareX.ImageEditor.Presentation.Controls"
              xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
              xmlns:converters="using:ShareX.ImageEditor.Presentation.Converters"
@@ -88,13 +89,14 @@
                                             HorizontalAlignment="Stretch"
                                             HorizontalContentAlignment="Stretch"
                                             VerticalContentAlignment="Center"
+                                            AutomationProperties.Name="{Binding .}"
                                             ToolTip.Tip="{Binding .}">
-                                        <TextBlock Text="{Binding .}"
-                                                   FontFamily="{Binding ., Converter={StaticResource StringToFontFamilyConverter}}"
-                                                   FontSize="14"
-                                                   Foreground="{DynamicResource ShareX.Brush.Text}"
-                                                   TextTrimming="CharacterEllipsis"
-                                                   VerticalAlignment="Center"/>
+                                        <!-- Drawn through Skia: a TextBlock per font made Avalonia keep every installed font in memory. -->
+                                        <local:FontPreviewText Text="{Binding .}"
+                                                               FontFamilyName="{Binding .}"
+                                                               FontSize="14"
+                                                               Foreground="{DynamicResource ShareX.Brush.Text}"
+                                                               VerticalAlignment="Center"/>
                                     </Button>
                                 </DataTemplate>
                             </ItemsControl.ItemTemplate>

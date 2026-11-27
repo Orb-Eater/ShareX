@@ -76,5 +76,11 @@
   </ItemGroup>
   <ItemGroup>
     <RuntimeHostConfigurationOption Include="System.Globalization.UseNls" Value="true" />
+    <!--
+      Keep two idle thread pool workers. Microsoft.Data.Sqlite (history) runs a pool-pruning timer every 30 seconds,
+      but an idle worker is retired after 20, so without this each tick made and threw away two threads and their
+      handles while ShareX sat in the tray (measured: one kept worker removed only part of it, two most of it).
+    -->
+    <RuntimeHostConfigurationOption Include="System.Threading.ThreadPool.ThreadsToKeepAlive" Value="2" />
   </ItemGroup>
 </Project>
