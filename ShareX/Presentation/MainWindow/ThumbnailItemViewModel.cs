@@ -433,13 +433,13 @@ internal sealed class ThumbnailItemViewModel : INotifyPropertyChanged, IDisposab
                     using MemoryStream stream = new(bytes.Array!, bytes.Offset, bytes.Count, false);
                     using DrawingBitmap? decoded = DrawingBitmap.Decode(stream);
                     if (decoded != null)
-                        return BitmapConversionHelpers.CreatePreview(decoded, new Avalonia.PixelSize(width, height));
+                        return BitmapConversionHelpers.CreatePreview(decoded, new Avalonia.PixelSize(width, height), smooth: true);
                 }
                 catch (Exception e) { DebugHelper.WriteException(e); }
             }
             if (image != null)
             {
-                return BitmapConversionHelpers.CreatePreview(image, new Avalonia.PixelSize(width, height));
+                return BitmapConversionHelpers.CreatePreview(image, new Avalonia.PixelSize(width, height), smooth: true);
             }
 
             if (!string.IsNullOrEmpty(filePath) && File.Exists(filePath) && FileHelpers.IsImageFile(filePath))
