@@ -67,6 +67,9 @@ public partial class RegionCaptureWindow : Window
 
     private AvaloniaRegionCaptureRequest? _request;
     private AvaloniaRegionCaptureResult? _pendingResult;
+
+    /// <summary>How the capture ended, for the log. Stays at its default when the window was closed from outside.</summary>
+    internal string EndReason { get; private set; } = "the window was closed";
     private DxgiGpuDesktopSnapshot? _gpuSnapshot;
     private DxgiAngleSurfaceSource? _gpuSurfaceSource;
     private SKBitmap? _pendingCursorBitmap;
@@ -304,7 +307,7 @@ public partial class RegionCaptureWindow : Window
                 e.Cancel = true;
                 if (!_closing)
                 {
-                    CancelCapture();
+                    CancelCapture("the window was closed");
                 }
                 else
                 {
@@ -553,7 +556,7 @@ public partial class RegionCaptureWindow : Window
             _viewModel?.IsModalOpen != true && e.Source is not TextBox &&
             FocusManager?.GetFocusedElement() is not TextBox)
         {
-            if (TryCompleteSelection())
+            if (TryCompleteSelection("Enter pressed"))
             {
                 e.Handled = true;
                 return;
@@ -563,14 +566,14 @@ public partial class RegionCaptureWindow : Window
         if (_regionToolActive && e.Key == Key.Space)
         {
             e.Handled = true;
-            Complete(new Rect(0, 0, _imageWidth, _imageHeight), includeWindowInfo: false);
+            Complete(new Rect(0, 0, _imageWidth, _imageHeight), "Space pressed (full screen)", includeWindowInfo: false);
             return;
         }
 
         if (_regionToolActive && e.Key == Key.OemTilde)
         {
             e.Handled = true;
-            CompleteActiveMonitor();
+            CompleteActiveMonitor("active monitor key pressed"); // OemTilde: the key left of 1 on US keyboards
             return;
         }
 
@@ -632,7 +635,7 @@ public partial class RegionCaptureWindow : Window
             return;
         }
 
-        CancelCapture();
+        CancelCapture("Esc pressed");
     }
 
     private void ResolveControls()
@@ -975,7 +978,7 @@ public partial class RegionCaptureWindow : Window
         {
             if (req == null || !ReferenceEquals(_request, req) || !IsActiveSession(vm) || _geometryRejected)
             {
-                CancelCapture();
+                CancelCapture("the window opened without a capture");
                 return;
             }
 
@@ -1065,7 +1068,7 @@ public partial class RegionCaptureWindow : Window
                 IsActiveSession(vm) && !_geometryRejected)
             {
                 _startupException = ex;
-                CancelCapture();
+                CancelCapture("the window failed to open");
             }
         }
     }
@@ -1268,7 +1271,7 @@ public partial class RegionCaptureWindow : Window
         {
             if (!_editorWorkspace.EnsureCpuWorkspaceImage())
             {
-                CancelCapture();
+                CancelCapture("the picture could not be read for annotations");
                 return;
             }
         }
@@ -1319,21 +1322,21 @@ public partial class RegionCaptureWindow : Window
 
         if (properties.IsMiddleButtonPressed)
         {
-            RunCaptureAction(_request.RegionCaptureOptions.RegionCaptureActionMiddleClick);
+            RunCaptureAction(_request.RegionCaptureOptions.RegionCaptureActionMiddleClick, "middle click");
             e.Handled = true;
             return;
         }
 
         if (properties.IsXButton1Pressed)
         {
-            RunCaptureAction(_request.RegionCaptureOptions.RegionCaptureActionX1Click);
+            RunCaptureAction(_request.RegionCaptureOptions.RegionCaptureActionX1Click, "mouse button 4 click");
             e.Handled = true;
             return;
         }
 
         if (properties.IsXButton2Pressed)
         {
-            RunCaptureAction(_request.RegionCaptureOptions.RegionCaptureActionX2Click);
+            RunCaptureAction(_request.RegionCaptureOptions.RegionCaptureActionX2Click, "mouse button 5 click");
             e.Handled = true;
             return;
         }
@@ -1345,7 +1348,7 @@ public partial class RegionCaptureWindow : Window
 
         if (e.ClickCount >= 2 && IsPointInAnyRegion(point))
         {
-            CompleteSelection();
+            CompleteSelection("double-click in a region");
             e.Handled = true;
             return;
         }
@@ -1533,7 +1536,7 @@ public partial class RegionCaptureWindow : Window
 
         if (HasValidSelection() && IsQuickCapture)
         {
-            Complete([_regionOverlay.Selection]);
+            Complete([_regionOverlay.Selection], "mouse released");
         }
         else
         {
@@ -1575,7 +1578,7 @@ public partial class RegionCaptureWindow : Window
         }
         else if (_request != null)
         {
-            RunCaptureAction(_request.RegionCaptureOptions.RegionCaptureActionRightClick);
+            RunCaptureAction(_request.RegionCaptureOptions.RegionCaptureActionRightClick, "right click");
         }
 
         e.Handled = true;
@@ -2113,7 +2116,8 @@ public partial class RegionCaptureWindow : Window
             e.Handled = true;
             RunAnnotationCaptureAction(
                 _request.RegionCaptureOptions.RegionCaptureActionMiddleClick,
-                e.GetPosition(_editorWorkspace));
+                e.GetPosition(_editorWorkspace),
+                "middle click");
             return;
         }
 
@@ -2129,7 +2133,8 @@ public partial class RegionCaptureWindow : Window
                 updateKind == PointerUpdateKind.XButton1Pressed
                     ? _request.RegionCaptureOptions.RegionCaptureActionX1Click
                     : _request.RegionCaptureOptions.RegionCaptureActionX2Click,
-                e.GetPosition(_editorWorkspace));
+                e.GetPosition(_editorWorkspace),
+                updateKind == PointerUpdateKind.XButton1Pressed ? "mouse button 4 click" : "mouse button 5 click");
             return;
         }
 
@@ -2199,7 +2204,8 @@ public partial class RegionCaptureWindow : Window
         _annotationRightButtonPressed = false;
         RunAnnotationCaptureAction(
             _request.RegionCaptureOptions.RegionCaptureActionRightClick,
-            e.GetPosition(_editorWorkspace));
+            e.GetPosition(_editorWorkspace),
+            "right click");
         e.Handled = true;
     }
 
@@ -2235,7 +2241,8 @@ public partial class RegionCaptureWindow : Window
         return false;
     }
 
-    private void RunAnnotationCaptureAction(RegionCaptureAction action, Point workspacePoint)
+    // button names the mouse button for the log, e.g. "right click".
+    private void RunAnnotationCaptureAction(RegionCaptureAction action, Point workspacePoint, string button)
     {
         if (_request == null)
         {
@@ -2246,7 +2253,7 @@ public partial class RegionCaptureWindow : Window
         {
             if (!_editorWorkspace.DeleteWorkspaceAnnotationAt(workspacePoint))
             {
-                CancelCapture();
+                CancelCapture($"{button} ({action}) with no shape under the pointer");
             }
         }
         else if (action == RegionCaptureAction.RemoveShape)
@@ -2255,7 +2262,7 @@ public partial class RegionCaptureWindow : Window
         }
         else
         {
-            RunCaptureAction(action);
+            RunCaptureAction(action, button);
         }
     }
 
@@ -2833,24 +2840,27 @@ public partial class RegionCaptureWindow : Window
         }
     }
 
-    private void RunCaptureAction(RegionCaptureAction action)
+    // button names the mouse button for the log, e.g. "right click".
+    private void RunCaptureAction(RegionCaptureAction action, string button)
     {
         if (_request == null)
         {
             return;
         }
 
+        string trigger = $"{button} ({action})";
+
         switch (action)
         {
             case RegionCaptureAction.None:
                 break;
             case RegionCaptureAction.CancelCapture:
-                CancelCapture();
+                CancelCapture(trigger);
                 break;
             case RegionCaptureAction.RemoveShapeCancelCapture:
                 if (!TryRemoveRegionAt(_lastPointerPoint))
                 {
-                    CancelCapture();
+                    CancelCapture($"{trigger} with no region under the pointer");
                 }
                 break;
             case RegionCaptureAction.RemoveShape:
@@ -2867,16 +2877,16 @@ public partial class RegionCaptureWindow : Window
                 }
                 break;
             case RegionCaptureAction.CaptureFullscreen:
-                Complete(new Rect(0, 0, _imageWidth, _imageHeight), includeWindowInfo: false);
+                Complete(new Rect(0, 0, _imageWidth, _imageHeight), trigger, includeWindowInfo: false);
                 break;
             case RegionCaptureAction.CaptureActiveMonitor:
-                CompleteActiveMonitor();
+                CompleteActiveMonitor(trigger);
                 break;
             case RegionCaptureAction.CaptureLastRegion:
-                CompleteLastRegion();
+                CompleteLastRegion(trigger);
                 break;
             case RegionCaptureAction.CaptureSelection:
-                TryCompleteSelection();
+                TryCompleteSelection(trigger);
                 break;
         }
     }
@@ -2885,7 +2895,7 @@ public partial class RegionCaptureWindow : Window
     /// Captures the current selection and any added regions, or the hovered window or control when nothing is
     /// selected yet. Returns false when there is nothing to capture.
     /// </summary>
-    private bool TryCompleteSelection()
+    private bool TryCompleteSelection(string trigger)
     {
         if (!HasAnyRegion() && _regionToolActive && RegionSelectionOverlay.IsValid(_regionOverlay.HoverRectangle))
         {
@@ -2897,11 +2907,11 @@ public partial class RegionCaptureWindow : Window
             return false;
         }
 
-        CompleteSelection();
+        CompleteSelection(trigger);
         return true;
     }
 
-    private void CompleteLastRegion()
+    private void CompleteLastRegion(string trigger)
     {
         if (_request == null)
         {
@@ -2936,10 +2946,10 @@ public partial class RegionCaptureWindow : Window
             return;
         }
 
-        Complete(regions, includeWindowInfo: false);
+        Complete(regions, trigger, includeWindowInfo: false);
     }
 
-    private void CompleteActiveMonitor()
+    private void CompleteActiveMonitor(string trigger)
     {
         if (_request == null)
         {
@@ -2962,29 +2972,31 @@ public partial class RegionCaptureWindow : Window
             screen.Bounds.Height);
         Complete(RegionSelectionOverlay.Intersect(relative,
             new Rect(0, 0, _imageWidth, _imageHeight)),
+            trigger,
             includeWindowInfo: false);
     }
 
-    private void CompleteSelection()
+    private void CompleteSelection(string trigger)
     {
-        Complete(GetSelectedRegions());
+        Complete(GetSelectedRegions(), trigger);
     }
 
-    private void Complete(Rect selection, bool includeWindowInfo = true)
+    private void Complete(Rect selection, string trigger, bool includeWindowInfo = true)
     {
-        Complete([CaptureRegion.FromRectangle(selection)], includeWindowInfo);
+        Complete([CaptureRegion.FromRectangle(selection)], trigger, includeWindowInfo);
     }
 
-    private void Complete(IReadOnlyList<Rect> selections, bool includeWindowInfo)
+    private void Complete(IReadOnlyList<Rect> selections, string trigger, bool includeWindowInfo)
     {
-        Complete(selections.Select(CaptureRegion.FromRectangle).ToList(), includeWindowInfo);
+        Complete(selections.Select(CaptureRegion.FromRectangle).ToList(), trigger, includeWindowInfo);
     }
 
     /// <summary>
     /// Captures the bounds of <paramref name="selections"/>. With more than one region, or an ellipse or freehand
     /// region, pixels outside every region are transparent, matching the classic region capture.
+    /// <paramref name="trigger"/> says what ended the capture, for the log.
     /// </summary>
-    private void Complete(IReadOnlyList<CaptureRegion> selections, bool includeWindowInfo = true)
+    private void Complete(IReadOnlyList<CaptureRegion> selections, string trigger, bool includeWindowInfo = true)
     {
         if (!IsGeometryInputAllowed || _request == null)
         {
@@ -3043,7 +3055,7 @@ public partial class RegionCaptureWindow : Window
 
         if (output == null)
         {
-            CancelCapture();
+            CancelCapture("the selected area could not be read");
             return;
         }
 
@@ -3100,6 +3112,7 @@ public partial class RegionCaptureWindow : Window
             _viewModel?.IsDirty == true,
             windowHandle);
         RegionCaptureIntegration.SetLastRegion(screenRectangle, regions.Select(ToScreenRectangle).ToArray());
+        EndReason = regions.Count > 1 ? $"{trigger}, {regions.Count} regions" : trigger;
         _closing = true;
         ReleaseCursorClip();
 
@@ -3155,13 +3168,14 @@ public partial class RegionCaptureWindow : Window
         return _windows.FirstOrDefault(window => window.IsWindow && window.Rectangle.Contains(point))?.GetWindowInfo();
     }
 
-    private void CancelCapture()
+    private void CancelCapture(string reason)
     {
         if (_closing)
         {
             return;
         }
 
+        EndReason = reason;
         _closing = true;
         _pendingResult = null;
         ReleaseCursorClip();

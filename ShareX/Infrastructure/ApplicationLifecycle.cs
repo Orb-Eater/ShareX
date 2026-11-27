@@ -87,6 +87,7 @@ internal static class ApplicationLifecycle
             return;
         }
 
+        Program.FlushEditorLogRepeats();
         DebugHelper.WriteLine("ShareX closing.");
         StartupWarmupCoordinator.Cancel();
         IdleMemoryCoordinator.Shutdown();

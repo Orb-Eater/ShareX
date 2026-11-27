@@ -71,8 +71,10 @@ namespace ShareX.HelpersLib
         public static bool CopyImage(Image img, string fileName, out ArraySegment<byte> png)
         {
             if (img == null) { png = default; return false; }
+            string size = "unknown size";
             try
             {
+                size = $"{img.Width}x{img.Height}";
                 if (!OperatingSystem.IsWindows())
                 {
                     png = DesktopServices.Run(() => CopyImageAsync(img, fileName));
@@ -90,6 +92,7 @@ namespace ShareX.HelpersLib
                     WindowsClipboard.Intent intent = WindowsClipboard.Register(window);
                     using PreparedClipboardImage image = PrepareImageHandles(img, fileName);
                     bool copied = owner.TryGetPlatformHandle()?.Handle == window && WindowsClipboard.Commit(window, intent, image);
+                    LogImageCopy(image, copied);
                     png = copied ? image.Png : default;
                     return copied;
                 }
@@ -105,18 +108,21 @@ namespace ShareX.HelpersLib
                     using PreparedClipboardImage image = PrepareImageHandles(img, fileName);
                     bool copied = Avalonia.Threading.Dispatcher.UIThread.Invoke(() =>
                         owner.TryGetPlatformHandle()?.Handle == window && WindowsClipboard.Commit(window, intent, image));
+                    LogImageCopy(image, copied);
                     png = copied ? image.Png : default;
                     return copied;
                 }
             }
-            catch (Exception e) { DebugHelper.WriteException(e, "Clipboard copy image failed."); png = default; return false; }
+            catch (Exception e) { DebugHelper.WriteException(e, $"Clipboard copy image failed ({size})."); png = default; return false; }
         }
 
         public static async Task<ArraySegment<byte>> CopyImageAsync(Image img, string fileName = null)
         {
             if (img == null) return default;
+            string size = "unknown size";
             try
             {
+                size = $"{img.Width}x{img.Height}";
                 if (!OperatingSystem.IsWindows())
                 {
                     using MemoryStream portable = new();
@@ -133,9 +139,10 @@ namespace ShareX.HelpersLib
                 using PreparedClipboardImage image = await Task.Run(() => PrepareImageHandles(img, fileName));
                 bool copied = await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() =>
                     owner.TryGetPlatformHandle()?.Handle == window && WindowsClipboard.Commit(window, intent, image));
+                LogImageCopy(image, copied);
                 return copied ? image.Png : default;
             }
-            catch (Exception e) { DebugHelper.WriteException(e, "Clipboard copy image failed."); return default; }
+            catch (Exception e) { DebugHelper.WriteException(e, $"Clipboard copy image failed ({size})."); return default; }
         }
 
         internal sealed class PreparedClipboardImage : IDisposable
@@ -144,6 +151,9 @@ namespace ShareX.HelpersLib
             internal IntPtr DibHandle;
             internal IntPtr HtmlHandle;
             internal ArraySegment<byte> Png;
+            // For the log line, set before Commit hands the handles to Windows: "5120x1440", "DIB 21600 KB + PNG 2391 KB + HTML".
+            internal string Size;
+            internal string Formats;
 
             public void Dispose()
             {
@@ -151,6 +161,14 @@ namespace ShareX.HelpersLib
                 if (PngHandle != IntPtr.Zero) { WindowsClipboard.FreeHGlobal(PngHandle); PngHandle = IntPtr.Zero; }
                 if (DibHandle != IntPtr.Zero) { WindowsClipboard.FreeHGlobal(DibHandle); DibHandle = IntPtr.Zero; }
             }
+        }
+
+        // One line per image copy: the size and formats tell what another app could paste.
+        private static void LogImageCopy(PreparedClipboardImage image, bool copied)
+        {
+            DebugHelper.WriteLine(copied
+                ? $"Clipboard: image {image.Size} written as {image.Formats}."
+                : $"Clipboard: image {image.Size} was not written ({image.Formats}): the clipboard changed while it was being prepared, or its window closed.");
         }
 
         internal static PreparedClipboardImage PrepareImageHandles(Image img, string fileName = null)
@@ -163,9 +181,12 @@ namespace ShareX.HelpersLib
                     new SkiaSharp.SKPngEncoderOptions(SkiaSharp.SKPngEncoderFilterFlags.AllFilters, 1));
                 stream.TryGetBuffer(out image.Png);
                 image.PngHandle = WindowsClipboard.AllocHGlobal(image.Png.AsSpan());
-                image.DibHandle = CreateDibHGlobal(img, out _);
+                image.DibHandle = CreateDibHGlobal(img, out int dibBytes);
                 string html = CreateImageHtml(fileName);
                 if (html != null) image.HtmlHandle = WindowsClipboard.AllocHGlobal(Encoding.UTF8.GetBytes(html + "\0"));
+                image.Size = $"{img.Width}x{img.Height}";
+                // KB rounded up, so a small image never shows as 0 KB.
+                image.Formats = $"DIB {(dibBytes + 1023) / 1024} KB + PNG {(image.Png.Count + 1023) / 1024} KB" + (html != null ? " + HTML" : "");
                 return image;
             }
             catch { image.Dispose(); throw; }
