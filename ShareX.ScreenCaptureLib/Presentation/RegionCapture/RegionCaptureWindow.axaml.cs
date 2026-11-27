@@ -236,8 +236,10 @@ public partial class RegionCaptureWindow : Window
     protected override void OnKeyDown(KeyEventArgs e)
     {
         // Focus navigation takes Tab before the editor's toolbar hotkeys see it, so a toolbar hotkey on Tab, such as
-        // the rectangle region's default one, is used here.
+        // the rectangle region's default one, is used here. Not while a text box is typed in (a caption, a slider's
+        // number): Tab there must not switch tools.
         if (_keyboardInputEnabled && !_closing && _request != null && e.Key == Key.Tab &&
+            e.Source is not TextBox && FocusManager?.GetFocusedElement() is not TextBox &&
             _viewModel is { IsModalOpen: false } viewModel && viewModel.TrySelectToolForToolbarHotkey(e.Key, e.KeyModifiers))
         {
             e.Handled = true;
