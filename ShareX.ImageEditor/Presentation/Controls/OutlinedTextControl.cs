@@ -235,7 +235,7 @@ namespace ShareX.ImageEditor.Presentation.Controls
                     // Fade the whole fill once: colour-font palettes need opacity as well as the text brush.
                     // Greyscale smoothing: the default subpixel smoothing left coloured fringes on the letters in the
                     // saved image. Colour emoji keep their colours.
-                    using (context.PushRenderOptions(new RenderOptions { TextRenderingMode = TextRenderingMode.Antialias }))
+                    using (context.PushTextOptions(new TextOptions { TextRenderingMode = TextRenderingMode.Antialias }))
                     using (context.PushOpacity(textColor.A / 255.0))
                     {
                         context.DrawText(formattedText, origin);
