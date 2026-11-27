@@ -283,7 +283,7 @@ internal sealed class ThumbnailItemViewModel : INotifyPropertyChanged, IDisposab
         }
     }
 
-    public void RefreshFromOwnedImage(DrawingBitmap image)
+    public void RefreshFromOwnedImage(DrawingBitmap image, ReadOnlyMemory<byte> savedPreview = default)
     {
         RefreshMetadata();
 
@@ -293,7 +293,7 @@ internal sealed class ThumbnailItemViewModel : INotifyPropertyChanged, IDisposab
             return;
         }
 
-        StartThumbnailRefresh(null, image);
+        StartThumbnailRefresh(null, image, savedPreview);
     }
 
     private void RefreshMetadata()
@@ -393,18 +393,18 @@ internal sealed class ThumbnailItemViewModel : INotifyPropertyChanged, IDisposab
     // Width and Height are layout units; decode at the monitor's pixel density so previews stay sharp on high-DPI displays.
     internal static double RenderScaling { get; set; } = 1;
 
-    private void StartThumbnailRefresh(string? filePath, DrawingBitmap? image)
+    private void StartThumbnailRefresh(string? filePath, DrawingBitmap? image, ReadOnlyMemory<byte> savedPreview = default)
     {
         int version = ++_refreshVersion;
         double scaling = double.IsFinite(RenderScaling) && RenderScaling > 1 ? RenderScaling : 1;
         int width = (int)Math.Ceiling(Width * scaling);
         int height = (int)Math.Ceiling(Height * scaling);
-        _ = RefreshThumbnailAsync(version, width, height, filePath, image);
+        _ = RefreshThumbnailAsync(version, width, height, filePath, image, savedPreview);
     }
 
-    private async Task RefreshThumbnailAsync(int version, int width, int height, string? filePath, DrawingBitmap? image)
+    private async Task RefreshThumbnailAsync(int version, int width, int height, string? filePath, DrawingBitmap? image, ReadOnlyMemory<byte> savedPreview)
     {
-        Bitmap? bitmap = await System.Threading.Tasks.Task.Run(() => CreateThumbnail(width, height, filePath, image));
+        Bitmap? bitmap = await System.Threading.Tasks.Task.Run(() => CreateThumbnail(width, height, filePath, image, savedPreview));
 
         await Dispatcher.UIThread.InvokeAsync(() =>
         {
@@ -422,10 +422,21 @@ internal sealed class ThumbnailItemViewModel : INotifyPropertyChanged, IDisposab
         });
     }
 
-    private static Bitmap? CreateThumbnail(int width, int height, string? filePath, DrawingBitmap? image)
+    private static Bitmap? CreateThumbnail(int width, int height, string? filePath, DrawingBitmap? image, ReadOnlyMemory<byte> savedPreview)
     {
         try
         {
+            if (!savedPreview.IsEmpty && System.Runtime.InteropServices.MemoryMarshal.TryGetArray(savedPreview, out var bytes))
+            {
+                try
+                {
+                    using MemoryStream stream = new(bytes.Array!, bytes.Offset, bytes.Count, false);
+                    using DrawingBitmap? decoded = DrawingBitmap.Decode(stream);
+                    if (decoded != null)
+                        return BitmapConversionHelpers.CreatePreview(decoded, new Avalonia.PixelSize(width, height));
+                }
+                catch (Exception e) { DebugHelper.WriteException(e); }
+            }
             if (image != null)
             {
                 return BitmapConversionHelpers.CreatePreview(image, new Avalonia.PixelSize(width, height));

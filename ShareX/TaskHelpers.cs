@@ -433,7 +433,7 @@ namespace ShareX
             EImageFormat imageFormat = Enum.IsDefined(taskSettings.ImageSettings.ImageFormat) ? taskSettings.ImageSettings.ImageFormat : EImageFormat.PNG;
             bool autoUseJPEG = taskSettings.ImageSettings.ImageAutoUseJPEG && imageFormat != EImageFormat.JPEG;
             long jpegSizeLimit = (long)taskSettings.ImageSettings.ImageAutoUseJPEGSize * 1000;
-            bool pngSizeLimitExceeded = false;
+            bool pngSizeLimitExceeded = false, encodingFailed = false;
             var options = GetPNGEncoderOptions(taskSettings.ImageSettings);
             if (OperatingSystem.IsWindows() && clipboardPng.Count > 0 && imageFormat == EImageFormat.PNG &&
                 taskSettings.ImageSettings.ImagePNGBitDepth == PNGBitDepth.Default &&
@@ -450,7 +450,7 @@ namespace ShareX
                     taskSettings.ImageSettings.ImageJPEGQuality, taskSettings.ImageSettings.ImageGIFQuality,
                     options, taskSettings.ImageSettings.ImageJPEGSubsampling,
                     taskSettings.ImageSettings.ImageBMPBitDepth, GetWebPEncoderOptions(taskSettings.ImageSettings),
-                    autoUseJPEG ? jpegSizeLimit : long.MaxValue, out pngSizeLimitExceeded);
+                    autoUseJPEG ? jpegSizeLimit : long.MaxValue, out pngSizeLimitExceeded, out encodingFailed);
             }
             imageData.ImageFormat = imageFormat;
 
@@ -475,6 +475,10 @@ namespace ShareX
                 imageData.ImageFormat = EImageFormat.JPEG;
             }
 
+            imageData.HasLosslessPreview = !encodingFailed && imageData.ImageFormat == EImageFormat.PNG &&
+                img.AlphaType == SKAlphaType.Opaque && img.ColorSpace == null &&
+                img.ColorType is SKColorType.Bgra8888 or SKColorType.Rgba8888 &&
+                taskSettings.ImageSettings.ImagePNGBitDepth == PNGBitDepth.Default;
             return imageData;
         }
 
@@ -506,7 +510,7 @@ namespace ShareX
             return SaveImageAsStream(img, imageFormat, taskSettings.ImageSettings.ImagePNGBitDepth,
                 taskSettings.ImageSettings.ImageJPEGQuality, taskSettings.ImageSettings.ImageGIFQuality,
                 GetPNGEncoderOptions(taskSettings.ImageSettings), taskSettings.ImageSettings.ImageJPEGSubsampling,
-                taskSettings.ImageSettings.ImageBMPBitDepth, GetWebPEncoderOptions(taskSettings.ImageSettings), long.MaxValue, out _);
+                taskSettings.ImageSettings.ImageBMPBitDepth, GetWebPEncoderOptions(taskSettings.ImageSettings), long.MaxValue, out _, out _);
         }
 
         private static SKWebpEncoderOptions GetWebPEncoderOptions(TaskSettingsImage settings)
@@ -533,15 +537,16 @@ namespace ShareX
         {
             return SaveImageAsStream(img, imageFormat, pngBitDepth, jpegQuality, gifQuality,
                 SKPngEncoderOptions.Default, jpegSubsampling, bmpBitDepth, SkiaImageHelpers.GetWebPEncoderOptions(90, false, 75),
-                long.MaxValue, out _);
+                long.MaxValue, out _, out _);
         }
 
         private static MemoryStream SaveImageAsStream(Image img, EImageFormat imageFormat, PNGBitDepth pngBitDepth,
             int jpegQuality, GIFQuality gifQuality, SKPngEncoderOptions pngOptions, SKJpegEncoderDownsample jpegSubsampling,
-            BMPBitDepth bmpBitDepth, SKWebpEncoderOptions webpOptions, long pngSizeLimit, out bool pngSizeLimitExceeded)
+            BMPBitDepth bmpBitDepth, SKWebpEncoderOptions webpOptions, long pngSizeLimit, out bool pngSizeLimitExceeded, out bool encodingFailed)
         {
             MemoryStream ms = new MemoryStream();
             pngSizeLimitExceeded = false;
+            encodingFailed = false;
 
             try
             {
@@ -582,6 +587,7 @@ namespace ShareX
             }
             catch (Exception e)
             {
+                encodingFailed = true;
                 DebugHelper.WriteException(e);
                 e.ShowError();
             }

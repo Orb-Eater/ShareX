@@ -1435,6 +1435,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             return;
         }
 
+        var savedPreview = task.SavedPreview;
         DrawingBitmap imageCopy;
 
         try
@@ -1461,7 +1462,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
             if (item != null)
             {
-                item.RefreshFromOwnedImage(imageCopy);
+                item.RefreshFromOwnedImage(imageCopy, savedPreview);
             }
             else
             {

@@ -38,12 +38,30 @@ namespace ShareX
         public MemoryStream ImageStream { get; set; }
         public EImageFormat ImageFormat { get; set; }
 
-        public bool Write(string filePath)
+        internal bool HasLosslessPreview { get; set; }
+
+        public bool Write(string filePath) => Write(filePath, false, out _);
+
+        internal bool Write(string filePath, bool capturePreview, out ReadOnlyMemory<byte> preview)
         {
+            preview = default;
             try
             {
                 if (ImageStream != null && !string.IsNullOrEmpty(filePath))
                 {
+                    if (capturePreview && HasLosslessPreview)
+                    {
+                        byte[] snapshot = ImageStream.ToArray();
+                        using MemoryStream saved = new(snapshot, 0, snapshot.Length, false, true);
+                        saved.Position = ImageStream.Position;
+                        try
+                        {
+                            if (!saved.WriteToFile(filePath)) return false;
+                            preview = snapshot;
+                            return true;
+                        }
+                        finally { ImageStream.Position = saved.Position; }
+                    }
                     return ImageStream.WriteToFile(filePath);
                 }
             }

@@ -61,6 +61,7 @@ namespace ShareX
         public bool EarlyURLCopied { get; private set; }
         public Stream Data { get; private set; }
         public Bitmap Image { get; private set; }
+        internal ReadOnlyMemory<byte> SavedPreview { get; private set; }
         public bool KeepImage { get; set; }
         public string Text { get; private set; }
 
@@ -633,6 +634,7 @@ namespace ShareX
                 AfterCaptureTasks.UploadImageToHost, AfterCaptureTasks.AnalyzeImage))
             {
                 ImageData imageData = TaskHelpers.PrepareImage(Image, Info.TaskSettings, clipboardPng);
+                bool capturePreview = ImageReady != null && !Info.TaskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.PerformActions);
                 Data = imageData.ImageStream;
                 Info.FileName = Path.ChangeExtension(Info.FileName, imageData.ImageFormat.GetFileExtension());
 
@@ -644,8 +646,11 @@ namespace ShareX
                     if (!string.IsNullOrEmpty(filePath))
                     {
                         Info.FilePath = filePath;
-                        imageData.Write(Info.FilePath);
-                        DebugHelper.WriteLine("Image saved to file: " + Info.FilePath);
+                        if (imageData.Write(Info.FilePath, capturePreview, out var snapshot))
+                        {
+                            SavedPreview = snapshot;
+                            DebugHelper.WriteLine("Image saved to file: " + Info.FilePath);
+                        }
                     }
                 }
 
@@ -668,6 +673,7 @@ namespace ShareX
                         // uploading, then use the same data as the saved file.
                         if (SkiaImageHelpers.TryGetImageFormat(selectedPath, out EImageFormat selectedFormat) && selectedFormat != imageData.ImageFormat)
                         {
+                            imageData.HasLosslessPreview = false;
                             imageData.ImageStream.Dispose();
                             imageData.ImageStream = TaskHelpers.SaveImageAsStream(Image, selectedFormat, Info.TaskSettings);
                             imageData.ImageFormat = selectedFormat;
@@ -676,7 +682,8 @@ namespace ShareX
 
                         Info.FilePath = selectedPath;
                         HelpersOptions.LastSaveDirectory = Path.GetDirectoryName(Info.FilePath);
-                        imageSaved = imageData.Write(Info.FilePath);
+                        imageSaved = imageData.Write(Info.FilePath, capturePreview, out var snapshot);
+                        SavedPreview = snapshot;
                         if (imageSaved) DebugHelper.WriteLine("Image saved to file with dialog: " + Info.FilePath);
                     } while (!imageSaved);
                 }
@@ -1167,7 +1174,8 @@ namespace ShareX
                 {
                     using (image)
                     {
-                        ImageReady(this, image);
+                        try { ImageReady(this, image); }
+                        finally { SavedPreview = default; }
                     }
                 });
             }
