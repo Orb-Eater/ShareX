@@ -41,6 +41,7 @@ public sealed class HotkeySettingsViewModel : INotifyPropertyChanged, IDisposabl
     private HotkeySettingsItem? _capturingItem;
     private bool _areHotkeysDisabled;
     private bool _isResetConfirmationVisible;
+    private bool _watchesMouseAlways;
     private bool _disposed;
 
     public ObservableCollection<HotkeySettingsItem> Items { get; } = [];
@@ -81,6 +82,16 @@ public sealed class HotkeySettingsViewModel : INotifyPropertyChanged, IDisposabl
     {
         get => _areHotkeysDisabled;
         private set => SetField(ref _areHotkeysDisabled, value);
+    }
+
+    /// <summary>The row whose hotkey is being recorded, if any.</summary>
+    public HotkeySettingsItem? CapturingItem => _capturingItem;
+
+    /// <summary>Some hotkey is a mouse button without a modifier, so ShareX watches the mouse all the time.</summary>
+    public bool WatchesMouseAlways
+    {
+        get => _watchesMouseAlways;
+        private set => SetField(ref _watchesMouseAlways, value);
     }
 
     public bool IsResetConfirmationVisible
@@ -260,6 +271,18 @@ public sealed class HotkeySettingsViewModel : INotifyPropertyChanged, IDisposabl
         NotifyCollectionStateChanged();
     }
 
+    private void UpdateWatchesMouseAlways()
+    {
+        bool watches = false;
+
+        foreach (HotkeySettingsItem item in Items)
+        {
+            watches |= item.WatchesMouseAlways;
+        }
+
+        WatchesMouseAlways = watches;
+    }
+
     private void RefreshAll()
     {
         foreach (HotkeySettingsItem item in Items)
@@ -268,6 +291,7 @@ public sealed class HotkeySettingsViewModel : INotifyPropertyChanged, IDisposabl
         }
 
         AreHotkeysDisabled = _service.AreHotkeysDisabled;
+        UpdateWatchesMouseAlways();
     }
 
     private void OnServiceStateChanged(object? sender, EventArgs e)
@@ -279,6 +303,7 @@ public sealed class HotkeySettingsViewModel : INotifyPropertyChanged, IDisposabl
     {
         OnPropertyChanged(nameof(CanMove));
         OnPropertyChanged(nameof(IsEmpty));
+        UpdateWatchesMouseAlways();
     }
 
     public void Dispose()
