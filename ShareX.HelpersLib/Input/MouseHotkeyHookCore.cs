@@ -52,9 +52,6 @@ public sealed unsafe class MouseHotkeyHookCore
     public MouseHotkeyMatcher Matcher { get; private set; } = MouseHotkeyMatcher.Empty;
     public ModifierKeyTracker HeldKeys { get; } = new();
 
-    /// <summary>Tick of the last event the hook or the raw keyboard saw (the dropped-hook check compares it with Windows' last input).</summary>
-    public int LastEventTick { get; set; }
-
     /// <summary>Exceptions caught inside the hook callback (they are logged later, never from inside the callback).</summary>
     public int CallbackErrors { get; private set; }
 
@@ -62,8 +59,9 @@ public sealed unsafe class MouseHotkeyHookCore
     /// <param name="readModifierKeys">Physical modifier keys held right now, as <see cref="ModifierKeyTracker"/> bits.</param>
     /// <param name="fire">Runs a matched hotkey (posts it to the UI thread).</param>
     /// <param name="pressStateChanged">Called after a press or release was hidden, so the hook can be re-armed or removed.</param>
-    /// <param name="pressesIgnored">True while a hotkey press would be ignored anyway (fullscreen app with the fullscreen rule on);
-    /// the hook then does not arm for modifiers and leaves matching clicks alone. Null: never.</param>
+    /// <param name="pressesIgnored">True while a hotkey press would be ignored anyway (a hotkey is being recorded in Hotkey
+    /// settings, or a fullscreen app is in front with the fullscreen rule on): the hook is then not wanted and leaves matching
+    /// clicks alone. Null: never.</param>
     public MouseHotkeyHookCore(Func<Modifiers> readModifiers, Func<int> readModifierKeys, Action<MouseHotkeyBinding> fire, Action pressStateChanged,
         Func<bool> pressesIgnored = null)
     {
@@ -75,62 +73,61 @@ public sealed unsafe class MouseHotkeyHookCore
     }
 
     /// <summary>
-    /// The hook is worth having: a hidden press still waits for its release, a binding has no modifier (always on), or a
-    /// binding matches the keys held now and its press would not be ignored (fullscreen rule).
+    /// The hook is worth having: a hidden press still waits for its release, or a press could run a hotkey right now
+    /// (a binding without modifier, or one whose modifiers are held) and would not be ignored.
     /// </summary>
-    public bool WantsHook => !Matcher.IsEmpty && (press.HasPendingRelease || Matcher.NeedsHookAlways
-        || (Matcher.ShouldArm(HeldKeys.Held) && !pressesIgnored()));
+    public bool WantsHook => press.HasPendingRelease
+        || (!Matcher.IsEmpty && Matcher.ShouldArm(HeldKeys.Held) && !pressesIgnored());
 
     public bool HasPendingRelease => press.HasPendingRelease;
 
+    /// <summary>New bindings. A hidden press keeps waiting for its release even if its hotkey was just removed.</summary>
     public void SetMatcher(MouseHotkeyMatcher matcher)
     {
         Matcher = matcher ?? MouseHotkeyMatcher.Empty;
-        if (Matcher.IsEmpty) press.Clear();
     }
 
     /// <summary>
     /// The low-level mouse hook callback body. Returns true when the event must be hidden.
     /// <paramref name="lParam"/> points at an MSLLHOOKSTRUCT; it is only read for side-button events.
-    /// Anything that is not a side button costs a tick store and two compares.
+    /// Anything that is not a side button costs two compares.
     /// </summary>
     public bool OnHookEvent(int nCode, nint wParam, nint lParam)
     {
-        LastEventTick = Environment.TickCount;
         if (nCode < 0 || (wParam != WM_XBUTTONDOWN && wParam != WM_XBUTTONUP)) return false;
         return OnSideButton(wParam == WM_XBUTTONDOWN, *(uint*)(lParam + MouseDataOffset) >> 16);
     }
 
     private bool OnSideButton(bool isDown, uint xButton)
     {
+        MouseHookAction action = MouseHookAction.Pass;
+        bool hadPending = press.HasPendingRelease;
         try
         {
-            bool hadPending = press.HasPendingRelease;
-            MouseHookAction action = press.OnButton(Matcher, isDown, (int)xButton, readModifiers, pressesIgnored, out MouseHotkeyBinding match);
-            if (press.HasPendingRelease && !hadPending) pendingReleaseSince = LastEventTick;
+            action = press.OnButton(Matcher, isDown, (int)xButton, readModifiers, pressesIgnored, out MouseHotkeyBinding match);
+            if (press.HasPendingRelease && !hadPending) pendingReleaseSince = Environment.TickCount;
             if (action == MouseHookAction.SwallowAndFire) fire(match);
             if (action != MouseHookAction.Pass || hadPending != press.HasPendingRelease) pressStateChanged();
-            return action != MouseHookAction.Pass;
         }
         catch
         {
-            // Never let an exception leave a native callback; let the event through instead.
+            // Never let an exception leave a native callback. If the press was already counted as hidden, keep hiding it,
+            // so its release (which will be hidden) is never seen without its press.
             CallbackErrors++;
-            return false;
         }
+        return action != MouseHookAction.Pass;
     }
 
     /// <summary>One Raw Input keyboard event. Returns true if it changed which modifiers are held.</summary>
     public bool OnRawKeyboard(ushort vKey, ushort makeCode, ushort flags)
     {
-        LastEventTick = Environment.TickCount;
         Modifiers before = HeldKeys.Held;
         return HeldKeys.OnRawKey(vKey, makeCode, flags, readModifierKeys) && HeldKeys.Held != before;
     }
 
     /// <summary>
     /// Periodic guard while the hook is on: re-reads the modifier keys (a missed key-up cannot keep it armed) and forgets
-    /// a hidden press whose release never came. Returns true if anything changed.
+    /// a hidden press whose release never came. <paramref name="now"/> is Environment.TickCount. Returns true if anything changed.
     /// </summary>
     public bool OnGuardTick(int now)
     {

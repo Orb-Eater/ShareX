@@ -42,6 +42,11 @@ public interface IHotkeyHost : IDisposable
     /// the host may also use it to leave input alone while a fullscreen app is in front.
     /// </summary>
     bool DisableHotkeysOnFullscreen { get; set; }
+    /// <summary>
+    /// True while Hotkey settings records a hotkey: presses are not run (HotkeyManager checks this too), and the host
+    /// leaves mouse side-button clicks alone so the recording box can see them.
+    /// </summary>
+    bool IgnoreHotkeys { get; set; }
     void RegisterHotkey(HotkeyInfo hotkeyInfo);
     bool UnregisterHotkey(HotkeyInfo hotkeyInfo);
     void Initialize();

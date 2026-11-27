@@ -37,7 +37,17 @@ namespace ShareX
     public class HotkeyManager
     {
         public List<HotkeySettings> Hotkeys { get; private set; }
-        public bool IgnoreHotkeys { get; set; }
+        public bool IgnoreHotkeys
+        {
+            get => ignoreHotkeys;
+            set
+            {
+                ignoreHotkeys = value;
+                hotkeyHost.IgnoreHotkeys = value;
+            }
+        }
+
+        private bool ignoreHotkeys;
 
         public delegate void HotkeyTriggerEventHandler(HotkeySettings hotkeySetting);
         public delegate void HotkeysToggledEventHandler(bool hotkeysEnabled);

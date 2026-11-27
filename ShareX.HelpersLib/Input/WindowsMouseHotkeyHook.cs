@@ -37,25 +37,28 @@ namespace ShareX.HelpersLib;
 ///   message number for anything that is not a side button.
 /// - When every mouse hotkey has a modifier, the hook is installed only while one of those modifier sets is held.
 ///   The held keys come from Raw Input (keyboard, RIDEV_INPUTSINK), which only reads and never delays a key.
+/// - It is also off while a hotkey press would be ignored anyway: while Hotkey settings records a hotkey, and in a
+///   fullscreen app when "disable hotkeys on fullscreen" is on (a foreground-change event keeps that up to date).
 /// - A matched press is hidden together with its release, and posted to the hotkey host's window as WM_HOTKEY, so it
 ///   goes through exactly the same path as a keyboard hotkey (repeat limit, disabled hotkeys, fullscreen rule).
-/// - While the hook is on, a timer re-reads the modifier keys (a missed key-up cannot keep it armed) and checks that
-///   Windows has not dropped the hook (LowLevelHooksTimeout); a dropped hook is installed again and logged.
+/// - While the hook is on, a timer re-reads the modifier keys (a missed key-up cannot keep it armed), forgets a release
+///   that never came, and every 2 s installs a fresh hook before removing the old one, so a hook Windows dropped
+///   (LowLevelHooksTimeout) is replaced without a gap; a failed removal means it was dropped, and is logged.
 /// </summary>
 internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
 {
     private const int WH_MOUSE_LL = 14;
-    private const uint WM_INPUT = 0x00FF, WM_TIMER = 0x0113, WM_HOTKEY = 0x0312, WM_APP = 0x8000;
+    private const uint WM_INPUT = 0x00FF, WM_TIMER = 0x0113, WM_HOTKEY = 0x0312, WM_QUIT = 0x0012, WM_APP = 0x8000;
     private const uint WM_APP_BINDINGS = WM_APP + 1, WM_APP_EVALUATE = WM_APP + 2, WM_APP_QUIT = WM_APP + 3;
     private const uint RID_INPUT = 0x10000003, RIM_TYPEKEYBOARD = 1;
     private const uint RIDEV_REMOVE = 0x00000001, RIDEV_INPUTSINK = 0x00000100;
     private const ushort HID_USAGE_PAGE_GENERIC = 0x01, HID_USAGE_GENERIC_KEYBOARD = 0x06;
+    private const uint EVENT_SYSTEM_FOREGROUND = 0x0003, WINEVENT_OUTOFCONTEXT = 0x0000;
+    private const int THREAD_PRIORITY_TIME_CRITICAL = 15;
     private static readonly nint HWND_MESSAGE = -3;
     private const nuint GuardTimerId = 1;
     private const uint ArmedGuardIntervalMs = 250, AlwaysOnGuardIntervalMs = 1000;
-    /// <summary>Input Windows saw this long after the last event the hook saw means the hook was probably dropped.</summary>
-    private const int DroppedHookSlackMs = 1000;
-    private const int ReinstallMinIntervalMs = 5000;
+    private const long HookRefreshIntervalMs = 2000;
     private const string ClassName = "ShareX.MouseHotkeyHook";
 
     private const int VK_SHIFT = 0x10, VK_CONTROL = 0x11, VK_MENU = 0x12, VK_LWIN = 0x5B, VK_RWIN = 0x5C;
@@ -72,37 +75,35 @@ internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
     private readonly ManualResetEventSlim ready = new();
     private MouseHotkeyMatcher pendingMatcher = MouseHotkeyMatcher.Empty;
     private volatile bool fullscreenRule;
-    private bool started;
+    private volatile bool ignorePresses;
+    private volatile bool started;
+    private volatile uint threadNativeId;
+    private nint window;
 
     // Hook-thread state.
     private MouseHotkeyHookCore core;
-    private nint window;
     private nint hook;
+    private nint foregroundHook;
     private bool rawInputActive;
     private uint guardInterval;
-    private int lastReinstallTick;
-    private int reinstallCount;
+    private long lastRefreshTick;
+    private int droppedCount;
     private int loggedCallbackErrors;
 
-    private WindowsMouseHotkeyHook(nint hotkeyWindow, bool fullscreenRule)
+    private WindowsMouseHotkeyHook(nint hotkeyWindow, bool fullscreenRule, bool ignorePresses)
     {
         this.hotkeyWindow = hotkeyWindow;
         this.fullscreenRule = fullscreenRule;
-        thread = new Thread(Run)
-        {
-            IsBackground = true,
-            Name = "ShareX mouse hotkeys",
-            // Every mouse event in the system waits for this thread while the hook is on, so it must get the CPU at once.
-            Priority = ThreadPriority.Highest
-        };
+        this.ignorePresses = ignorePresses;
+        thread = new Thread(Run) { IsBackground = true, Name = "ShareX mouse hotkeys" };
     }
 
     /// <summary>Starts the hook thread. Returns null (and logs) if it could not be set up.</summary>
-    public static WindowsMouseHotkeyHook Start(nint hotkeyWindow, bool fullscreenRule)
+    public static WindowsMouseHotkeyHook Start(nint hotkeyWindow, bool fullscreenRule, bool ignorePresses)
     {
-        WindowsMouseHotkeyHook hook = new(hotkeyWindow, fullscreenRule);
+        WindowsMouseHotkeyHook hook = new(hotkeyWindow, fullscreenRule, ignorePresses);
         hook.thread.Start();
-        if (!hook.ready.Wait(TimeSpan.FromSeconds(5)) || !hook.started)
+        if (!hook.ready.Wait(TimeSpan.FromSeconds(2)) || !hook.started)
         {
             DebugHelper.WriteLine("Mouse hotkeys: unable to start the mouse hook thread.");
             hook.Dispose();
@@ -115,41 +116,51 @@ internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
     public void SetBindings(MouseHotkeyMatcher matcher)
     {
         Volatile.Write(ref pendingMatcher, matcher ?? MouseHotkeyMatcher.Empty);
-        nint target = Volatile.Read(ref window);
-        if (target != 0) PostMessage(target, WM_APP_BINDINGS, 0, 0);
+        Post(WM_APP_BINDINGS);
     }
 
     /// <summary>Turns the "disable hotkeys on fullscreen" rule on or off for the hook (any thread).</summary>
     public void SetFullscreenRule(bool enabled)
     {
         fullscreenRule = enabled;
+        Post(WM_APP_EVALUATE);
+    }
+
+    /// <summary>While true (Hotkey settings is recording), presses are not hotkeys: the hook leaves every click alone (any thread).</summary>
+    public void SetIgnorePresses(bool ignore)
+    {
+        ignorePresses = ignore;
+        Post(WM_APP_EVALUATE);
+    }
+
+    private void Post(uint message)
+    {
         nint target = Volatile.Read(ref window);
-        if (target != 0) PostMessage(target, WM_APP_EVALUATE, 0, 0);
+        if (target != 0) PostMessage(target, message, 0, 0);
     }
 
     public void Dispose()
     {
+        if (!thread.IsAlive) return;
         nint target = Volatile.Read(ref window);
-        if (thread.IsAlive)
+        if (target == 0 || !PostMessage(target, WM_APP_QUIT, 0, 0))
         {
-            if (target == 0 || !PostMessage(target, WM_APP_QUIT, 0, 0))
-            {
-                // No window (start failed half way): the loop may still be running, so stop it by thread message.
-                PostThreadMessage(threadNativeId, 0x0012 /* WM_QUIT */, 0, 0);
-            }
-            if (!thread.Join(TimeSpan.FromSeconds(2)))
-            {
-                DebugHelper.WriteLine("Mouse hotkeys: hook thread did not stop in time.");
-            }
+            // No window (start failed half way): the loop may still be running, so stop it by thread message.
+            PostThreadMessage(threadNativeId, WM_QUIT, 0, 0);
+        }
+        if (!thread.Join(TimeSpan.FromSeconds(2)))
+        {
+            DebugHelper.WriteLine("Mouse hotkeys: hook thread did not stop in time.");
         }
     }
-
-    private volatile uint threadNativeId;
 
     private void Run()
     {
         current = this;
         threadNativeId = GetCurrentThreadId();
+        // Every mouse event in the system waits for this thread while the hook is on, so it must get the CPU at once.
+        // It does almost nothing, so the top priority costs nothing else.
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         try
         {
             core = new MouseHotkeyHookCore(ReadModifiers, ReadModifierKeys, Fire, OnPressStateChanged, PressesIgnored);
@@ -161,7 +172,7 @@ internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
             rawInputActive = RegisterRawKeyboard(window);
             if (!rawInputActive)
             {
-                DebugHelper.WriteLine("Mouse hotkeys: Raw Input keyboard registration failed (error " + Marshal.GetLastPInvokeError() +
+                Log("Raw Input keyboard registration failed (error " + Marshal.GetLastPInvokeError() +
                     "); the mouse hook stays on while mouse hotkeys exist.");
             }
             started = true;
@@ -176,7 +187,7 @@ internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
         }
         catch (Exception e)
         {
-            DebugHelper.WriteException(e, "Mouse hotkeys: hook thread failed");
+            Log("hook thread failed: " + e);
         }
         finally
         {
@@ -184,6 +195,15 @@ internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
             current = null;
             ready.Set();
         }
+    }
+
+    /// <summary>
+    /// Logging takes a lock and may write a file; this thread must never wait for that while the hook is on,
+    /// so log lines are handed to the thread pool.
+    /// </summary>
+    private static void Log(string message)
+    {
+        ThreadPool.UnsafeQueueUserWorkItem(static text => DebugHelper.WriteLine("Mouse hotkeys: " + text), message, false);
     }
 
     private bool CreateMessageWindow()
@@ -204,7 +224,7 @@ internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
                     };
                     if (RegisterClassEx(&info) == 0)
                     {
-                        DebugHelper.WriteLine("Mouse hotkeys: RegisterClassEx failed, error " + Marshal.GetLastPInvokeError());
+                        Log("RegisterClassEx failed, error " + Marshal.GetLastPInvokeError());
                         return false;
                     }
                 }
@@ -218,7 +238,7 @@ internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
         }
         if (created == 0)
         {
-            DebugHelper.WriteLine("Mouse hotkeys: CreateWindowEx failed, error " + Marshal.GetLastPInvokeError());
+            Log("CreateWindowEx failed, error " + Marshal.GetLastPInvokeError());
             return false;
         }
         Volatile.Write(ref window, created);
@@ -237,14 +257,19 @@ internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
         return RegisterRawInputDevices(&device, 1, (uint)sizeof(RAWINPUTDEVICE));
     }
 
-    private void Cleanup()
+    /// <summary>
+    /// Removes the process's Raw Input keyboard registration, but only if it still points at this thread's window, so an
+    /// old hook thread that is slow to stop cannot remove the registration of the new one.
+    /// </summary>
+    private void UnregisterRawKeyboard()
     {
-        RemoveHook();
-        if (window != 0)
+        RAWINPUTDEVICE* devices = stackalloc RAWINPUTDEVICE[16];
+        uint count = 16;
+        uint found = GetRegisteredRawInputDevices(devices, &count, (uint)sizeof(RAWINPUTDEVICE));
+        if (found == uint.MaxValue) return;
+        for (uint i = 0; i < found; i++)
         {
-            KillTimer(window, GuardTimerId);
-            guardInterval = 0;
-            if (rawInputActive)
+            if (devices[i].usUsagePage == HID_USAGE_PAGE_GENERIC && devices[i].usUsage == HID_USAGE_GENERIC_KEYBOARD && devices[i].hwndTarget == window)
             {
                 RAWINPUTDEVICE device = new()
                 {
@@ -254,6 +279,22 @@ internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
                     hwndTarget = 0
                 };
                 RegisterRawInputDevices(&device, 1, (uint)sizeof(RAWINPUTDEVICE));
+                return;
+            }
+        }
+    }
+
+    private void Cleanup()
+    {
+        RemoveHook();
+        SetForegroundWatch(false);
+        if (window != 0)
+        {
+            KillTimer(window, GuardTimerId);
+            guardInterval = 0;
+            if (rawInputActive)
+            {
+                UnregisterRawKeyboard();
                 rawInputActive = false;
             }
             nint old = window;
@@ -273,11 +314,14 @@ internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
         Evaluate();
     }
 
-    /// <summary>Installs or removes the hook and the guard timer to match what the bindings need right now.</summary>
+    private bool WantsHook => rawInputActive ? core.WantsHook
+        : core.HasPendingRelease || (!core.Matcher.IsEmpty && !PressesIgnored());
+
+    /// <summary>Installs or removes the hook, the guard timer and the foreground watch to match what is needed right now.</summary>
     private void Evaluate()
     {
         MouseHotkeyMatcher matcher = core.Matcher;
-        bool wants = rawInputActive ? core.WantsHook : !matcher.IsEmpty;
+        bool wants = WantsHook;
         if (wants && hook == 0) InstallHook();
         else if (!wants && hook != 0)
         {
@@ -292,16 +336,19 @@ internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
             else SetTimer(window, GuardTimerId, interval, 0);
             guardInterval = interval;
         }
+
+        // Only with the fullscreen rule on does the foreground window decide anything.
+        SetForegroundWatch(fullscreenRule && !matcher.IsEmpty);
     }
 
     private void InstallHook()
     {
-        core.LastEventTick = Environment.TickCount;
         hook = SetWindowsHookEx(WH_MOUSE_LL, (nint)(delegate* unmanaged<int, nint, nint, nint>)&HookProc, GetModuleHandle(null), 0);
+        lastRefreshTick = Environment.TickCount64;
         if (hook == 0)
         {
             // The guard timer keeps running while the hook is wanted, so the next tick tries again.
-            DebugHelper.WriteLine("Mouse hotkeys: SetWindowsHookEx failed, error " + Marshal.GetLastPInvokeError());
+            Log("SetWindowsHookEx failed, error " + Marshal.GetLastPInvokeError());
         }
     }
 
@@ -315,39 +362,54 @@ internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
         }
     }
 
+    /// <summary>
+    /// Windows removes a low-level hook without notice if one call takes longer than LowLevelHooksTimeout (a stall of this
+    /// thread, e.g. a long GC pause). Install a fresh hook first, then remove the old one: no gap, and both run the same
+    /// code on this thread with the same state. If the old one cannot be removed, Windows had already dropped it.
+    /// </summary>
+    private void RefreshHook()
+    {
+        nint fresh = SetWindowsHookEx(WH_MOUSE_LL, (nint)(delegate* unmanaged<int, nint, nint, nint>)&HookProc, GetModuleHandle(null), 0);
+        lastRefreshTick = Environment.TickCount64;
+        if (fresh == 0) return; // keep the old one; try again next time
+        nint old = hook;
+        hook = fresh;
+        if (!UnhookWindowsHookEx(old))
+        {
+            droppedCount++;
+            Log("Windows had removed the mouse hook (probably LowLevelHooksTimeout); a new one is in place (" + droppedCount + ").");
+        }
+    }
+
+    private void SetForegroundWatch(bool enabled)
+    {
+        if (enabled && foregroundHook == 0)
+        {
+            // Out of context: Windows posts the event to this thread's queue later; nothing waits for it.
+            foregroundHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, 0,
+                (nint)(delegate* unmanaged<nint, uint, nint, int, int, uint, uint, void>)&ForegroundProc, 0, 0, WINEVENT_OUTOFCONTEXT);
+        }
+        else if (!enabled && foregroundHook != 0)
+        {
+            UnhookWinEvent(foregroundHook);
+            foregroundHook = 0;
+        }
+    }
+
     private void OnGuardTimer()
     {
-        int now = Environment.TickCount;
-        if (rawInputActive) core.OnGuardTick(now);
+        if (rawInputActive) core.OnGuardTick(Environment.TickCount);
 
         if (core.CallbackErrors != loggedCallbackErrors)
         {
             loggedCallbackErrors = core.CallbackErrors;
-            DebugHelper.WriteLine("Mouse hotkeys: " + loggedCallbackErrors + " error(s) inside the mouse hook callback; those events were let through.");
+            Log(loggedCallbackErrors + " error(s) inside the mouse hook callback; those events were let through.");
         }
 
-        if (hook != 0 && HookLooksDropped(now) && unchecked(now - lastReinstallTick) >= ReinstallMinIntervalMs)
-        {
-            lastReinstallTick = now;
-            reinstallCount++;
-            DebugHelper.WriteLine("Mouse hotkeys: the mouse hook stopped receiving input (Windows may have removed it after LowLevelHooksTimeout); installing it again (" +
-                reinstallCount + ").");
-            RemoveHook();
-            InstallHook();
-        }
+        if (hook != 0 && Environment.TickCount64 - lastRefreshTick >= HookRefreshIntervalMs) RefreshHook();
 
         // Also retries a hook that failed to install: Evaluate installs it whenever it is wanted and missing.
         Evaluate();
-    }
-
-    /// <summary>Windows saw input clearly after the last event our hook or our raw keyboard saw.</summary>
-    private bool HookLooksDropped(int now)
-    {
-        LASTINPUTINFO info = new() { cbSize = (uint)sizeof(LASTINPUTINFO) };
-        if (!GetLastInputInfo(&info)) return false;
-        int lastInput = unchecked((int)info.dwTime);
-        // Ignore input that is older than the last event we saw or that is still arriving.
-        return unchecked(lastInput - core.LastEventTick) > DroppedHookSlackMs && unchecked(now - lastInput) >= 0;
     }
 
     private void OnRawInput(nint handle)
@@ -375,10 +437,10 @@ internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
     private void OnPressStateChanged()
     {
         // Re-arm or remove the hook after the callback has returned, never inside it.
-        if (window != 0) PostMessage(window, WM_APP_EVALUATE, 0, 0);
+        Post(WM_APP_EVALUATE);
     }
 
-    private bool PressesIgnored() => fullscreenRule && IsForegroundFullscreen();
+    private bool PressesIgnored() => ignorePresses || (fullscreenRule && IsForegroundFullscreen());
 
     /// <summary>
     /// The same test as CaptureHelpers.IsActiveWindowFullscreen (which the UI thread applies to every hotkey press), in plain
@@ -433,6 +495,20 @@ internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
     }
 
     [UnmanagedCallersOnly]
+    private static void ForegroundProc(nint winEventHook, uint eventType, nint hwnd, int idObject, int idChild, uint eventThread, uint eventTime)
+    {
+        try
+        {
+            WindowsMouseHotkeyHook self = current;
+            if (self != null && self.window != 0) self.Evaluate();
+        }
+        catch (Exception e)
+        {
+            Log("foreground check failed: " + e);
+        }
+    }
+
+    [UnmanagedCallersOnly]
     private static nint WindowProc(nint hwnd, uint message, nint wParam, nint lParam)
     {
         try
@@ -463,7 +539,7 @@ internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
         }
         catch (Exception e)
         {
-            DebugHelper.WriteException(e, "Mouse hotkeys: window message failed");
+            Log("window message failed: " + e);
         }
         return DefWindowProc(hwnd, message, wParam, lParam);
     }
@@ -512,53 +588,54 @@ internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
         public uint dwFlags;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct LASTINPUTINFO
-    {
-        public uint cbSize, dwTime;
-    }
-
     [DllImport("user32.dll")]
     private static extern nint CallNextHookEx(nint hhk, int nCode, nint wParam, nint lParam);
-    [DllImport("user32.dll", SetLastError = true)]
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern nint SetWindowsHookEx(int idHook, nint lpfn, nint hMod, uint dwThreadId);
     [DllImport("user32.dll")]
-    private static extern int UnhookWindowsHookEx(nint hhk);
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool UnhookWindowsHookEx(nint hhk);
+    [DllImport("user32.dll")]
+    private static extern nint SetWinEventHook(uint eventMin, uint eventMax, nint module, nint callback, uint processId, uint threadId, uint flags);
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool UnhookWinEvent(nint winEventHook);
     [DllImport("user32.dll")]
     private static extern short GetAsyncKeyState(int vKey);
-    [DllImport("user32.dll", SetLastError = true)]
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern ushort RegisterClassEx(WNDCLASSEX* info);
-    [DllImport("user32.dll", SetLastError = true)]
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern nint CreateWindowEx(uint exStyle, char* className, char* title, uint style, int x, int y, int width, int height,
         nint parent, nint menu, nint instance, nint param);
     [DllImport("user32.dll")]
-    private static extern int DestroyWindow(nint hwnd);
-    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DestroyWindow(nint hwnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern nint DefWindowProc(nint hwnd, uint message, nint wParam, nint lParam);
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetMessage(MSG* msg, nint hwnd, uint min, uint max);
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern nint DispatchMessage(MSG* msg);
     [DllImport("user32.dll")]
     private static extern void PostQuitMessage(int exitCode);
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool PostMessage(nint hwnd, uint message, nint wParam, nint lParam);
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool PostThreadMessage(uint threadId, uint message, nint wParam, nint lParam);
     [DllImport("user32.dll")]
     private static extern nuint SetTimer(nint hwnd, nuint id, uint elapse, nint timerProc);
     [DllImport("user32.dll")]
-    private static extern int KillTimer(nint hwnd, nuint id);
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool KillTimer(nint hwnd, nuint id);
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool RegisterRawInputDevices(RAWINPUTDEVICE* devices, uint count, uint size);
     [DllImport("user32.dll")]
-    private static extern uint GetRawInputData(nint rawInput, uint command, void* data, uint* size, uint headerSize);
+    private static extern uint GetRegisteredRawInputDevices(RAWINPUTDEVICE* devices, uint* count, uint size);
     [DllImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetLastInputInfo(LASTINPUTINFO* info);
+    private static extern uint GetRawInputData(nint rawInput, uint command, void* data, uint* size, uint headerSize);
     [DllImport("user32.dll")]
     private static extern nint GetForegroundWindow();
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -568,11 +645,16 @@ internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
     private static extern bool GetWindowRect(nint hwnd, RECT* rect);
     [DllImport("user32.dll")]
     private static extern nint MonitorFromRect(RECT* rect, uint flags);
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetMonitorInfo(nint monitor, MONITORINFO* info);
     [DllImport("kernel32.dll")]
     private static extern uint GetCurrentThreadId();
+    [DllImport("kernel32.dll")]
+    private static extern nint GetCurrentThread();
+    [DllImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetThreadPriority(nint thread, int priority);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     private static extern nint GetModuleHandle(string moduleName);
 }
