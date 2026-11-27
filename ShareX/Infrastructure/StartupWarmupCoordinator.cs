@@ -105,6 +105,7 @@ internal static class StartupWarmupCoordinator
         token.IsCancellationRequested ||
         ApplicationLifecycle.IsClosing ||
         RegionCaptureIntegration.HasUserCaptureActivity ||
+        RegionCaptureIntegration.IsCaptureInFlight ||
         RegionCaptureIntegration.ActiveWindowCount > 0 ||
         TaskManager.IsBusySnapshot ||
         ScreenRecordManager.IsRecording;
@@ -212,6 +213,7 @@ internal static class StartupWarmupCoordinator
                 RegionCaptureIntegration.WarmUp();
                 Interlocked.Increment(ref _warmupCompletedCount);
                 DebugHelper.WriteLine($"Region capture warm-up: {Stopwatch.GetElapsedTime(start).TotalMilliseconds:0} ms");
+                IdleMemoryCoordinator.Schedule();
             }, DispatcherPriority.ApplicationIdle);
         }
         catch (Exception e)

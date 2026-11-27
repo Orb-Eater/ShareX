@@ -141,6 +141,7 @@ internal static class Program
             !ApplicationState.Settings.ShowTray;
         MainWindowIntegration.Initialize(hotkeyHost.TrayIconService, showMainWindow);
         SingleInstanceCommandRouter.MarkReady();
+        IdleMemoryCoordinator.Initialize();
         StartupWarmupCoordinator.Schedule();
 
         ShareX.Tools.MouseHighlighterManager.ActivateOnStartup(

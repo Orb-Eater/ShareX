@@ -45,7 +45,19 @@ namespace ShareX
         public static bool IsRecording
         {
             get => _isRecording;
-            private set => _isRecording = value;
+            private set
+            {
+                bool previous = _isRecording;
+                _isRecording = value;
+                if (value)
+                {
+                    IdleMemoryCoordinator.NotifyActivity();
+                }
+                else if (previous)
+                {
+                    IdleMemoryCoordinator.Schedule();
+                }
+            }
         }
 
         private static ScreenRecorder screenRecorder;

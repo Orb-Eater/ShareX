@@ -80,6 +80,7 @@ namespace ShareX
 
         private async Task CaptureInternalAsync(TaskSettings taskSettings, bool autoHideForm)
         {
+            IdleMemoryCoordinator.NotifyActivity();
             bool wait = false;
             bool showDesktopIcons = false;
             bool showMainForm = false;
@@ -132,6 +133,7 @@ namespace ShareX
                 }
 
                 AfterCapture(metadata, taskSettings);
+                IdleMemoryCoordinator.Schedule();
             }
         }
 

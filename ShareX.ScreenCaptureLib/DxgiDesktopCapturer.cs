@@ -781,6 +781,40 @@ public static unsafe partial class DxgiDesktopCapturer
     internal static void IncrementLiveSnapshotCount() => Interlocked.Increment(ref _liveSnapshotCount);
     internal static void DecrementLiveSnapshotCount() => Interlocked.Decrement(ref _liveSnapshotCount);
 
+    private static int _trimIdleCount;
+    internal static int TrimIdleCount => Volatile.Read(ref _trimIdleCount);
+
+    /// <summary>
+    /// Releases transient DXGI desktop duplications, staging/cached frame textures, and pooled CPU buffers,
+    /// and trims idle D3D11 devices while keeping the warm devices themselves alive so the next capture stays fast
+    /// and idle games see zero active DWM duplication / MPO interference.
+    /// </summary>
+    public static void TrimIdle()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        lock (SyncLock)
+        {
+            if (_shutdown || Volatile.Read(ref _liveSnapshotCount) > 0)
+            {
+                return;
+            }
+
+            ClearBufferPools();
+
+            foreach (OutputSlot slot in _outputs)
+            {
+                slot.ReleaseTransient();
+            }
+
+            foreach (AdapterSession adapter in _adapters)
+            {
+                adapter.ReleaseTransientResourcesAndTrim();
+            }
+
+            Interlocked.Increment(ref _trimIdleCount);
+        }
+    }
+
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool CloseHandle(IntPtr handle);
@@ -1492,6 +1526,33 @@ public static unsafe partial class DxgiDesktopCapturer
             Context?.Dispose();
             Device?.Dispose();
             Adapter.Dispose();
+        }
+
+        public void ReleaseTransientResourcesAndTrim()
+        {
+            foreach ((ID3D11Texture2D? tex, _, _) in _subrectStagings)
+            {
+                tex?.Dispose();
+            }
+            _subrectStagings.Clear();
+            _patchStaging?.Dispose();
+            _patchStaging = null;
+            _patchW = 0;
+            _patchH = 0;
+            _eventQuery?.Dispose();
+            _eventQuery = null;
+
+            try
+            {
+                Context?.ClearState();
+                Context?.Flush();
+                using IDXGIDevice3? dxgi3 = Device?.QueryInterfaceOrNull<IDXGIDevice3>();
+                dxgi3?.Trim();
+            }
+            catch (Exception ex)
+            {
+                DebugHelper.WriteException(ex, "DXGI idle device trim failed.");
+            }
         }
 
         public bool EnsureDevice()

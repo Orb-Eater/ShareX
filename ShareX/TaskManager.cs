@@ -62,6 +62,10 @@ namespace ShareX
             {
                 Tasks.Add(task);
                 UpdateBusySnapshot();
+                if (task.Status != TaskStatus.History)
+                {
+                    IdleMemoryCoordinator.NotifyActivity();
+                }
 
                 if (task.Status != TaskStatus.History)
                 {
@@ -91,6 +95,10 @@ namespace ShareX
                 task.Stop();
                 Tasks.Remove(task);
                 UpdateBusySnapshot();
+                if (!IsBusy)
+                {
+                    IdleMemoryCoordinator.Schedule();
+                }
 
                 TaskRemoved?.Invoke(task);
                 TaskCollectionChanged?.Invoke();
@@ -315,6 +323,11 @@ namespace ShareX
             {
                 UpdateBusySnapshot();
                 TaskChanged?.Invoke(task);
+
+                if (!IsBusy)
+                {
+                    IdleMemoryCoordinator.Schedule();
+                }
 
                 if (!IsBusy && StartupOptions.AutoClose)
                 {

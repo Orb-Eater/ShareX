@@ -233,10 +233,16 @@ public partial class RegionCaptureWindow : Window
             // Close so OnClosed releases the workspace and bitmaps and completes the task with this exception.
             _startupException = ex;
             _allowNativeClose = true;
-            Close();
-            if (!_disposed)
+            try
             {
-                CleanupOwnedResourcesOnClose();
+                Close();
+            }
+            finally
+            {
+                if (!_disposed)
+                {
+                    CleanupOwnedResourcesOnClose();
+                }
             }
             return _completionSource.Task;
         }
@@ -315,11 +321,17 @@ public partial class RegionCaptureWindow : Window
         _preserveRequestResourcesForRetry = false;
         ReleaseCursorClip();
         _allowNativeClose = true;
-        Close();
-        // If Close() was called before the window was ever shown, Avalonia may not fire OnClosed; clean up deterministically.
-        if (!_disposed)
+        try
         {
-            CleanupOwnedResourcesOnClose();
+            Close();
+        }
+        finally
+        {
+            // If Close() was called before the window was ever shown or threw, clean up deterministically.
+            if (!_disposed)
+            {
+                CleanupOwnedResourcesOnClose();
+            }
         }
     }
 
@@ -386,8 +398,7 @@ public partial class RegionCaptureWindow : Window
                 _request?.Screenshot?.Dispose();
             }
 
-            DxgiAngleSurfaceSource.DisposePreviewResources(_initialGpuReplacementResources);
-            _initialGpuReplacementResources = null;
+            DxgiAngleSurfaceSource.DisposePreviewResources(Interlocked.Exchange(ref _initialGpuReplacementResources, null));
 
             DxgiAngleSurfaceSource? gpuSource = Interlocked.Exchange(ref _gpuSurfaceSource, null);
             if (gpuSource != null)
@@ -837,8 +848,7 @@ public partial class RegionCaptureWindow : Window
 
         if (_gpuSnapshot != null)
         {
-            List<DxgiPreviewResource>? initialReplacements = _initialGpuReplacementResources;
-            _initialGpuReplacementResources = null;
+            List<DxgiPreviewResource>? initialReplacements = Interlocked.Exchange(ref _initialGpuReplacementResources, null);
             _gpuSurfaceSource = new DxgiAngleSurfaceSource(
                 _gpuSnapshot,
                 _request.Diagnostics,
@@ -3178,8 +3188,7 @@ public partial class RegionCaptureWindow : Window
         }
         finally
         {
-            DxgiAngleSurfaceSource.DisposePreviewResources(_initialGpuReplacementResources);
-            _initialGpuReplacementResources = null;
+            DxgiAngleSurfaceSource.DisposePreviewResources(Interlocked.Exchange(ref _initialGpuReplacementResources, null));
 
             DxgiAngleSurfaceSource? gpuSource = Interlocked.Exchange(ref _gpuSurfaceSource, null);
             if (gpuSource != null)

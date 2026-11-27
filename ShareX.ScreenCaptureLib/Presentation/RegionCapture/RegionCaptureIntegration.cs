@@ -48,9 +48,28 @@ public static class RegionCaptureIntegration
     private static int _shutdown;
     private static int _userCaptureActivityCount;
     private static int _geometryRetryCount;
+    private static int _inFlightCaptureCount;
+
+    public static event Action? CaptureStarted;
+    public static event Action? CaptureEnded;
 
     public static bool HasUserCaptureActivity => Volatile.Read(ref _userCaptureActivityCount) > 0;
+    public static bool IsCaptureInFlight => Volatile.Read(ref _inFlightCaptureCount) > 0;
     internal static int GeometryRetryCount => Volatile.Read(ref _geometryRetryCount);
+
+    private static void BeginInFlightCapture()
+    {
+        Interlocked.Increment(ref _inFlightCaptureCount);
+        CaptureStarted?.Invoke();
+    }
+
+    private static void EndInFlightCapture()
+    {
+        if (Interlocked.Decrement(ref _inFlightCaptureCount) == 0)
+        {
+            CaptureEnded?.Invoke();
+        }
+    }
 
     internal static void NotifyUserCaptureStarted() => Interlocked.Increment(ref _userCaptureActivityCount);
 
@@ -175,30 +194,38 @@ public static class RegionCaptureIntegration
             return null;
         }
 
-        RegionCaptureSessionDiagnostics? diagnostics = RegionCaptureDiagnostics.StartIfEnabled();
-        diagnostics?.RecordAcquisitionStart();
-
-        screenshot.CaptureCursor = false;
-        // Capture the exact bounds used for all subsequent image-local coordinates.
-        screenshot.RemoveOutsideScreenArea = false;
-
-        // Perform DXGI/GDI acquisition and producer D3D11_QUERY_EVENT polling off the UI/render thread.
-        AvaloniaRegionCaptureRequest? request = await Task.Run(() =>
-            AcquireDesktopRequest(screenshot, bounds, options, editorOptions,
-                enableAnnotations, allowMultipleRegions, showCursor, diagnostics)).ConfigureAwait(false);
-
-        if (request == null)
+        BeginInFlightCapture();
+        try
         {
-            return null;
-        }
+            RegionCaptureSessionDiagnostics? diagnostics = RegionCaptureDiagnostics.StartIfEnabled();
+            diagnostics?.RecordAcquisitionStart();
 
-        if (Volatile.Read(ref _shutdown) != 0)
+            screenshot.CaptureCursor = false;
+            // Capture the exact bounds used for all subsequent image-local coordinates.
+            screenshot.RemoveOutsideScreenArea = false;
+
+            // Perform DXGI/GDI acquisition and producer D3D11_QUERY_EVENT polling off the UI/render thread.
+            AvaloniaRegionCaptureRequest? request = await Task.Run(() =>
+                AcquireDesktopRequest(screenshot, bounds, options, editorOptions,
+                    enableAnnotations, allowMultipleRegions, showCursor, diagnostics)).ConfigureAwait(false);
+
+            if (request == null)
+            {
+                return null;
+            }
+
+            if (Volatile.Read(ref _shutdown) != 0)
+            {
+                request.DisposeOwnedResources();
+                return null;
+            }
+
+            return await CaptureAsync(request).ConfigureAwait(false);
+        }
+        finally
         {
-            request.DisposeOwnedResources();
-            return null;
+            EndInFlightCapture();
         }
-
-        return await CaptureAsync(request).ConfigureAwait(false);
     }
 
     private static AvaloniaRegionCaptureRequest? AcquireDesktopRequest(Screenshot screenshot,
@@ -453,23 +480,26 @@ public static class RegionCaptureIntegration
         TaskCompletionSource<AvaloniaRegionCaptureResult?> completion =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+        BeginInFlightCapture();
         request.Diagnostics?.RecordDispatchPosted();
 
-        Dispatcher.UIThread.Post(async () =>
+        try
         {
-            if (Volatile.Read(ref _shutdown) != 0)
-            {
-                request.DisposeOwnedResources();
-                completion.TrySetResult(null);
-                return;
-            }
-
+            Dispatcher.UIThread.Post(async () =>
+        {
             const int MaxAttempts = 2; // Initial attempt + at most one freshly anchored retry on post-show geometry mismatch.
             RegionCaptureWindow? window = null;
             List<DxgiPreviewResource>? retryGpuReplacements = null;
 
             try
             {
+                if (Volatile.Read(ref _shutdown) != 0)
+                {
+                    request.DisposeOwnedResources();
+                    completion.TrySetResult(null);
+                    return;
+                }
+
                 request.Diagnostics?.RecordUiThreadStart();
                 ImageEditorIntegration.Initialize();
 
@@ -490,10 +520,8 @@ public static class RegionCaptureIntegration
                         request.Diagnostics?.RecordWindowCtorStart();
                     }
 
-                    List<DxgiPreviewResource>? attemptReplacements = retryGpuReplacements;
+                    window = new RegionCaptureWindow(request, canRetryGeometryMismatch: canRetry, retryGpuReplacements);
                     retryGpuReplacements = null;
-
-                    window = new RegionCaptureWindow(request, canRetryGeometryMismatch: canRetry, attemptReplacements);
                     if (!TryRegisterWindow(window))
                     {
                         try { window.ForceCloseForShutdown(); } catch { }
@@ -600,7 +628,18 @@ public static class RegionCaptureIntegration
 
                 completion.TrySetException(ex);
             }
+            finally
+            {
+                EndInFlightCapture();
+            }
         });
+        }
+        catch
+        {
+            EndInFlightCapture();
+            request.DisposeOwnedResources();
+            throw;
+        }
 
         return completion.Task;
     }
@@ -669,26 +708,39 @@ public static class RegionCaptureIntegration
         AvaloniaBootstrapper.EnsureInitialized();
 
         TaskCompletionSource<Rectangle?> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        BeginInFlightCapture();
 
-        Dispatcher.UIThread.Post(async () =>
+        try
         {
-            try
+            Dispatcher.UIThread.Post(async () =>
             {
-                RegionCaptureTransparentWindow window = new(screenBounds, lockCursorToWindow);
-                Rectangle? selection = await window.SelectAsync();
-
-                if (selection is Rectangle rectangle)
+                try
                 {
-                    SetLastRegion(rectangle, [rectangle]);
-                }
+                    RegionCaptureTransparentWindow window = new(screenBounds, lockCursorToWindow);
+                    Rectangle? selection = await window.SelectAsync();
 
-                completion.TrySetResult(selection);
-            }
-            catch (Exception ex)
-            {
-                completion.TrySetException(ex);
-            }
-        });
+                    if (selection is Rectangle rectangle)
+                    {
+                        SetLastRegion(rectangle, [rectangle]);
+                    }
+
+                    completion.TrySetResult(selection);
+                }
+                catch (Exception ex)
+                {
+                    completion.TrySetException(ex);
+                }
+                finally
+                {
+                    EndInFlightCapture();
+                }
+            });
+        }
+        catch
+        {
+            EndInFlightCapture();
+            throw;
+        }
 
         return completion.Task;
     }
