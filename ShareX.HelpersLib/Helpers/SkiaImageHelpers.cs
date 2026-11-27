@@ -27,6 +27,8 @@ using SkiaSharp;
 using System;
 using System.Drawing;
 using System.IO;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace ShareX.HelpersLib;
 
@@ -147,10 +149,118 @@ public static partial class SkiaImageHelpers
         return SkiaPixelBuffer.Compare(firstPixels, secondPixels);
     }
 
-    public static bool IsImageTransparent(SKBitmap bitmap)
+    public static unsafe bool IsImageTransparent(SKBitmap bitmap)
     {
+        if (TryGetDirectPixels(bitmap, out byte* direct, out int rowBytes, out _))
+        {
+            // A bitmap marked opaque has no see-through pixel, whatever its fourth bytes hold: a 32-bit image read
+            // from the clipboard can carry zeros there. (The copy below keeps those bytes and so answered "yes".)
+            if (bitmap.AlphaType == SKAlphaType.Opaque) return false;
+            int width = bitmap.Width, height = bitmap.Height;
+            bool transparent = false;
+            for (int y = 0; y < height && !transparent; y++)
+            {
+                transparent = HasTransparentPixel((uint*)(direct + checked((long)y * rowBytes)), width);
+            }
+            GC.KeepAlive(bitmap); // the rows were read through a bare pointer
+            return transparent;
+        }
+
         using SkiaPixelBuffer pixels = new(bitmap, true, PixelAccess.ReadOnly);
         return pixels.IsTransparent();
+    }
+
+    // True when the bitmap's own memory holds 8-bit BGRA or RGBA pixels (alpha in the fourth byte), so it can be
+    // read where it is. SkiaPixelBuffer makes a converted copy of the whole image instead, which costs about as
+    // much as encoding it.
+    private static unsafe bool TryGetDirectPixels(SKBitmap bitmap, out byte* pixels, out int rowBytes, out long byteCount)
+    {
+        byteCount = 0;
+        pixels = null;
+        rowBytes = 0;
+        if (bitmap.ColorType is not (SKColorType.Bgra8888 or SKColorType.Rgba8888) || bitmap.Width <= 0 || bitmap.Height <= 0)
+            return false;
+        // Skia computes length from the geometry and stride. The owner of externally installed
+        // pixels must provide at least that much storage and keep it alive throughout the read.
+        IntPtr address = bitmap.GetPixels(out IntPtr length);
+        byteCount = length.ToInt64();
+        if (address == IntPtr.Zero || !FastPngWriter.HasSourceExtent(bitmap.Width, bitmap.Height, bitmap.RowBytes, byteCount)) return false;
+        pixels = (byte*)address;
+        rowBytes = bitmap.RowBytes;
+        return true;
+    }
+
+    private static unsafe bool HasTransparentPixel(uint* row, int width)
+    {
+        const uint alphaMask = 0xFF000000;
+        int index = 0;
+        if (Avx.IsSupported)
+        {
+            Vector256<uint> mask = Vector256.Create(alphaMask);
+            for (; index <= width - Vector256<uint>.Count; index += Vector256<uint>.Count)
+            {
+                if (!Avx.TestC(Avx.LoadVector256(row + index), mask)) return true;
+            }
+        }
+        else if (Vector128.IsHardwareAccelerated)
+        {
+            Vector128<uint> mask = Vector128.Create(alphaMask);
+            for (; index <= width - Vector128<uint>.Count; index += Vector128<uint>.Count)
+            {
+                if ((Vector128.Load(row + index) & mask) != mask) return true;
+            }
+        }
+
+        for (; index < width; index++)
+        {
+            if ((row[index] & alphaMask) != alphaMask) return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// The image as a 24 bpp bottom-up BMP without its 14-byte file header (a CF_DIB block), byte for byte what
+    /// SaveBMP writes after that header for an image with no see-through pixel. Null when the pixels cannot be read
+    /// in place, or when a pixel is see-through (a bitmap marked opaque counts as having none).
+    /// </summary>
+    public static unsafe byte[] TryCreateOpaqueDib(SKBitmap bitmap)
+    {
+        if (bitmap == null || !TryGetDirectPixels(bitmap, out byte* direct, out int rowBytes, out _) || IsImageTransparent(bitmap))
+            return null;
+
+        const int headerSize = 40;
+        int width = bitmap.Width, height = bitmap.Height;
+        int stride = checked((checked(width * 3) + 3) / 4 * 4);
+        int pixelSize = checked(stride * height);
+        byte[] dib = new byte[checked(headerSize + pixelSize)];
+        BitConverter.TryWriteBytes(dib.AsSpan(0), headerSize);
+        BitConverter.TryWriteBytes(dib.AsSpan(4), width);
+        BitConverter.TryWriteBytes(dib.AsSpan(8), height);
+        BitConverter.TryWriteBytes(dib.AsSpan(12), (ushort)1);
+        BitConverter.TryWriteBytes(dib.AsSpan(14), (ushort)24);
+        BitConverter.TryWriteBytes(dib.AsSpan(20), pixelSize);
+        BitConverter.TryWriteBytes(dib.AsSpan(24), 3780);
+        BitConverter.TryWriteBytes(dib.AsSpan(28), 3780);
+
+        // No pixel is see-through, so the stored colours are already the straight ones.
+        int blue = bitmap.ColorType == SKColorType.Bgra8888 ? 0 : 2, red = 2 - blue;
+        fixed (byte* output = dib)
+        {
+            for (int y = 0; y < height; y++)
+            {
+                byte* source = direct + (long)(height - 1 - y) * rowBytes;
+                byte* target = output + headerSize + (long)y * stride;
+                for (int x = 0; x < width; x++, source += 4, target += 3)
+                {
+                    target[0] = source[blue];
+                    target[1] = source[1];
+                    target[2] = source[red];
+                }
+            }
+        }
+
+        GC.KeepAlive(bitmap); // the rows were read through a bare pointer
+        return dib;
     }
 
     public static MemoryStream SaveJPEG(SKBitmap bitmap, int quality,
@@ -420,19 +530,70 @@ public static partial class SkiaImageHelpers
         SavePNG(bitmap, stream, depth, long.MaxValue);
     }
 
+    // The PNG filter setting as FastPngWriter knows it. A mix of filters other than "all" keeps Skia's encoder.
+    private static bool TryGetFastFilter(SKPngEncoderFilterFlags flags, out FastPngFilter filter)
+    {
+        filter = flags switch
+        {
+            SKPngEncoderFilterFlags.None => FastPngFilter.None,
+            SKPngEncoderFilterFlags.Sub => FastPngFilter.Sub,
+            SKPngEncoderFilterFlags.Up => FastPngFilter.Up,
+            SKPngEncoderFilterFlags.Avg => FastPngFilter.Average,
+            SKPngEncoderFilterFlags.Paeth => FastPngFilter.Paeth,
+            // With no filter flag set Skia's encoder chooses per row too.
+            SKPngEncoderFilterFlags.AllFilters or SKPngEncoderFilterFlags.NoFilters => FastPngFilter.Adaptive,
+            _ => (FastPngFilter)(-1)
+        };
+        return filter >= 0;
+    }
+
+    // zlib-ng's level 1 favors speed. Level 2 gives sizes closer to Skia's level 1.
+    private static int ToFastPngLevel(int level) => level <= 0 ? 0 : Math.Min(9, level + 1);
+
+    [field: ThreadStatic]
+    internal static long PngFastDispatchCount { get; private set; }
+
+    [field: ThreadStatic]
+    internal static long PngSkiaDispatchCount { get; private set; }
+
     // Returns false when the encoded PNG exceeds the limit, so callers can discard it without encoding the remaining rows.
     public static bool SavePNG(SKBitmap bitmap, Stream stream, PNGBitDepth depth, long sizeLimit)
     {
         return SavePNG(bitmap, stream, depth, sizeLimit, SKPngEncoderOptions.Default);
     }
 
-    public static bool SavePNG(SKBitmap bitmap, Stream stream, PNGBitDepth depth, long sizeLimit, SKPngEncoderOptions options)
+    public static unsafe bool SavePNG(SKBitmap bitmap, Stream stream, PNGBitDepth depth, long sizeLimit, SKPngEncoderOptions options)
     {
-        using SizeLimitedWStream output = new(stream, sizeLimit);
-        bool encoded;
+        bool withinBounds = bitmap.Width <= FastPngWriter.MaxSide && bitmap.Height <= FastPngWriter.MaxSide;
+        bool? transparent = null;
+        if (withinBounds && depth is PNGBitDepth.Default or PNGBitDepth.Automatic or PNGBitDepth.Bit24 &&
+            bitmap.ColorSpace == null && TryGetFastFilter(options.FilterFlags, out FastPngFilter filter) &&
+            TryGetDirectPixels(bitmap, out byte* direct, out int rowBytes, out long byteCount))
+        {
+            transparent = IsImageTransparent(bitmap);
+            if (!transparent.Value)
+            {
+                PngFastDispatchCount++;
+                try
+                {
+                    return FastPngWriter.WriteOpaque(stream, direct, byteCount, rowBytes, bitmap.Width, bitmap.Height,
+                        bitmap.ColorType == SKColorType.Bgra8888, filter, ToFastPngLevel(options.ZLibLevel), sizeLimit: sizeLimit,
+                        alphaChannel: depth == PNGBitDepth.Default && bitmap.AlphaType != SKAlphaType.Opaque);
+                }
+                finally
+                {
+                    GC.KeepAlive(bitmap);
+                }
+            }
+        }
 
-        bool opaqueOutput = depth == PNGBitDepth.Bit24 || depth == PNGBitDepth.Automatic &&
-            (bitmap.AlphaType == SKAlphaType.Opaque || !IsImageTransparent(bitmap));
+        PngSkiaDispatchCount++;
+        // Stage bounded saves so even an unseekable destination is untouched on rejection.
+        using MemoryStream staged = sizeLimit == long.MaxValue ? null : new MemoryStream();
+        using SizeLimitedWStream output = new(staged ?? stream, sizeLimit);
+        bool encoded;
+        bool opaqueOutput = withinBounds && (depth == PNGBitDepth.Bit24 || depth == PNGBitDepth.Automatic &&
+            (bitmap.AlphaType == SKAlphaType.Opaque || !(transparent ?? IsImageTransparent(bitmap))));
         if (opaqueOutput && (bitmap.AlphaType != SKAlphaType.Opaque ||
             bitmap.ColorType is not (SKColorType.Bgra8888 or SKColorType.Rgba8888)))
         {
@@ -448,7 +609,7 @@ public static partial class SkiaImageHelpers
             using SKPixmap pixels = opaque.PeekPixels();
             encoded = pixels.Encode(output, options);
         }
-        else if (depth == PNGBitDepth.Bit32)
+        else if (withinBounds && depth == PNGBitDepth.Bit32)
         {
             using SKBitmap rgba = new(new SKImageInfo(bitmap.Width, bitmap.Height, SKColorType.Bgra8888,
                 SKAlphaType.Unpremul, bitmap.ColorSpace));
@@ -465,6 +626,7 @@ public static partial class SkiaImageHelpers
         }
 
         if (!encoded && !output.SizeLimitExceeded) throw new InvalidDataException("Image encoding failed: Png.");
+        if (encoded) staged?.WriteTo(stream);
         return encoded;
     }
 
