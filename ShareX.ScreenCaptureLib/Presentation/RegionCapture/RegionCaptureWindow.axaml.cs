@@ -33,6 +33,7 @@ using Avalonia.Markup.Xaml;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform;
+using Avalonia.Rendering.Composition;
 using Avalonia.VisualTree;
 using ShareX.AvaloniaUI.Input;
 using ShareX.AvaloniaUI.Theming;
@@ -43,9 +44,11 @@ using ShareX.ImageEditor.Presentation.ViewModels;
 using ShareX.ImageEditor.Presentation.Views;
 using SkiaSharp;
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using AvaloniaCanvas = Avalonia.Controls.Canvas;
 using DrawingColor = System.Drawing.Color;
@@ -56,11 +59,26 @@ namespace ShareX.ScreenCaptureLib.Presentation.RegionCapture;
 
 public partial class RegionCaptureWindow : Window
 {
+    private static long _nextSessionGeneration;
+
     private readonly TaskCompletionSource<AvaloniaRegionCaptureResult?> _completionSource =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly long _sessionGeneration = Interlocked.Increment(ref _nextSessionGeneration);
 
     private AvaloniaRegionCaptureRequest? _request;
     private AvaloniaRegionCaptureResult? _pendingResult;
+    private DxgiGpuDesktopSnapshot? _gpuSnapshot;
+    private DxgiAngleSurfaceSource? _gpuSurfaceSource;
+    private SKBitmap? _pendingCursorBitmap;
+    private DrawingPoint _pendingCursorPosition;
+    private WriteableBitmap? _cursorOverlayBitmap;
+    private Image _capturedCursorImage = null!;
+    private bool _cursorPromotedToAnnotation;
+    private bool _clipCursorEnabled;
+    private IntPtr _cursorClipHandle;
+    private bool _allowNativeClose;
+    private bool _retireAndCloseStarted;
+    private bool _disposed;
     private EditorView _editorWorkspace = null!;
     private MainViewModel? _viewModel;
     private Grid _regionInputSurface = null!;
@@ -128,6 +146,7 @@ public partial class RegionCaptureWindow : Window
     private bool _annotationMiddleButtonPressed;
     private bool _annotationRightButtonPressed;
     private bool _workspaceOwnsScreenshot;
+    private bool _workspacePrepared;
     private bool _closing;
     private Exception? _startupException;
     private double _appliedPixelScaling;
@@ -149,13 +168,20 @@ public partial class RegionCaptureWindow : Window
     public RegionCaptureWindow(AvaloniaRegionCaptureRequest request) : this()
     {
         _request = request ?? throw new ArgumentNullException(nameof(request));
+        request.Diagnostics?.RecordXamlLoadEnd();
+        _gpuSnapshot = request.GpuSnapshot;
+        _pendingCursorBitmap = request.CursorBitmap;
+        _pendingCursorPosition = request.CursorPosition;
         _imageWidth = Math.Max(1, request.ScreenBounds.Width);
         _imageHeight = Math.Max(1, request.ScreenBounds.Height);
-        if (request.RegionCaptureOptions.ActiveMonitorMode)
+        _clipCursorEnabled = request.RegionCaptureOptions.ActiveMonitorMode;
+        if (_clipCursorEnabled)
         {
-            Helpers.LockCursorToWindow(this);
+            Activated += OnWindowActivatedForCursorClip;
+            Deactivated += OnWindowDeactivatedForCursorClip;
         }
         InitializeCaptureWorkspace();
+        request.Diagnostics?.RecordInitializeWorkspaceEnd();
         Opened += OnOpened;
     }
 
@@ -176,20 +202,94 @@ public partial class RegionCaptureWindow : Window
         {
             // Close so OnClosed releases the workspace and bitmaps and completes the task with this exception.
             _startupException = ex;
+            _allowNativeClose = true;
             Close();
             return _completionSource.Task;
         }
 
+        _request.Diagnostics?.RecordShowStart();
         Show();
+        _request.Diagnostics?.RecordShowReturn();
+
+        if (_request.Diagnostics is { } diagnostics)
+        {
+            try
+            {
+                Task? rendered = ElementComposition.GetElementVisual(this)?.Compositor.RequestCompositionBatchCommitAsync().Rendered;
+                if (rendered != null)
+                {
+                    _ = rendered.ContinueWith(_ => diagnostics.RecordCompositorRendered(), TaskScheduler.Default);
+                }
+            }
+            catch
+            {
+            }
+        }
+
         return _completionSource.Task;
     }
 
-    protected override void OnClosed(EventArgs e)
+    protected override void OnClosing(WindowClosingEventArgs e)
     {
+        if (!_allowNativeClose && _gpuSurfaceSource is { HasActiveGpuBindings: true })
+        {
+            e.Cancel = true;
+            if (!_closing)
+            {
+                CancelCapture();
+            }
+            else
+            {
+                BeginRetireAndClose();
+            }
+            return;
+        }
+
+        base.OnClosing(e);
+    }
+
+    internal void ForceCloseForShutdown()
+    {
+        if (_disposed) return;
+        _closing = true;
+        _pendingResult = null;
+        ReleaseCursorClip();
+        _allowNativeClose = true;
+        Close();
+        // If Close() was called before the window was ever shown, Avalonia may not fire OnClosed; clean up deterministically.
+        if (!_disposed)
+        {
+            CleanupOwnedResourcesOnClose();
+        }
+    }
+
+    internal void ForceRetireGpuResourcesOffThread()
+    {
+        try { Interlocked.Exchange(ref _gpuSurfaceSource, null)?.Dispose(); } catch { }
+        try { Interlocked.Exchange(ref _gpuSnapshot, null)?.Dispose(); } catch { }
+    }
+
+    private void CleanupOwnedResourcesOnClose()
+    {
+        if (_disposed) return;
         Exception? closeException = _startupException;
+        _disposed = true;
+        _closing = true;
 
         try
         {
+            ReleaseCursorClip();
+            Opened -= OnOpened;
+            if (_clipCursorEnabled)
+            {
+                Activated -= OnWindowActivatedForCursorClip;
+                Deactivated -= OnWindowDeactivatedForCursorClip;
+            }
+
+            ClearDeferredCursorVisual();
+            _pendingCursorBitmap?.Dispose();
+            _pendingCursorBitmap = null;
+
             _magnifierBitmap?.Dispose();
             _magnifierBitmap = null;
             _captureToolbar.LayoutUpdated -= OnCaptureToolbarLayoutUpdated;
@@ -202,17 +302,20 @@ public partial class RegionCaptureWindow : Window
                 _viewModel.HostToolbarItemRequested -= OnHostToolbarItemRequested;
             }
 
-            if (_workspaceOwnsScreenshot)
+            if (_workspacePrepared)
             {
                 _editorWorkspace.DisposeWorkspace();
             }
-            else
+
+            if (!_workspaceOwnsScreenshot)
             {
-                _request?.Screenshot.Dispose();
+                _request?.Screenshot?.Dispose();
             }
 
+            Interlocked.Exchange(ref _gpuSurfaceSource, null)?.Dispose();
+            Interlocked.Exchange(ref _gpuSnapshot, null)?.Dispose();
             _viewModel?.Dispose();
-            _request?.CursorBitmap?.Dispose();
+            _viewModel = null;
         }
         catch (Exception ex)
         {
@@ -220,6 +323,9 @@ public partial class RegionCaptureWindow : Window
         }
         finally
         {
+            RegionCaptureIntegration.UnregisterWindow(this);
+            _request?.Diagnostics?.PublishOnce();
+
             if (closeException != null)
             {
                 _completionSource.TrySetException(closeException);
@@ -229,7 +335,56 @@ public partial class RegionCaptureWindow : Window
                 _completionSource.TrySetResult(_pendingResult);
             }
 
+            _pendingResult = null;
+        }
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        try
+        {
+            CleanupOwnedResourcesOnClose();
+        }
+        finally
+        {
             base.OnClosed(e);
+        }
+    }
+
+    private void OnWindowActivatedForCursorClip(object? sender, EventArgs e)
+    {
+        TryAcquireCursorClip();
+    }
+
+    private void OnWindowDeactivatedForCursorClip(object? sender, EventArgs e)
+    {
+        ReleaseCursorClip();
+    }
+
+    private void TryAcquireCursorClip()
+    {
+        if (!_clipCursorEnabled || _closing || _disposed || !OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        IntPtr handle = TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+        if (handle == IntPtr.Zero) return;
+
+        DrawingRectangle bounds = NativeMethods.GetWindowRect(handle);
+        if (bounds.Width > 0 && bounds.Height > 0 &&
+            RegionCaptureCursorClip.TryAcquire(handle, _sessionGeneration, bounds))
+        {
+            _cursorClipHandle = handle;
+        }
+    }
+
+    private void ReleaseCursorClip()
+    {
+        if (_cursorClipHandle != IntPtr.Zero)
+        {
+            RegionCaptureCursorClip.Release(_cursorClipHandle, _sessionGeneration);
+            _cursorClipHandle = IntPtr.Zero;
         }
     }
 
@@ -356,6 +511,7 @@ public partial class RegionCaptureWindow : Window
     {
         _editorWorkspace = this.FindControl<EditorView>("EditorWorkspace")!;
         _regionInputSurface = this.FindControl<Grid>("RegionInputSurface")!;
+        _capturedCursorImage = this.FindControl<Image>("CapturedCursorImage")!;
         _regionOverlay = this.FindControl<RegionSelectionOverlay>("RegionOverlay")!;
         _regionResizeNodeCanvas = this.FindControl<AvaloniaCanvas>("RegionResizeNodeCanvas")!;
         _regionTransform = this.FindControl<LayoutTransformControl>("RegionTransform")!;
@@ -379,6 +535,18 @@ public partial class RegionCaptureWindow : Window
 
     private async Task<bool> CopyWorkspaceImageAsync()
     {
+        if (_closing || _disposed) return false;
+
+        if (_gpuSnapshot != null && !_editorWorkspace.HasCpuWorkspaceImage && !_editorWorkspace.EnsureCpuWorkspaceImage())
+        {
+            return false;
+        }
+
+        if (!_cursorPromotedToAnnotation && _pendingCursorBitmap != null)
+        {
+            PromotePendingCursorToAnnotation();
+        }
+
         using SKBitmap? snapshot = _editorWorkspace.GetSnapshot();
         return snapshot != null && (await ClipboardHelpers.CopyImageAsync(snapshot)).Count > 0;
     }
@@ -544,7 +712,7 @@ public partial class RegionCaptureWindow : Window
     }
 
     /// <summary>
-    /// Loads the screenshot before the window is shown, so the first layout pass and the first
+    /// Loads the screenshot (or zero-copy GPU surface) before the window is shown, so the first layout pass and the first
     /// rendered frame already contain it. OnOpened only corrects the scale if the monitor DPI differs.
     /// </summary>
     private void PrepareWorkspace()
@@ -554,28 +722,133 @@ public partial class RegionCaptureWindow : Window
             return;
         }
 
+        _request.Diagnostics?.RecordPrepareWorkspaceStart();
         UpdatePixelTransforms();
         _editorWorkspace.ConfigureForFullscreenWorkspace();
-        _editorWorkspace.LoadWorkspaceImage(_request.Screenshot, _request.ScreenshotIsOpaque);
-        _workspaceOwnsScreenshot = true;
 
-        if (_request.CursorBitmap != null)
+        if (_gpuSnapshot != null)
         {
-            _editorWorkspace.InsertWorkspaceImageAnnotation(
-                _request.CursorBitmap,
-                new Point(_request.CursorPosition.X, _request.CursorPosition.Y));
+            _gpuSurfaceSource = new DxgiAngleSurfaceSource(
+                _gpuSnapshot,
+                _request.Diagnostics,
+                () => Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+                {
+                    if (!_disposed && !_closing)
+                    {
+                        _editorWorkspace.InvalidateCanvas();
+                    }
+                }, Avalonia.Threading.DispatcherPriority.Render));
+            _editorWorkspace.LoadWorkspaceDirectSurface(
+                _gpuSurfaceSource,
+                MaterializeCpuImageFromGpuSnapshot,
+                PromotePendingCursorToAnnotation);
+            _workspacePrepared = true;
         }
+        else if (_request.Screenshot != null)
+        {
+            _editorWorkspace.LoadWorkspaceImage(_request.Screenshot, _request.ScreenshotIsOpaque);
+            _workspaceOwnsScreenshot = true;
+            _workspacePrepared = true;
+            if (_pendingCursorBitmap != null)
+            {
+                _editorWorkspace.SetBeforeFirstUserEditCallback(PromotePendingCursorToAnnotation);
+            }
+        }
+        else
+        {
+            throw new InvalidOperationException("Capture request has neither a CPU screenshot nor a GPU snapshot.");
+        }
+
+        if (_pendingCursorBitmap != null)
+        {
+            ShowDeferredCursorVisual(_pendingCursorBitmap, _pendingCursorPosition);
+        }
+
+        _request.Diagnostics?.RecordPrepareWorkspaceEnd();
     }
+
+    private SKBitmap? MaterializeCpuImageFromGpuSnapshot()
+    {
+        if (_gpuSnapshot == null || _disposed) return null;
+        return _gpuSnapshot.ReadbackFullBitmap();
+    }
+
+    private unsafe void ShowDeferredCursorVisual(SKBitmap cursor, DrawingPoint position)
+    {
+        ClearDeferredCursorVisual();
+
+        int width = cursor.Width;
+        int height = cursor.Height;
+        if (width <= 0 || height <= 0) return;
+
+        WriteableBitmap wb = new(new PixelSize(width, height), new Vector(96, 96), PixelFormat.Bgra8888, AlphaFormat.Premul);
+        try
+        {
+            using ILockedFramebuffer fb = wb.Lock();
+            SKImageInfo info = new(width, height, SKColorType.Bgra8888, SKAlphaType.Premul);
+            using SKSurface surface = SKSurface.Create(info, fb.Address, fb.RowBytes);
+            if (surface != null)
+            {
+                surface.Canvas.Clear(SKColors.Transparent);
+                surface.Canvas.DrawBitmap(cursor, 0, 0);
+            }
+        }
+        catch
+        {
+            wb.Dispose();
+            throw;
+        }
+
+        _cursorOverlayBitmap = wb;
+        _capturedCursorImage.Source = wb;
+        AvaloniaCanvas.SetLeft(_capturedCursorImage, position.X);
+        AvaloniaCanvas.SetTop(_capturedCursorImage, position.Y);
+        _capturedCursorImage.IsVisible = true;
+    }
+
+    private void ClearDeferredCursorVisual()
+    {
+        if (_capturedCursorImage != null)
+        {
+            _capturedCursorImage.IsVisible = false;
+            _capturedCursorImage.Source = null;
+        }
+
+        _cursorOverlayBitmap?.Dispose();
+        _cursorOverlayBitmap = null;
+    }
+
+    private void PromotePendingCursorToAnnotation()
+    {
+        if (_cursorPromotedToAnnotation || _pendingCursorBitmap == null || _disposed)
+        {
+            return;
+        }
+
+        _cursorPromotedToAnnotation = true;
+        SKBitmap cursor = _pendingCursorBitmap;
+        _pendingCursorBitmap = null;
+        ClearDeferredCursorVisual();
+        _editorWorkspace.InsertWorkspaceImageAnnotation(cursor, new Point(_pendingCursorPosition.X, _pendingCursorPosition.Y), insertAtBottom: true);
+    }
+
+    private bool IsActiveSession(MainViewModel? expectedViewModel) =>
+        !_closing && !_disposed && expectedViewModel != null && ReferenceEquals(_viewModel, expectedViewModel);
 
     private async void OnOpened(object? sender, EventArgs e)
     {
+        MainViewModel? vm = _viewModel;
+        long generation = _sessionGeneration;
+
         try
         {
-            if (_request == null || _viewModel == null)
+            if (_request == null || !IsActiveSession(vm))
             {
                 CancelCapture();
                 return;
             }
+
+            _request.Diagnostics?.RecordOpenedEvent();
 
             ApplyPixelSize();
             Helpers.EnsureWindowPosition(this, _request.ScreenBounds.X, _request.ScreenBounds.Y);
@@ -587,14 +860,10 @@ public partial class RegionCaptureWindow : Window
             WindowGeometryLog.Record(this, "Region capture", _request.ScreenBounds,
                 new System.Drawing.Size(_imageWidth, _imageHeight), GetGeometryChecks, trackDpiChanges: true);
 
-            if (_request.CursorBitmap != null)
-            {
-                ActivateRegionTool();
-            }
-
             Activate();
             Focus();
             _regionInputSurface.Focus();
+            TryAcquireCursorClip();
 
             DrawingPoint cursorPosition = CaptureHelpers.GetCursorPosition();
             _lastPointerPoint = ClampPoint(new Point(
@@ -603,7 +872,7 @@ public partial class RegionCaptureWindow : Window
             UpdateToolbarPosition(new PixelPoint(cursorPosition.X, cursorPosition.Y));
             UpdateHud(_lastPointerPoint);
 
-            _ = LoadWindowRegionsAsync();
+            _ = LoadWindowRegionsAsync(vm, generation);
 
             int inputDelay = Math.Max(0, RegionCaptureOptions.InputDelay);
             if (inputDelay > 0)
@@ -611,21 +880,24 @@ public partial class RegionCaptureWindow : Window
                 await Task.Delay(inputDelay);
             }
 
-            if (!_closing)
+            if (generation == _sessionGeneration && IsActiveSession(vm))
             {
                 _keyboardInputEnabled = true;
             }
         }
         catch (Exception ex)
         {
-            _startupException = ex;
-            CancelCapture();
+            if (generation == _sessionGeneration && IsActiveSession(vm))
+            {
+                _startupException = ex;
+                CancelCapture();
+            }
         }
     }
 
-    private async Task LoadWindowRegionsAsync()
+    private async Task LoadWindowRegionsAsync(MainViewModel? expectedViewModel, long expectedGeneration)
     {
-        if (_request == null || !_request.RegionCaptureOptions.DetectWindows)
+        if (_request == null || !_request.RegionCaptureOptions.DetectWindows || !IsActiveSession(expectedViewModel))
         {
             return;
         }
@@ -645,7 +917,7 @@ public partial class RegionCaptureWindow : Window
             }
 
             IReadOnlyList<SimpleWindowInfo> result = await Task.Run(windows.GetWindowInfoList);
-            if (!_closing)
+            if (expectedGeneration == _sessionGeneration && IsActiveSession(expectedViewModel))
             {
                 _windows = result;
                 UpdateHover(_lastPointerPoint);
@@ -712,9 +984,22 @@ public partial class RegionCaptureWindow : Window
 
     private void ActivateAnnotationTool()
     {
-        if (_request?.EnableAnnotations != true)
+        if (_closing || _disposed || _request?.EnableAnnotations != true)
         {
             return;
+        }
+
+        if (_gpuSnapshot != null && !_editorWorkspace.HasCpuWorkspaceImage)
+        {
+            if (!_editorWorkspace.EnsureCpuWorkspaceImage())
+            {
+                CancelCapture();
+                return;
+            }
+        }
+        else if (!_cursorPromotedToAnnotation && _pendingCursorBitmap != null)
+        {
+            PromotePendingCursorToAnnotation();
         }
 
         _regionToolActive = false;
@@ -1916,7 +2201,7 @@ public partial class RegionCaptureWindow : Window
         RegionCaptureOptions options = _request.RegionCaptureOptions;
         if (options.UseCustomInfoText)
         {
-            SKColor pixel = _editorWorkspace.GetWorkspacePixel(imageX, imageY);
+            SKColor pixel = SampleWorkspacePixel(imageX, imageY);
             DrawingColor color = DrawingColor.FromArgb(pixel.Alpha, pixel.Red, pixel.Green, pixel.Blue);
 
             if (!string.IsNullOrEmpty(options.CustomInfoText))
@@ -1930,6 +2215,27 @@ public partial class RegionCaptureWindow : Window
         }
 
         return $"X: {screenPosition.X} Y: {screenPosition.Y}";
+    }
+
+    private SKColor SampleWorkspacePixel(int imageX, int imageY)
+    {
+        if (_gpuSnapshot != null && !_editorWorkspace.HasCpuWorkspaceImage)
+        {
+            try
+            {
+                Span<uint> one = stackalloc uint[1];
+                _gpuSnapshot.ReadPixelPatch(imageX, imageY, 1, 1, one);
+                uint bgra = one[0];
+                return new SKColor((byte)(bgra >> 16), (byte)(bgra >> 8), (byte)bgra, (byte)(bgra >> 24));
+            }
+            catch (Exception ex)
+            {
+                DebugHelper.WriteException(ex, "GPU HUD pixel sample failed.");
+                return SKColors.Black;
+            }
+        }
+
+        return _editorWorkspace.GetWorkspacePixel(imageX, imageY);
     }
 
     private unsafe void UpdateMagnifier(Point imagePoint)
@@ -1952,6 +2258,47 @@ public partial class RegionCaptureWindow : Window
 
         using ILockedFramebuffer framebuffer = _magnifierBitmap.Lock();
         byte* destination = (byte*)framebuffer.Address;
+
+        if (_gpuSnapshot != null && !_editorWorkspace.HasCpuWorkspaceImage)
+        {
+            int left = Math.Clamp(centerX - radius, 0, Math.Max(0, _imageWidth - 1));
+            int top = Math.Clamp(centerY - radius, 0, Math.Max(0, _imageHeight - 1));
+            int right = Math.Clamp(centerX + radius + 1, left + 1, _imageWidth);
+            int bottom = Math.Clamp(centerY + radius + 1, top + 1, _imageHeight);
+            int patchW = right - left;
+            int patchH = bottom - top;
+            int patchLen = checked(patchW * patchH);
+            uint[] patch = ArrayPool<uint>.Shared.Rent(patchLen);
+            try
+            {
+                _gpuSnapshot.ReadPixelPatch(left, top, patchW, patchH, patch.AsSpan(0, patchLen));
+                for (int y = 0; y < count; y++)
+                {
+                    uint* dstRow = (uint*)(destination + (long)y * framebuffer.RowBytes);
+                    int sy = Math.Clamp(centerY + y - radius, top, bottom - 1) - top;
+                    int patchRow = sy * patchW;
+                    for (int x = 0; x < count; x++)
+                    {
+                        int sx = Math.Clamp(centerX + x - radius, left, right - 1) - left;
+                        dstRow[x] = patch[patchRow + sx];
+                    }
+                }
+                return;
+            }
+            catch (Exception ex)
+            {
+                DebugHelper.WriteException(ex, "GPU magnifier patch readback failed.");
+                for (int y = 0; y < count; y++)
+                {
+                    new Span<uint>(destination + (long)y * framebuffer.RowBytes, count).Fill(0xFF000000u);
+                }
+                return;
+            }
+            finally
+            {
+                ArrayPool<uint>.Shared.Return(patch);
+            }
+        }
 
         for (int y = 0; y < count; y++)
         {
@@ -2238,7 +2585,7 @@ public partial class RegionCaptureWindow : Window
 
     private void CompleteLastRegion()
     {
-        if (_request == null || RegionCaptureIntegration.LastRegionRectangle.IsEmpty)
+        if (_request == null)
         {
             return;
         }
@@ -2250,6 +2597,11 @@ public partial class RegionCaptureWindow : Window
 
         foreach (DrawingRectangle lastRegion in lastRegions)
         {
+            if (lastRegion.Width <= 0 || lastRegion.Height <= 0)
+            {
+                continue;
+            }
+
             DrawingRectangle screenRectangle = DrawingRectangle.Intersect(lastRegion, _request.ScreenBounds);
             if (screenRectangle.Width > 0 && screenRectangle.Height > 0)
             {
@@ -2259,6 +2611,11 @@ public partial class RegionCaptureWindow : Window
                     screenRectangle.Width,
                     screenRectangle.Height));
             }
+        }
+
+        if (regions.Count == 0)
+        {
+            return;
         }
 
         Complete(regions, includeWindowInfo: false);
@@ -2341,11 +2698,50 @@ public partial class RegionCaptureWindow : Window
         }
 
         DrawingRectangle bounds = regions.Aggregate(DrawingRectangle.Union);
-        SKBitmap? output = _editorWorkspace.GetSnapshot(new Rect(bounds.X, bounds.Y, bounds.Width, bounds.Height));
+        SKBitmap? output;
+
+        if (_gpuSnapshot != null && !_editorWorkspace.HasCpuWorkspaceImage && !_editorWorkspace.HasWorkspaceAnnotations)
+        {
+            // Read only the selected union rectangle from the snapshot's independent immutable readback texture.
+            try
+            {
+                output = _gpuSnapshot.ReadbackSubrect(bounds);
+            }
+            catch (Exception ex)
+            {
+                DebugHelper.WriteException(ex, "DXGI GPU snapshot readback failed.");
+                output = null;
+            }
+        }
+        else
+        {
+            if (!_cursorPromotedToAnnotation && _pendingCursorBitmap != null && _editorWorkspace.HasWorkspaceAnnotations)
+            {
+                PromotePendingCursorToAnnotation();
+            }
+
+            output = _editorWorkspace.GetSnapshot(new Rect(bounds.X, bounds.Y, bounds.Width, bounds.Height));
+        }
+
         if (output == null)
         {
             CancelCapture();
             return;
+        }
+
+        // Composite any unpromoted deferred cursor BEFORE shape/multi-region masking so cursor pixels never leak outside a mask.
+        if (!_cursorPromotedToAnnotation && _pendingCursorBitmap != null)
+        {
+            DrawingRectangle cursorRect = new(
+                _pendingCursorPosition.X,
+                _pendingCursorPosition.Y,
+                _pendingCursorBitmap.Width,
+                _pendingCursorBitmap.Height);
+            if (cursorRect.IntersectsWith(bounds))
+            {
+                using SKCanvas canvas = new(output);
+                canvas.DrawBitmap(_pendingCursorBitmap, cursorRect.X - bounds.X, cursorRect.Y - bounds.Y);
+            }
         }
 
         if (shapes.Any(shape => !shape.IsRectangle))
@@ -2387,6 +2783,7 @@ public partial class RegionCaptureWindow : Window
             windowHandle);
         RegionCaptureIntegration.SetLastRegion(screenRectangle, regions.Select(ToScreenRectangle).ToArray());
         _closing = true;
+        ReleaseCursorClip();
 
         if (windowHandle != IntPtr.Zero)
         {
@@ -2394,7 +2791,7 @@ public partial class RegionCaptureWindow : Window
             DisableWindowTransitions();
         }
 
-        Close();
+        BeginRetireAndClose();
     }
 
     private void DisableWindowTransitions()
@@ -2449,7 +2846,47 @@ public partial class RegionCaptureWindow : Window
 
         _closing = true;
         _pendingResult = null;
-        Close();
+        ReleaseCursorClip();
+        BeginRetireAndClose();
+    }
+
+    private void BeginRetireAndClose()
+    {
+        if (_disposed) return;
+
+        if (_gpuSurfaceSource is not { HasActiveGpuBindings: true })
+        {
+            _allowNativeClose = true;
+            Close();
+            return;
+        }
+
+        if (_retireAndCloseStarted) return;
+        _retireAndCloseStarted = true;
+        _ = RetireGpuSurfaceAndCloseAsync();
+    }
+
+    private async Task RetireGpuSurfaceAndCloseAsync()
+    {
+        try
+        {
+            await _editorWorkspace.RetireDirectSurfaceAsync();
+        }
+        catch (Exception ex)
+        {
+            DebugHelper.WriteException(ex, "GPU surface render-thread retirement failed.");
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _gpuSurfaceSource, null)?.Dispose();
+            Interlocked.Exchange(ref _gpuSnapshot, null)?.Dispose();
+
+            if (!_disposed)
+            {
+                _allowNativeClose = true;
+                Close();
+            }
+        }
     }
 
     private bool HasValidSelection()
@@ -2566,17 +3003,23 @@ public partial class RegionCaptureWindow : Window
             return;
         }
 
+        _request.Diagnostics?.RecordConfigureBoundsStart();
+
         // Set Position exactly once, while the HWND still has its small initial size, on the monitor Windows will take the
         // overlay's DPI from once it spans the desktop, so Avalonia and Windows agree on its scale. Then move it into place
         // in screen pixels without reassigning Position, which would let Avalonia change its cached scale.
         System.Drawing.Point anchor = RegionCaptureFixedScale.GetDpiAnchor(_request.ScreenBounds);
         Position = new PixelPoint(anchor.X, anchor.Y);
+        _request.Diagnostics?.RecordDpiAnchorSet();
 
         // From here the overlay spans monitors and is sized in device pixels. Keep the scale it now has, or Windows switches
         // it between the monitors' DPIs while it is resized and moved (mixed scaling) and selections miss the screenshot.
-        RegionCaptureFixedScale.Apply(TryGetPlatformHandle()?.Handle ?? IntPtr.Zero);
+        IntPtr handle = TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+        RegionCaptureFixedScale.Apply(handle);
+        _request.Diagnostics?.RecordFixedScaleApplied(handle);
         ApplyPixelSize();
         Helpers.EnsureWindowPosition(this, _request.ScreenBounds.X, _request.ScreenBounds.Y);
+        _request.Diagnostics?.RecordConfigureBoundsEnd();
     }
 
     private void ApplyPixelSize()

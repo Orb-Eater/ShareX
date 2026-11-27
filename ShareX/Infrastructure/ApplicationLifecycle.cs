@@ -71,9 +71,11 @@ internal static class ApplicationLifecycle
 
         Interlocked.Exchange(ref _exitStarted, 1);
         ShareX.Tools.MouseHighlighterManager.Shutdown();
+        ShareX.ScreenCaptureLib.Presentation.RegionCapture.RegionCaptureIntegration.Shutdown();
         MainWindowIntegration.Close();
         TaskManager.StopAllTasks();
         AvaloniaBootstrapper.Shutdown();
+        ShareX.ScreenCaptureLib.DxgiDesktopCapturer.Shutdown();
     }
 
     internal static void CloseSequence()
@@ -88,6 +90,7 @@ internal static class ApplicationLifecycle
         ApplicationState.WatchFolderManager = null;
         SettingManager.HistoryClose();
         SettingManager.SaveAllSettings();
+        ShareX.ScreenCaptureLib.DxgiDesktopCapturer.Shutdown();
         DebugHelper.WriteLine("ShareX closed.");
     }
 
@@ -139,7 +142,9 @@ internal static class ApplicationLifecycle
             }
             else
             {
+                ShareX.ScreenCaptureLib.Presentation.RegionCapture.RegionCaptureIntegration.Shutdown();
                 AvaloniaBootstrapper.Shutdown();
+                ShareX.ScreenCaptureLib.DxgiDesktopCapturer.Shutdown();
             }
         }
 

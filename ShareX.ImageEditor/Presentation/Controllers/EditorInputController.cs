@@ -77,6 +77,7 @@ public class EditorInputController
     {
         annotation.ClampVisualBounds(rectangle, canvas.Bounds.Size);
 
+        _view.EnsureCpuWorkspaceImage();
         var sourceImage = _view.EditorCore.SourceImage;
         if (sourceImage != null)
         {
@@ -505,6 +506,7 @@ public class EditorInputController
                 // Legacy said: "Keep _isDrawing true so it goes through OnCanvasPointerReleased for auto-selection"
                 break;
             case EditorTool.SmartEraser:
+                _view.EnsureWorkspaceReadyForEdit();
                 var sampledColor = _view.EditorCore.SampleCanvasColor(ToSKPoint(_startPoint)) ?? "#80FF0000";
                 var smartEraser = new SmartEraserAnnotation
                 {
@@ -1164,6 +1166,7 @@ public class EditorInputController
 
         if (_cachedSkBitmap == null)
         {
+            _view.EnsureCpuWorkspaceImage();
             _cachedSkBitmap = _view.EditorCore.SourceImage?.Copy();
 
             if (_cachedSkBitmap == null && vm.PreviewImage != null)

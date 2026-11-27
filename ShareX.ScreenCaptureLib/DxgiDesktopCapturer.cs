@@ -30,6 +30,7 @@ using SkiaSharp;
 using System;
 using Microsoft.Win32;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Linq;
 using System.Numerics;
@@ -43,18 +44,32 @@ using Vortice.Mathematics;
 
 namespace ShareX.ScreenCaptureLib;
 
-/// <summary>Reads a frozen Windows desktop into a request-owned bitmap.</summary>
-public static unsafe class DxgiDesktopCapturer
+/// <summary>Reads a frozen Windows desktop into a request-owned bitmap or dual-texture GPU snapshot.</summary>
+public static unsafe partial class DxgiDesktopCapturer
 {
     private const int DXGI_ERROR_WAIT_TIMEOUT = unchecked((int)0x887A0027);
     private const int DXGI_ERROR_NOT_FOUND = unchecked((int)0x887A0002);
+    private const int ProducerEventTimeoutMs = 250;
 
-    private static readonly object SyncLock = new();
+    internal static readonly object SyncLock = new();
     private static IDXGIFactory1? _factory;
     private static readonly List<AdapterSession> _adapters = [];
     private static readonly List<OutputSlot> _outputs = [];
     private static bool _topologyInitialized;
     private static bool _shutdown;
+
+    // Diagnostic counters for verifying independent readback and snapshot lifetime in tests.
+    private static int _liveSnapshotCount;
+    private static long _readbackTextureReadCount;
+    private static long _producerEventCompletionCount;
+    internal static int LiveSnapshotCount => Volatile.Read(ref _liveSnapshotCount);
+    internal static long ReadbackTextureReadCount => Volatile.Read(ref _readbackTextureReadCount);
+    internal static long ProducerEventCompletionCount => Volatile.Read(ref _producerEventCompletionCount);
+
+    // Optional test seam for synthetic producer-delay / timeout tests without affecting production hot paths.
+    internal static Action? OnBeforeProducerEventWait { get; set; }
+    internal static int ProducerEventTimeoutOverrideMs { get; set; }
+    internal static Func<bool?>? ProducerEventPollOverride { get; set; }
 
     // Keep a bounded pool of pinned buffers for repeated desktop sizes.
     private static readonly object PoolLock = new();
@@ -175,6 +190,600 @@ public static unsafe class DxgiDesktopCapturer
             }
         }
     }
+
+    /// <summary>
+    /// Captures a frozen dual-texture GPU snapshot covering <paramref name="rect"/> without reading the full desktop to CPU.
+    /// Each intersecting output produces one private immutable readback texture (never bound to ANGLE) and one distinct
+    /// shared preview texture. Returns only after every contributing producer immediate context signals D3D11_QUERY_EVENT completion.
+    /// </summary>
+    internal static DxgiGpuDesktopSnapshot? TryCaptureGpuSnapshot(Rectangle rect, out bool cancelRequest)
+    {
+        cancelRequest = false;
+        if (!OperatingSystem.IsWindows() || rect.Width <= 0 || rect.Height <= 0 ||
+            (long)rect.X + rect.Width > int.MaxValue || (long)rect.Y + rect.Height > int.MaxValue) return null;
+
+        lock (SyncLock)
+        {
+            if (_shutdown) return null;
+            int generation = Volatile.Read(ref _generation);
+            List<OutputSlot>? layoutOnFailure = null;
+            bool frozenStarted = false;
+            List<DxgiGpuOutputTile>? tiles = null;
+
+            try
+            {
+                if (!EnsureTopologyLocked() || _outputs.Count == 0) return null;
+
+                List<OutputSlot> intersecting = FindIntersectingOutputsLocked(rect);
+                if (intersecting.Count == 0) return null;
+                if (!LiveLayoutMatchesLocked(rect, intersecting))
+                {
+                    DisposeAllLocked();
+                    return null;
+                }
+                if (!AreDisjoint(rect, intersecting)) return null;
+
+                foreach (OutputSlot slot in intersecting)
+                {
+                    if (slot.IsHdr) return null;
+                }
+
+                layoutOnFailure = intersecting;
+                if (!AcquireOutputsLocked(intersecting, out bool acceptedOutput))
+                {
+                    if (acceptedOutput && !FrozenLayoutMatchesLocked(rect, intersecting, generation))
+                    {
+                        cancelRequest = true;
+                        DisposeAllLocked();
+                        return null;
+                    }
+
+                    foreach (OutputSlot slot in _outputs) slot.ReleaseTransient();
+                    return null;
+                }
+
+                if (!FrozenLayoutMatchesLocked(rect, intersecting, generation))
+                {
+                    cancelRequest = true;
+                    DisposeAllLocked();
+                    return null;
+                }
+
+                frozenStarted = true;
+                tiles = new List<DxgiGpuOutputTile>(intersecting.Count);
+                HashSet<AdapterSession> producers = [];
+
+                foreach (OutputSlot slot in intersecting)
+                {
+                    if (slot.LastFrameTexture == null || slot.Adapter.Device == null || slot.Adapter.Context == null)
+                    {
+                        throw new InvalidOperationException("Output texture unavailable for GPU snapshot.");
+                    }
+
+                    ID3D11Texture2D? readbackTex = null;
+                    ID3D11Texture2D? previewTex = null;
+                    IntPtr previewHandle = IntPtr.Zero;
+                    bool isNtHandle = false;
+
+                    try
+                    {
+                        readbackTex = CreatePrivateReadbackTexture(slot.Adapter.Device, slot.TexWidth, slot.TexHeight);
+                        previewTex = CreateSharedPreviewTexture(slot.Adapter.Device, slot.TexWidth, slot.TexHeight,
+                            out previewHandle, out isNtHandle);
+
+                        slot.Adapter.Context.CopyResource(readbackTex, slot.LastFrameTexture);
+                        slot.Adapter.Context.CopyResource(previewTex, slot.LastFrameTexture);
+                        producers.Add(slot.Adapter);
+
+                        tiles.Add(new DxgiGpuOutputTile(
+                            slot.Adapter,
+                            readbackTex,
+                            previewTex,
+                            previewHandle,
+                            isNtHandle,
+                            slot.Bounds,
+                            slot.Rotation,
+                            slot.TexWidth,
+                            slot.TexHeight));
+
+                        readbackTex = null;
+                        previewTex = null;
+                        previewHandle = IntPtr.Zero;
+                    }
+                    finally
+                    {
+                        if (isNtHandle && previewHandle != IntPtr.Zero) CloseHandle(previewHandle);
+                        previewTex?.Dispose();
+                        readbackTex?.Dispose();
+                    }
+                }
+
+                if (!SignalAndWaitProducerEventsLocked(producers))
+                {
+                    DisposeTiles(tiles);
+                    tiles = null;
+                    cancelRequest = true;
+                    DisposeAllLocked();
+                    return null;
+                }
+
+                if (!FrozenLayoutMatchesLocked(rect, intersecting, generation))
+                {
+                    DisposeTiles(tiles);
+                    tiles = null;
+                    cancelRequest = true;
+                    DisposeAllLocked();
+                    return null;
+                }
+
+                List<DxgiGpuOutputTile> ownedTiles = tiles;
+                tiles = null;
+                return new DxgiGpuDesktopSnapshot(rect, ownedTiles);
+            }
+            catch (Exception ex)
+            {
+                DisposeTiles(tiles);
+                if (frozenStarted || (layoutOnFailure != null && !cancelRequest && !FrozenLayoutMatchesLocked(rect, layoutOnFailure, generation)))
+                {
+                    cancelRequest = true;
+                }
+                DebugHelper.WriteException(ex, "DXGI GPU snapshot capture failed.");
+                DisposeAllLocked();
+                return null;
+            }
+        }
+    }
+
+    private static ID3D11Texture2D CreatePrivateReadbackTexture(ID3D11Device device, int width, int height)
+    {
+        Texture2DDescription desc = new()
+        {
+            Width = checked((uint)width),
+            Height = checked((uint)height),
+            MipLevels = 1,
+            ArraySize = 1,
+            Format = Format.B8G8R8A8_UNorm,
+            SampleDescription = new SampleDescription(1, 0),
+            Usage = ResourceUsage.Default,
+            BindFlags = BindFlags.None,
+            CPUAccessFlags = CpuAccessFlags.None,
+            MiscFlags = ResourceOptionFlags.None
+        };
+        return device.CreateTexture2D(desc);
+    }
+
+    private static ID3D11Texture2D CreateSharedPreviewTexture(ID3D11Device device, int width, int height,
+        out IntPtr sharedHandle, out bool isNtHandle)
+    {
+        // Prefer an unnamed, noninheritable least-access (Read) NT shared handle when supported.
+        ID3D11Texture2D? ntTex = null;
+        try
+        {
+            Texture2DDescription ntDesc = new()
+            {
+                Width = checked((uint)width),
+                Height = checked((uint)height),
+                MipLevels = 1,
+                ArraySize = 1,
+                Format = Format.B8G8R8A8_UNorm,
+                SampleDescription = new SampleDescription(1, 0),
+                Usage = ResourceUsage.Default,
+                BindFlags = BindFlags.ShaderResource | BindFlags.RenderTarget,
+                CPUAccessFlags = CpuAccessFlags.None,
+                MiscFlags = ResourceOptionFlags.Shared | ResourceOptionFlags.SharedNTHandle
+            };
+            ntTex = device.CreateTexture2D(ntDesc);
+            using IDXGIResource1 res1 = ntTex.QueryInterface<IDXGIResource1>();
+            IntPtr h = res1.CreateSharedHandle(null, Vortice.DXGI.SharedResourceFlags.Read, null);
+            if (h != IntPtr.Zero)
+            {
+                sharedHandle = h;
+                isNtHandle = true;
+                ID3D11Texture2D owned = ntTex;
+                ntTex = null;
+                return owned;
+            }
+        }
+        catch
+        {
+            // Fall back to legacy shared handle below if the adapter/runtime rejects NT shared handles.
+        }
+        finally
+        {
+            ntTex?.Dispose();
+        }
+
+        Texture2DDescription legacyDesc = new()
+        {
+            Width = checked((uint)width),
+            Height = checked((uint)height),
+            MipLevels = 1,
+            ArraySize = 1,
+            Format = Format.B8G8R8A8_UNorm,
+            SampleDescription = new SampleDescription(1, 0),
+            Usage = ResourceUsage.Default,
+            BindFlags = BindFlags.ShaderResource | BindFlags.RenderTarget,
+            CPUAccessFlags = CpuAccessFlags.None,
+            MiscFlags = ResourceOptionFlags.Shared
+        };
+        ID3D11Texture2D legacyTex = device.CreateTexture2D(legacyDesc);
+        try
+        {
+            using IDXGIResource dxgiRes = legacyTex.QueryInterface<IDXGIResource>();
+            IntPtr h = dxgiRes.SharedHandle;
+            if (h == IntPtr.Zero)
+            {
+                throw new InvalidOperationException("Shared handle unavailable for DXGI preview texture.");
+            }
+
+            sharedHandle = h;
+            isNtHandle = false;
+            return legacyTex;
+        }
+        catch
+        {
+            legacyTex.Dispose();
+            throw;
+        }
+    }
+
+    private static bool SignalAndWaitProducerEventsLocked(IEnumerable<AdapterSession> producers)
+    {
+        List<(AdapterSession Adapter, ID3D11Query Query)> pending = [];
+        foreach (AdapterSession adapter in producers)
+        {
+            if (adapter.Device == null || adapter.Context == null || adapter.Device.DeviceRemovedReason.Failure)
+            {
+                return false;
+            }
+
+            ID3D11Query query = adapter.EnsureEventQuery();
+            adapter.Context.End(query);
+            adapter.Context.Flush();
+            pending.Add((adapter, query));
+        }
+
+        if (pending.Count == 0) return true;
+
+        OnBeforeProducerEventWait?.Invoke();
+
+        int timeoutMs = ProducerEventTimeoutOverrideMs > 0 ? ProducerEventTimeoutOverrideMs : ProducerEventTimeoutMs;
+        long startTicks = Stopwatch.GetTimestamp();
+        long deadlineTicks = startTicks + (long)(timeoutMs * (Stopwatch.Frequency / 1000.0));
+        int spinCount = 0;
+
+        while (pending.Count > 0)
+        {
+            for (int i = pending.Count - 1; i >= 0; i--)
+            {
+                (AdapterSession adapter, ID3D11Query query) = pending[i];
+                if (adapter.Device == null || adapter.Context == null)
+                {
+                    return false;
+                }
+
+                int completed = 0;
+                SharpGen.Runtime.Result hr;
+                Func<bool?>? pollOverride = ProducerEventPollOverride;
+                if (pollOverride != null)
+                {
+                    bool? overrideState = pollOverride();
+                    if (overrideState == false)
+                    {
+                        hr = new SharpGen.Runtime.Result(1); // S_FALSE (pending)
+                    }
+                    else if (overrideState == null)
+                    {
+                        hr = new SharpGen.Runtime.Result(unchecked((int)0x887A0005)); // DXGI_ERROR_DEVICE_REMOVED
+                    }
+                    else
+                    {
+                        hr = adapter.Context.GetData(query, (IntPtr)(&completed), sizeof(int), AsyncGetDataFlags.DoNotFlush);
+                    }
+                }
+                else
+                {
+                    hr = adapter.Context.GetData(query, (IntPtr)(&completed), sizeof(int), AsyncGetDataFlags.DoNotFlush);
+                }
+                if (hr.Failure)
+                {
+                    return false;
+                }
+
+                // Only S_OK (Code == 0) with BOOL TRUE marks that producer ready.
+                if (hr.Code == 0 && completed != 0)
+                {
+                    Interlocked.Increment(ref _producerEventCompletionCount);
+                    pending.RemoveAt(i);
+                }
+            }
+
+            if (pending.Count == 0) return true;
+            if (Stopwatch.GetTimestamp() >= deadlineTicks) return false;
+
+            if (spinCount < 32)
+            {
+                Thread.SpinWait(64);
+                spinCount++;
+            }
+            else if (spinCount < 64)
+            {
+                Thread.Yield();
+                spinCount++;
+            }
+            else
+            {
+                Thread.Sleep(1);
+            }
+        }
+
+        return true;
+    }
+
+    private static void DisposeTiles(List<DxgiGpuOutputTile>? tiles)
+    {
+        if (tiles == null) return;
+        foreach (DxgiGpuOutputTile tile in tiles)
+        {
+            tile.Dispose();
+        }
+    }
+
+    internal static SKBitmap ReadGpuTilesSubrect(Rectangle virtualBounds, IReadOnlyList<DxgiGpuOutputTile> tiles, Rectangle localSubrect)
+    {
+        if (localSubrect.Width <= 0 || localSubrect.Height <= 0 ||
+            localSubrect.X < 0 || localSubrect.Y < 0 ||
+            (long)localSubrect.X + localSubrect.Width > virtualBounds.Width ||
+            (long)localSubrect.Y + localSubrect.Height > virtualBounds.Height)
+        {
+            throw new ArgumentOutOfRangeException(nameof(localSubrect), "Requested sub-rectangle is outside snapshot bounds.");
+        }
+
+        Rectangle captureRect = new(
+            checked(virtualBounds.X + localSubrect.X),
+            checked(virtualBounds.Y + localSubrect.Y),
+            localSubrect.Width,
+            localSubrect.Height);
+
+        if (!AreDisjointTiles(captureRect, tiles))
+        {
+            throw new InvalidOperationException("Frozen GPU snapshot tiles overlap inside the requested sub-rectangle.");
+        }
+
+        int width = captureRect.Width;
+        int height = captureRect.Height;
+        int stride = checked(width * 4);
+
+        lock (SyncLock)
+        {
+            foreach (DxgiGpuOutputTile tile in tiles)
+            {
+                if (tile.IsDisposed) throw new ObjectDisposedException(nameof(DxgiGpuDesktopSnapshot));
+            }
+
+            List<AdapterSession> owners = tiles.Select(t => t.Adapter).Distinct().ToList();
+            SKBitmap bitmap = RentPooledBitmap(width, height, owners, out byte[] buffer);
+            try
+            {
+                MemoryMarshal.Cast<byte, uint>(buffer).Fill(0xFF000000u);
+                List<ReadbackJob> jobs = new(tiles.Count);
+
+                foreach (DxgiGpuOutputTile tile in tiles)
+                {
+                    Rectangle inter = Rectangle.Intersect(captureRect, tile.Bounds);
+                    if (inter.Width <= 0 || inter.Height <= 0) continue;
+
+                    if (tile.Adapter.Device == null || tile.Adapter.Context == null || tile.Adapter.Device.DeviceRemovedReason.Failure)
+                    {
+                        throw new InvalidOperationException("DXGI adapter device is unavailable for snapshot readback.");
+                    }
+
+                    int localX = inter.X - tile.Bounds.X;
+                    int localY = inter.Y - tile.Bounds.Y;
+                    Box srcBox = TransformDesktopRectToTextureBox(localX, localY, inter.Width, inter.Height,
+                        tile.TexWidth, tile.TexHeight, tile.Rotation);
+
+                    int boxW = srcBox.Right - srcBox.Left;
+                    int boxH = srcBox.Bottom - srcBox.Top;
+                    if (boxW <= 0 || boxH <= 0) continue;
+
+                    ValidateBox(srcBox, tile.ReadbackTexture.Description);
+                    ID3D11Texture2D staging = tile.Adapter.EnsureSubrectStagingTexture(jobs.Count, boxW, boxH);
+                    Box mappedBox = new(0, 0, 0, boxW, boxH, 1);
+                    ValidateBox(mappedBox, staging.Description);
+
+                    // Readback exclusively from the private immutable readback texture (never the ANGLE-bound preview texture).
+                    tile.Adapter.Context.CopySubresourceRegion(staging, 0, 0, 0, 0, tile.ReadbackTexture, 0, srcBox);
+                    Interlocked.Increment(ref _readbackTextureReadCount);
+
+                    jobs.Add(new ReadbackJob(tile.Adapter.Context, staging, mappedBox,
+                        inter.X - captureRect.X, inter.Y - captureRect.Y,
+                        inter.Width, inter.Height, tile.Rotation));
+                }
+
+                fixed (byte* dstPtr = buffer)
+                {
+                    ExecuteMappedReadbackJobs(jobs, (IntPtr)dstPtr, stride, buffer.Length);
+                }
+
+                bitmap.NotifyPixelsChanged();
+                return bitmap;
+            }
+            catch
+            {
+                bitmap.Dispose();
+                throw;
+            }
+        }
+    }
+
+    internal static void ReadGpuTilesPixelPatch(Rectangle virtualBounds, IReadOnlyList<DxgiGpuOutputTile> tiles,
+        int left, int top, int patchWidth, int patchHeight, Span<uint> destBgra)
+    {
+        if (patchWidth <= 0 || patchHeight <= 0)
+        {
+            throw new ArgumentOutOfRangeException(patchWidth <= 0 ? nameof(patchWidth) : nameof(patchHeight),
+                "Pixel patch dimensions must be positive.");
+        }
+
+        if (destBgra.Length < checked((long)patchWidth * patchHeight))
+        {
+            throw new ArgumentException("Destination buffer is smaller than the requested pixel patch.", nameof(destBgra));
+        }
+
+        destBgra.Fill(0xFF000000u);
+        Rectangle patchRect = new(checked(virtualBounds.X + left), checked(virtualBounds.Y + top), patchWidth, patchHeight);
+
+        if (!AreDisjointTiles(patchRect, tiles))
+        {
+            throw new InvalidOperationException("Frozen GPU snapshot tiles overlap inside the requested pixel patch.");
+        }
+
+        int dstStride = checked(patchWidth * 4);
+        int dstBytes = checked(dstStride * patchHeight);
+
+        lock (SyncLock)
+        {
+            foreach (DxgiGpuOutputTile tile in tiles)
+            {
+                if (tile.IsDisposed) throw new ObjectDisposedException(nameof(DxgiGpuDesktopSnapshot));
+            }
+
+            foreach (DxgiGpuOutputTile tile in tiles)
+            {
+                Rectangle inter = Rectangle.Intersect(patchRect, tile.Bounds);
+                if (inter.Width <= 0 || inter.Height <= 0) continue;
+
+                if (tile.Adapter.Device == null || tile.Adapter.Context == null || tile.Adapter.Device.DeviceRemovedReason.Failure)
+                {
+                    throw new InvalidOperationException("DXGI adapter device is unavailable for pixel patch readback.");
+                }
+
+                int localX = inter.X - tile.Bounds.X;
+                int localY = inter.Y - tile.Bounds.Y;
+                Box srcBox = TransformDesktopRectToTextureBox(localX, localY, inter.Width, inter.Height,
+                    tile.TexWidth, tile.TexHeight, tile.Rotation);
+                int boxW = srcBox.Right - srcBox.Left;
+                int boxH = srcBox.Bottom - srcBox.Top;
+                if (boxW <= 0 || boxH <= 0) continue;
+
+                ValidateBox(srcBox, tile.ReadbackTexture.Description);
+                ID3D11Texture2D staging = tile.Adapter.EnsurePatchStagingTexture(boxW, boxH);
+                Box mappedBox = new(0, 0, 0, boxW, boxH, 1);
+                ValidateBox(mappedBox, staging.Description);
+
+                ID3D11DeviceContext ctx = tile.Adapter.Context;
+                ctx.CopySubresourceRegion(staging, 0, 0, 0, 0, tile.ReadbackTexture, 0, srcBox);
+                Interlocked.Increment(ref _readbackTextureReadCount);
+
+                if (ctx.Map(staging, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None, out MappedSubresource mapped).Failure)
+                {
+                    throw new InvalidOperationException("Failed to map D3D11 staging texture for pixel patch readback.");
+                }
+
+                try
+                {
+                    fixed (uint* dstBase = destBgra)
+                    {
+                        ReadbackJob job = new(ctx, staging, mappedBox,
+                            inter.X - patchRect.X, inter.Y - patchRect.Y,
+                            inter.Width, inter.Height, tile.Rotation);
+                        ValidateMapping(job, mapped, (IntPtr)dstBase, dstStride, dstBytes);
+                        CopyRotatedSubrect(
+                            (byte*)mapped.DataPointer, (int)mapped.RowPitch,
+                            0, 0, boxW, boxH,
+                            (byte*)dstBase, dstStride,
+                            job.DstX, job.DstY,
+                            tile.Rotation, parallel: false);
+                    }
+                }
+                finally
+                {
+                    ctx.Unmap(staging, 0);
+                }
+            }
+        }
+    }
+
+    internal static List<DxgiPreviewResource>? TryCreateReplacementPreviewResources(IReadOnlyList<DxgiGpuOutputTile> tiles)
+    {
+        lock (SyncLock)
+        {
+            List<DxgiPreviewResource> created = new(tiles.Count);
+            HashSet<AdapterSession> producers = [];
+
+            try
+            {
+                foreach (DxgiGpuOutputTile tile in tiles)
+                {
+                    if (tile.IsDisposed || tile.Adapter.Device == null || tile.Adapter.Context == null ||
+                        tile.Adapter.Device.DeviceRemovedReason.Failure)
+                    {
+                        throw new InvalidOperationException("Snapshot tile or adapter unavailable for preview reimport.");
+                    }
+
+                    ID3D11Texture2D freshTex = CreateSharedPreviewTexture(tile.Adapter.Device, tile.TexWidth, tile.TexHeight,
+                        out IntPtr freshHandle, out bool isNtHandle);
+                    try
+                    {
+                        tile.Adapter.Context.CopyResource(freshTex, tile.ReadbackTexture);
+                        producers.Add(tile.Adapter);
+                        created.Add(new DxgiPreviewResource(tile.Adapter, freshTex, freshHandle, isNtHandle));
+                    }
+                    catch
+                    {
+                        if (isNtHandle && freshHandle != IntPtr.Zero) CloseHandle(freshHandle);
+                        freshTex.Dispose();
+                        throw;
+                    }
+                }
+
+                if (!SignalAndWaitProducerEventsLocked(producers))
+                {
+                    foreach (DxgiPreviewResource res in created) res.Dispose();
+                    return null;
+                }
+
+                return created;
+            }
+            catch (Exception ex)
+            {
+                foreach (DxgiPreviewResource res in created) res.Dispose();
+                DebugHelper.WriteException(ex, "Replacement preview texture allocation failed.");
+                return null;
+            }
+        }
+    }
+
+    internal static bool AreDisjointTiles(Rectangle rect, IReadOnlyList<DxgiGpuOutputTile> tiles)
+    {
+        for (int i = 0; i < tiles.Count; i++)
+        {
+            Rectangle part = Rectangle.Intersect(rect, tiles[i].Bounds);
+            if (part.Width <= 0 || part.Height <= 0) continue;
+            for (int j = 0; j < i; j++)
+            {
+                Rectangle overlap = Rectangle.Intersect(part, tiles[j].Bounds);
+                if (overlap.Width > 0 && overlap.Height > 0) return false;
+            }
+        }
+        return true;
+    }
+
+    internal static void CloseSharedNtHandle(IntPtr handle)
+    {
+        if (handle != IntPtr.Zero)
+        {
+            CloseHandle(handle);
+        }
+    }
+
+    internal static void IncrementLiveSnapshotCount() => Interlocked.Increment(ref _liveSnapshotCount);
+    internal static void DecrementLiveSnapshotCount() => Interlocked.Decrement(ref _liveSnapshotCount);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool CloseHandle(IntPtr handle);
 
     /// <summary>Releases all DXGI/D3D11 devices and buffers on application shutdown.</summary>
     public static void Shutdown()
@@ -751,6 +1360,9 @@ public static unsafe class DxgiDesktopCapturer
     }
 
     private static SKBitmap RentPooledBitmap(int width, int height, List<OutputSlot> slots, out byte[] buffer)
+        => RentPooledBitmap(width, height, slots.Select(slot => slot.Adapter).Distinct().ToArray(), out buffer);
+
+    private static SKBitmap RentPooledBitmap(int width, int height, IReadOnlyList<AdapterSession> adapters, out byte[] buffer)
     {
         int stride = checked(width * 4);
         int byteCount = checked(stride * height);
@@ -769,7 +1381,7 @@ public static unsafe class DxgiDesktopCapturer
             }
         }
 
-        AdapterSession[] owners = slots.Select(slot => slot.Adapter).Distinct().ToArray();
+        AdapterSession[] owners = adapters as AdapterSession[] ?? adapters.Distinct().ToArray();
         SKBitmap bitmap = new();
         foreach (AdapterSession owner in owners) owner.Retain();
         IntPtr pixelPtr;
@@ -849,9 +1461,15 @@ public static unsafe class DxgiDesktopCapturer
         _topologyInitialized = false;
     }
 
-    private sealed class AdapterSession(IDXGIAdapter1 adapter)
+    internal sealed class AdapterSession(IDXGIAdapter1 adapter)
     {
         private int _references = 1;
+        private readonly List<(ID3D11Texture2D? Tex, int W, int H)> _subrectStagings = [];
+        private ID3D11Texture2D? _patchStaging;
+        private int _patchW;
+        private int _patchH;
+        private ID3D11Query? _eventQuery;
+
         public IDXGIAdapter1 Adapter { get; } = adapter;
         public ID3D11Device? Device { get; private set; }
         public ID3D11DeviceContext? Context { get; private set; }
@@ -860,6 +1478,17 @@ public static unsafe class DxgiDesktopCapturer
         public void Release()
         {
             if (Interlocked.Decrement(ref _references) != 0) return;
+            foreach ((ID3D11Texture2D? tex, _, _) in _subrectStagings)
+            {
+                tex?.Dispose();
+            }
+            _subrectStagings.Clear();
+            _patchStaging?.Dispose();
+            _patchStaging = null;
+            _patchW = 0;
+            _patchH = 0;
+            _eventQuery?.Dispose();
+            _eventQuery = null;
             Context?.Dispose();
             Device?.Dispose();
             Adapter.Dispose();
@@ -882,6 +1511,90 @@ public static unsafe class DxgiDesktopCapturer
             return true;
         }
 
+        public ID3D11Query EnsureEventQuery()
+        {
+            return _eventQuery ??= Device!.CreateQuery(new QueryDescription(QueryType.Event));
+        }
+
+        public ID3D11Texture2D EnsureSubrectStagingTexture(int slotIndex, int width, int height)
+        {
+            if (width <= 0 || height <= 0)
+            {
+                throw new ArgumentOutOfRangeException(width <= 0 ? nameof(width) : nameof(height),
+                    "Staging texture dimensions must be positive.");
+            }
+
+            while (_subrectStagings.Count <= slotIndex)
+            {
+                _subrectStagings.Add((null, 0, 0));
+            }
+
+            (ID3D11Texture2D? existing, int existingW, int existingH) = _subrectStagings[slotIndex];
+            if (existing != null && existingW >= width && existingH >= height)
+            {
+                return existing;
+            }
+
+            int newW = Math.Max(width, existingW);
+            int newH = Math.Max(height, existingH);
+            existing?.Dispose();
+            _subrectStagings[slotIndex] = (null, 0, 0);
+
+            ID3D11Texture2D tex = Device!.CreateTexture2D(new Texture2DDescription
+            {
+                Width = checked((uint)newW),
+                Height = checked((uint)newH),
+                MipLevels = 1,
+                ArraySize = 1,
+                Format = Format.B8G8R8A8_UNorm,
+                SampleDescription = new SampleDescription(1, 0),
+                Usage = ResourceUsage.Staging,
+                BindFlags = BindFlags.None,
+                CPUAccessFlags = CpuAccessFlags.Read,
+                MiscFlags = ResourceOptionFlags.None
+            });
+            _subrectStagings[slotIndex] = (tex, newW, newH);
+            return tex;
+        }
+
+        public ID3D11Texture2D EnsurePatchStagingTexture(int width, int height)
+        {
+            if (width <= 0 || height <= 0)
+            {
+                throw new ArgumentOutOfRangeException(width <= 0 ? nameof(width) : nameof(height),
+                    "Patch staging texture dimensions must be positive.");
+            }
+
+            if (_patchStaging != null && _patchW >= width && _patchH >= height)
+            {
+                return _patchStaging;
+            }
+
+            int newW = Math.Max(width, _patchW);
+            int newH = Math.Max(height, _patchH);
+            _patchStaging?.Dispose();
+            _patchStaging = null;
+            _patchW = 0;
+            _patchH = 0;
+
+            ID3D11Texture2D tex = Device!.CreateTexture2D(new Texture2DDescription
+            {
+                Width = checked((uint)newW),
+                Height = checked((uint)newH),
+                MipLevels = 1,
+                ArraySize = 1,
+                Format = Format.B8G8R8A8_UNorm,
+                SampleDescription = new SampleDescription(1, 0),
+                Usage = ResourceUsage.Staging,
+                BindFlags = BindFlags.None,
+                CPUAccessFlags = CpuAccessFlags.Read,
+                MiscFlags = ResourceOptionFlags.None
+            });
+            _patchStaging = tex;
+            _patchW = newW;
+            _patchH = newH;
+            return tex;
+        }
     }
 
     private sealed class OutputSlot(AdapterSession adapter, uint outputIndex, string deviceName,
@@ -949,5 +1662,178 @@ public static unsafe class DxgiDesktopCapturer
             LastFrameTexture?.Dispose();
             LastFrameTexture = null;
         }
+    }
+}
+
+/// <summary>Owns a freshly created shared preview texture populated from a snapshot's immutable readback texture on context replacement.</summary>
+internal sealed class DxgiPreviewResource : IDisposable
+{
+    private readonly DxgiDesktopCapturer.AdapterSession _adapter;
+    private ID3D11Texture2D? _texture;
+    private IntPtr _sharedHandle;
+    private readonly bool _isNtHandle;
+    private int _disposed;
+
+    internal DxgiPreviewResource(DxgiDesktopCapturer.AdapterSession adapter, ID3D11Texture2D texture, IntPtr sharedHandle, bool isNtHandle)
+    {
+        _adapter = adapter;
+        _texture = texture;
+        _sharedHandle = sharedHandle;
+        _isNtHandle = isNtHandle;
+        _adapter.Retain();
+    }
+
+    internal IntPtr SharedHandle => Volatile.Read(ref _sharedHandle);
+    internal bool IsNtHandle => _isNtHandle;
+
+    public void Dispose()
+    {
+        lock (DxgiDesktopCapturer.SyncLock)
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            IntPtr handle = Interlocked.Exchange(ref _sharedHandle, IntPtr.Zero);
+            if (_isNtHandle && handle != IntPtr.Zero)
+            {
+                DxgiDesktopCapturer.CloseSharedNtHandle(handle);
+            }
+            _texture?.Dispose();
+            _texture = null;
+            _adapter.Release();
+        }
+    }
+}
+
+/// <summary>
+/// One monitor's frozen pair of D3D11 textures inside a <see cref="DxgiGpuDesktopSnapshot"/>:
+/// <see cref="ReadbackTexture"/> is private, immutable, and used exclusively for CPU readback/HUD/crop;
+/// <see cref="PreviewTexture"/> is a separate shared texture bound exclusively to ANGLE preview.
+/// </summary>
+internal sealed class DxgiGpuOutputTile : IDisposable
+{
+    private int _disposed;
+    private IntPtr _previewHandle;
+
+    internal DxgiDesktopCapturer.AdapterSession Adapter { get; }
+    internal ID3D11Texture2D ReadbackTexture { get; }
+    internal ID3D11Texture2D PreviewTexture { get; }
+    internal IntPtr PreviewHandle => Volatile.Read(ref _previewHandle);
+    internal bool IsNtHandle { get; }
+    internal Rectangle Bounds { get; }
+    internal ModeRotation Rotation { get; }
+    internal int TexWidth { get; }
+    internal int TexHeight { get; }
+    internal bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
+    internal DxgiGpuOutputTile(
+        DxgiDesktopCapturer.AdapterSession adapter,
+        ID3D11Texture2D readbackTexture,
+        ID3D11Texture2D previewTexture,
+        IntPtr previewHandle,
+        bool isNtHandle,
+        Rectangle bounds,
+        ModeRotation rotation,
+        int texWidth,
+        int texHeight)
+    {
+        Adapter = adapter;
+        ReadbackTexture = readbackTexture;
+        PreviewTexture = previewTexture;
+        _previewHandle = previewHandle;
+        IsNtHandle = isNtHandle;
+        Bounds = bounds;
+        Rotation = rotation;
+        TexWidth = texWidth;
+        TexHeight = texHeight;
+        Adapter.Retain();
+    }
+
+    public void Dispose()
+    {
+        // Serialize native COM disposal with SyncLock so in-flight D3D11 readbacks/copies cannot race resource release.
+        lock (DxgiDesktopCapturer.SyncLock)
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            IntPtr handle = Interlocked.Exchange(ref _previewHandle, IntPtr.Zero);
+            if (IsNtHandle && handle != IntPtr.Zero)
+            {
+                DxgiDesktopCapturer.CloseSharedNtHandle(handle);
+            }
+            PreviewTexture.Dispose();
+            ReadbackTexture.Dispose();
+            Adapter.Release();
+        }
+    }
+}
+
+/// <summary>
+/// Request-owned frozen multi-monitor GPU snapshot with independent readback and preview textures per output.
+/// </summary>
+public sealed class DxgiGpuDesktopSnapshot : IDisposable
+{
+    private readonly List<DxgiGpuOutputTile> _tiles;
+    private int _disposed;
+
+    internal DxgiGpuDesktopSnapshot(Rectangle virtualBounds, List<DxgiGpuOutputTile> tiles)
+    {
+        if (tiles == null || tiles.Count == 0 || virtualBounds.Width <= 0 || virtualBounds.Height <= 0)
+        {
+            if (tiles != null)
+            {
+                foreach (DxgiGpuOutputTile tile in tiles) tile.Dispose();
+            }
+            throw new ArgumentException("GPU desktop snapshot requires positive bounds and at least one tile.");
+        }
+
+        if (!DxgiDesktopCapturer.AreDisjointTiles(virtualBounds, tiles))
+        {
+            foreach (DxgiGpuOutputTile tile in tiles) tile.Dispose();
+            throw new InvalidOperationException("GPU desktop snapshot tiles must be disjoint.");
+        }
+
+        VirtualBounds = virtualBounds;
+        _tiles = tiles;
+        DxgiDesktopCapturer.IncrementLiveSnapshotCount();
+    }
+
+    public Rectangle VirtualBounds { get; }
+    public int Width => VirtualBounds.Width;
+    public int Height => VirtualBounds.Height;
+    internal IReadOnlyList<DxgiGpuOutputTile> Tiles => _tiles;
+    internal bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
+    /// <summary>Reads only the requested image-local sub-rectangle from the immutable readback textures.</summary>
+    public SKBitmap ReadbackSubrect(Rectangle localSubrect)
+    {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        return DxgiDesktopCapturer.ReadGpuTilesSubrect(VirtualBounds, _tiles, localSubrect);
+    }
+
+    /// <summary>Reads the full virtual desktop from the immutable readback textures.</summary>
+    public SKBitmap ReadbackFullBitmap()
+    {
+        return ReadbackSubrect(new Rectangle(0, 0, Width, Height));
+    }
+
+    /// <summary>Reads a small BGRA8888 pixel patch (e.g. magnifier or cursor background) from the immutable readback textures.</summary>
+    public void ReadPixelPatch(int left, int top, int patchWidth, int patchHeight, Span<uint> destBgra)
+    {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        DxgiDesktopCapturer.ReadGpuTilesPixelPatch(VirtualBounds, _tiles, left, top, patchWidth, patchHeight, destBgra);
+    }
+
+    internal List<DxgiPreviewResource>? TryCreateReplacementPreviewResources()
+    {
+        if (IsDisposed) return null;
+        return DxgiDesktopCapturer.TryCreateReplacementPreviewResources(_tiles);
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        foreach (DxgiGpuOutputTile tile in _tiles)
+        {
+            tile.Dispose();
+        }
+        DxgiDesktopCapturer.DecrementLiveSnapshotCount();
     }
 }

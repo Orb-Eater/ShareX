@@ -87,6 +87,9 @@ namespace ShareX.ImageEditor.Presentation.Views
         private CursorAssetLoader.CustomCursorKind? _interactionCursorAsset;
         private ContentControl _builtInToolbarsHost = null!;
         private EditorBuiltInToolbars? _builtInToolbars;
+        private Func<SKBitmap?>? _materializeCpuSource;
+        private Action? _onCpuSourceMaterialized;
+        private Action? _onBeforeFirstUserEdit;
 
         // Window-level key handler reference (so shortcuts work regardless of focus)
         private Window? _parentWindow;
@@ -968,6 +971,179 @@ namespace ShareX.ImageEditor.Presentation.Views
             }
         }
 
+        /// <summary>True when at least one annotation exists in the workspace.</summary>
+        public bool HasWorkspaceAnnotations
+        {
+            get
+            {
+                if (_editorCore.Annotations.Count > 0) return true;
+                Canvas? canvas = this.FindControl<Canvas>("AnnotationCanvas");
+                return canvas != null && canvas.Children.Count > 0;
+            }
+        }
+
+        /// <summary>True while the workspace holds a CPU SourceImage bitmap.</summary>
+        public bool HasCpuWorkspaceImage => _editorCore.SourceImage != null;
+
+        /// <summary>True while the workspace displays a platform direct surface.</summary>
+        public bool HasDirectSurface => _canvasControl?.HasDirectSurface == true;
+
+        /// <summary>
+        /// Loads a platform direct surface into the fullscreen workspace without materializing a full CPU bitmap.
+        /// If an edit, effect, paste, or snapshot later needs CPU pixels, <paramref name="materializeCpuSource"/>
+        /// runs lazily once and <paramref name="onCpuSourceMaterialized"/> runs immediately after.
+        /// </summary>
+        public void LoadWorkspaceDirectSurface(
+            IDirectSurfaceSource surface,
+            Func<SKBitmap?>? materializeCpuSource = null,
+            Action? onCpuSourceMaterialized = null)
+        {
+            ArgumentNullException.ThrowIfNull(surface);
+
+            if (_canvasControl == null)
+            {
+                throw new InvalidOperationException("The editor workspace must be initialized before loading a surface.");
+            }
+
+            _materializeCpuSource = materializeCpuSource;
+            _onCpuSourceMaterialized = onCpuSourceMaterialized;
+            _suppressNextHistoryDirtyMark = true;
+            _canvasControl.ShowDirectSurface(surface);
+            _editorCore.SetVirtualCanvasSize(surface.Width, surface.Height);
+
+            if (DataContext is MainViewModel vm)
+            {
+                vm.SyncImageDimensions(surface.Width, surface.Height);
+                vm.Zoom = 1.0;
+                vm.IsDirty = false;
+                vm.HasAnnotations = false;
+                vm.UpdateCoreHistoryState(false, false);
+            }
+        }
+
+        /// <summary>
+        /// Materializes the CPU workspace bitmap on demand when the workspace displays a direct surface.
+        /// Transitions the canvas to show the materialized CPU bitmap directly so software render targets
+        /// and CPU effect annotations read the exact frozen pixels.
+        /// </summary>
+        /// <summary>
+        /// Registers a one-shot callback invoked before the first user edit/paste/annotation on a CPU-backed workspace
+        /// (for example to promote a deferred cursor overlay before the user's annotation is appended).
+        /// </summary>
+        public void SetBeforeFirstUserEditCallback(Action? callback)
+        {
+            _onBeforeFirstUserEdit = callback;
+        }
+
+        internal void NotifyBeforeFirstUserEdit()
+        {
+            Action? callback = _onBeforeFirstUserEdit;
+            if (callback == null) return;
+            _onBeforeFirstUserEdit = null;
+            callback();
+        }
+
+        /// <summary>
+        /// Ensures a CPU workspace image is present and runs any one-shot pre-edit hook (such as promoting a deferred cursor)
+        /// before the first user annotation, paste, or effect is added.
+        /// </summary>
+        internal bool EnsureWorkspaceReadyForEdit()
+        {
+            if (!EnsureCpuWorkspaceImage())
+            {
+                return false;
+            }
+
+            NotifyBeforeFirstUserEdit();
+            return true;
+        }
+
+        public bool EnsureCpuWorkspaceImage()
+        {
+            if (_editorCore.SourceImage != null)
+            {
+                return true;
+            }
+
+            if (_workspaceDisposed || _canvasControl == null)
+            {
+                return false;
+            }
+
+            Func<SKBitmap?>? materializer = _materializeCpuSource;
+            if (materializer == null)
+            {
+                return false;
+            }
+
+            Action? onMaterialized = _onCpuSourceMaterialized;
+            _materializeCpuSource = null;
+            _onCpuSourceMaterialized = null;
+
+            SKBitmap? bitmap;
+            try
+            {
+                bitmap = materializer();
+            }
+            catch (Exception ex)
+            {
+                EditorServices.ReportWarning(nameof(EditorView), "Failed to materialize workspace image from direct surface.", ex);
+                return false;
+            }
+
+            if (bitmap == null)
+            {
+                return false;
+            }
+
+            bool direct = false;
+            try
+            {
+                _canvasControl.ShowDirectly(bitmap);
+                direct = true;
+            }
+            catch (Exception ex)
+            {
+                EditorServices.ReportWarning(nameof(EditorView), "Could not draw materialized workspace image directly; using a copy.", ex);
+            }
+
+            if (!direct)
+            {
+                _canvasControl.Initialize(bitmap.Width, bitmap.Height);
+            }
+
+            if (_editorCore.Annotations.Count == 0)
+            {
+                _suppressNextHistoryDirtyMark = true;
+                _editorCore.LoadImage(bitmap);
+            }
+            else
+            {
+                _editorCore.SetMaterializedSourceImage(bitmap);
+            }
+
+            if (DataContext is MainViewModel vm)
+            {
+                vm.SyncImageDimensions(bitmap.Width, bitmap.Height);
+            }
+
+            onMaterialized?.Invoke();
+            return true;
+        }
+
+        /// <summary>Requests a visual redraw of the underlying image canvas (for example after async GPU reimport).</summary>
+        public void InvalidateCanvas() => _canvasControl?.InvalidateVisual();
+
+        /// <summary>
+        /// Retires any active direct surface on the owning compositor render thread before closing the host window.
+        /// </summary>
+        public Task RetireDirectSurfaceAsync()
+        {
+            _materializeCpuSource = null;
+            _onCpuSourceMaterialized = null;
+            return _canvasControl?.RetireDirectSurfaceAsync() ?? Task.CompletedTask;
+        }
+
         /// <summary>
         /// Loads an owned bitmap directly into the shared workspace without creating the
         /// normal editor preview and backup copies. This is intended for very large,
@@ -983,6 +1159,9 @@ namespace ShareX.ImageEditor.Presentation.Views
                 throw new InvalidOperationException("The editor workspace must be initialized before loading an image.");
             }
 
+            _materializeCpuSource = null;
+            _onCpuSourceMaterialized = null;
+            _onBeforeFirstUserEdit = null;
             _suppressNextHistoryDirtyMark = true;
             // RenderCore goes back to the copy if the image is replaced.
             bool direct = false;
@@ -1092,6 +1271,9 @@ namespace ShareX.ImageEditor.Presentation.Views
             }
 
             _workspaceDisposed = true;
+            _materializeCpuSource = null;
+            _onCpuSourceMaterialized = null;
+            _onBeforeFirstUserEdit = null;
             _pendingAutoCopyImageVersion++;
             _cancelPendingImageInsertion?.Invoke();
             DetachParentWindow();
@@ -1727,10 +1909,10 @@ namespace ShareX.ImageEditor.Presentation.Views
         }
 
         /// <summary>Inserts host-provided capture content without treating it as a user edit.</summary>
-        public void InsertWorkspaceImageAnnotation(SKBitmap skBitmap, Point? position = null)
+        public void InsertWorkspaceImageAnnotation(SKBitmap skBitmap, Point? position = null, bool insertAtBottom = false)
         {
             _suppressNextHistoryDirtyMark = true;
-            InsertImageAnnotationCore(skBitmap, position, showNotification: false, selectAnnotation: false);
+            InsertImageAnnotationCore(skBitmap, position, showNotification: false, selectAnnotation: false, insertAtBottom: insertAtBottom);
 
             if (DataContext is MainViewModel vm)
             {
@@ -1740,6 +1922,11 @@ namespace ShareX.ImageEditor.Presentation.Views
 
         private void InsertEmojiAnnotation(string unicodeSequence, string displayName, Point? dropPosition = null)
         {
+            if (_isWorkspaceHostMode && !EnsureWorkspaceReadyForEdit())
+            {
+                return;
+            }
+
             var canvas = this.FindControl<Canvas>("AnnotationCanvas");
             if (canvas == null || DataContext is not MainViewModel vm)
             {
@@ -2135,10 +2322,11 @@ namespace ShareX.ImageEditor.Presentation.Views
 
         private async void OnNewFromScreenshotRequested(object? sender, Func<Task<SKBitmap?>> capture)
         {
-            if (DataContext is not MainViewModel vm || _isCapturingScreenshot) return;
+            if (_workspaceDisposed || DataContext is not MainViewModel vm || _isCapturingScreenshot) return;
 
             _isCapturingScreenshot = true;
             Window? window = TopLevel.GetTopLevel(this) as Window;
+            bool windowHidden = false;
             SKBitmap? skBitmap = null;
 
             try
@@ -2146,9 +2334,15 @@ namespace ShareX.ImageEditor.Presentation.Views
                 if (window != null)
                 {
                     window.Hide();
+                    windowHidden = true;
 
                     // Give the window time to disappear from the screen before it is captured.
                     await Task.Delay(250);
+                }
+
+                if (_workspaceDisposed || !ReferenceEquals(DataContext, vm))
+                {
+                    return;
                 }
 
                 skBitmap = await capture();
@@ -2159,10 +2353,18 @@ namespace ShareX.ImageEditor.Presentation.Views
             }
             finally
             {
-                if (window != null)
+                bool sameSession = !_workspaceDisposed && ReferenceEquals(DataContext, vm);
+
+                if (sameSession && window != null && windowHidden)
                 {
                     window.Show();
                     window.Activate();
+                }
+
+                if (!sameSession)
+                {
+                    skBitmap?.Dispose();
+                    skBitmap = null;
                 }
 
                 _isCapturingScreenshot = false;
@@ -2171,6 +2373,12 @@ namespace ShareX.ImageEditor.Presentation.Views
             // A cancelled capture returns null and leaves the current image untouched.
             if (skBitmap != null)
             {
+                if (_workspaceDisposed || !ReferenceEquals(DataContext, vm))
+                {
+                    skBitmap.Dispose();
+                    return;
+                }
+
                 vm.CloseModalCommand.Execute(null);
                 LoadBitmapIntoEditor(vm, skBitmap, null);
             }

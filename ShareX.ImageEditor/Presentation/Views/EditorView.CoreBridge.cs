@@ -69,6 +69,11 @@ namespace ShareX.ImageEditor.Presentation.Views
                 .Cast<SpotlightAnnotation>()
                 .ToList();
 
+            if (spotlights.Count > 0)
+            {
+                EnsureCpuWorkspaceImage();
+            }
+
             int canvasWidth = Math.Max(1, (int)Math.Ceiling(_editorCore.CanvasSize.Width));
             int canvasHeight = Math.Max(1, (int)Math.Ceiling(_editorCore.CanvasSize.Height));
 
@@ -81,7 +86,8 @@ namespace ShareX.ImageEditor.Presentation.Views
 
             if (_canvasControl.HasDirectSource)
             {
-                // The canvas shows the source image's own pixels, which nothing changes in place.
+                // Preserve either an active direct surface (while SourceImage is still unmaterialized) or the direct CPU bitmap.
+                if (_canvasControl.HasDirectSurface && _editorCore.SourceImage == null) return;
                 if (_canvasControl.IsDirectSource(_editorCore.SourceImage)) return;
 
                 // The image was replaced: draw it into the canvas's own copy as usual.
@@ -109,6 +115,7 @@ namespace ShareX.ImageEditor.Presentation.Views
 
         public SkiaSharp.SKBitmap? GetSource()
         {
+            EnsureCpuWorkspaceImage();
             if (_editorCore.SourceImage != null)
             {
                 return _editorCore.SourceImage.Copy();
@@ -119,6 +126,7 @@ namespace ShareX.ImageEditor.Presentation.Views
 
         public SkiaSharp.SKBitmap? GetSnapshot()
         {
+            EnsureCpuWorkspaceImage();
             if (_editorCore.SourceImage == null) return null;
 
             var previewFrame = this.FindControl<Border>("PreviewFrame");
@@ -200,6 +208,7 @@ namespace ShareX.ImageEditor.Presentation.Views
         /// </summary>
         public SkiaSharp.SKBitmap? GetSnapshot(Rect sourceRectangle)
         {
+            EnsureCpuWorkspaceImage();
             SkiaSharp.SKBitmap? sourceImage = _editorCore.SourceImage;
             if (sourceImage == null)
             {
@@ -227,17 +236,7 @@ namespace ShareX.ImageEditor.Presentation.Views
 
             if (_editorCore.Annotations.Count == 0)
             {
-                SkiaSharp.SKBitmap output = new(new SkiaSharp.SKImageInfo(
-                    width,
-                    height,
-                    sourceImage.ColorType,
-                    sourceImage.AlphaType));
-                using SkiaSharp.SKCanvas canvas = new(output);
-                canvas.DrawBitmap(
-                    sourceImage,
-                    new SkiaSharp.SKRect(left, top, right, bottom),
-                    new SkiaSharp.SKRect(0, 0, width, height));
-                return output;
+                return CopySubrectFast(sourceImage, left, top, width, height);
             }
 
             Border? previewFrame = this.FindControl<Border>("PreviewFrame");
@@ -285,6 +284,85 @@ namespace ShareX.ImageEditor.Presentation.Views
 
                 previewFrame.InvalidateMeasure();
                 previewFrame.InvalidateArrange();
+            }
+        }
+
+        private static unsafe SkiaSharp.SKBitmap CopySubrectFast(SkiaSharp.SKBitmap sourceImage, int left, int top, int width, int height)
+        {
+            SkiaSharp.SKBitmap output = new(new SkiaSharp.SKImageInfo(
+                width,
+                height,
+                sourceImage.ColorType,
+                sourceImage.AlphaType));
+
+            try
+            {
+                IntPtr srcBase = sourceImage.GetPixels();
+                IntPtr dstBase = output.GetPixels();
+                int bpp = sourceImage.BytesPerPixel;
+                int srcStride = sourceImage.RowBytes;
+                int dstStride = output.RowBytes;
+                long copyBytes = checked((long)width * bpp);
+                long srcLeftBytes = checked((long)left * bpp);
+
+                if (srcBase != IntPtr.Zero && dstBase != IntPtr.Zero && bpp > 0 && bpp == output.BytesPerPixel &&
+                    left >= 0 && top >= 0 && width > 0 && height > 0 &&
+                    left + width <= sourceImage.Width && top + height <= sourceImage.Height &&
+                    srcStride > 0 && dstStride > 0 &&
+                    srcLeftBytes + copyBytes <= srcStride &&
+                    copyBytes <= dstStride &&
+                    checked((long)(top + height - 1) * srcStride + srcLeftBytes + copyBytes) <= sourceImage.ByteCount &&
+                    checked((long)(height - 1) * dstStride + copyBytes) <= output.ByteCount)
+                {
+                    if (height >= 512 && (long)width * height >= 1_000_000)
+                    {
+                        int bands = Math.Min(8, Math.Max(2, height / 128));
+                        Parallel.For(0, bands, band =>
+                        {
+                            int y0 = height * band / bands;
+                            int y1 = height * (band + 1) / bands;
+                            byte* sb = (byte*)srcBase;
+                            byte* db = (byte*)dstBase;
+                            for (int y = y0; y < y1; y++)
+                            {
+                                Buffer.MemoryCopy(
+                                    sb + (long)(top + y) * srcStride + srcLeftBytes,
+                                    db + (long)y * dstStride,
+                                    dstStride,
+                                    copyBytes);
+                            }
+                        });
+                    }
+                    else
+                    {
+                        byte* sb = (byte*)srcBase;
+                        byte* db = (byte*)dstBase;
+                        for (int y = 0; y < height; y++)
+                        {
+                            Buffer.MemoryCopy(
+                                sb + (long)(top + y) * srcStride + srcLeftBytes,
+                                db + (long)y * dstStride,
+                                dstStride,
+                                copyBytes);
+                        }
+                    }
+
+                    GC.KeepAlive(sourceImage);
+                    output.NotifyPixelsChanged();
+                    return output;
+                }
+
+                using SkiaSharp.SKCanvas canvas = new(output);
+                canvas.DrawBitmap(
+                    sourceImage,
+                    new SkiaSharp.SKRect(left, top, left + width, top + height),
+                    new SkiaSharp.SKRect(0, 0, width, height));
+                return output;
+            }
+            catch
+            {
+                output.Dispose();
+                throw;
             }
         }
 
@@ -419,6 +497,7 @@ namespace ShareX.ImageEditor.Presentation.Views
                 // Converting PreviewImage to a fresh SKBitmap on every drag frame is the
                 // main difference from the creation path and causes the lag seen after
                 // an effect annotation has been created.
+                EnsureCpuWorkspaceImage();
                 var sourceBitmap = _editorCore.SourceImage;
 
                 if (sourceBitmap == null && vm.PreviewImage != null)

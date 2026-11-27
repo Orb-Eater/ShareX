@@ -180,6 +180,33 @@ public class EditorCore : IDisposable
     }
 
     /// <summary>
+    /// Configures canvas dimensions for a direct-surface workspace before a full-size CPU source bitmap is materialized.
+    /// </summary>
+    public void SetVirtualCanvasSize(int width, int height)
+    {
+        _liveExpandOriginal?.Dispose();
+        _liveExpandOriginal = null;
+        SourceImage?.Dispose();
+        SourceImage = null;
+        CanvasSize = new SKSize(Math.Max(1, width), Math.Max(1, height));
+        ClearAll(resetHistory: true);
+    }
+
+    /// <summary>
+    /// Attaches a lazily materialized CPU source bitmap without discarding existing annotations or history.
+    /// </summary>
+    public void SetMaterializedSourceImage(SKBitmap bitmap)
+    {
+        ArgumentNullException.ThrowIfNull(bitmap);
+        _liveExpandOriginal?.Dispose();
+        _liveExpandOriginal = null;
+        SourceImage?.Dispose();
+        SourceImage = bitmap;
+        CanvasSize = new SKSize(bitmap.Width, bitmap.Height);
+        InvalidateRequested?.Invoke();
+    }
+
+    /// <summary>
     /// Load image from file path
     /// </summary>
     public void LoadImage(string filePath)
@@ -1441,6 +1468,14 @@ public class EditorCore : IDisposable
         HistoryChanged?.Invoke();
         // We don't necessarily need to render if the view already added the control,
         // but this ensures raster effects are updated if needed.
+        InvalidateRequested?.Invoke();
+    }
+
+    public void InsertAnnotationAtBottom(Annotation annotation)
+    {
+        _history.CreateAnnotationsMemento();
+        _annotations.Insert(0, annotation);
+        HistoryChanged?.Invoke();
         InvalidateRequested?.Invoke();
     }
 

@@ -37,23 +37,84 @@ using SkiaSharp;
 namespace ShareX.ImageEditor.Presentation.Controls;
 
 /// <summary>
+/// Platform-supplied direct visual surface (such as an imported GPU snapshot) drawn by <see cref="SKCanvasControl"/>
+/// without copying pixels into a CPU backing store.
+/// </summary>
+public interface IDirectSurfaceSource : IDisposable
+{
+    int Width { get; }
+    int Height { get; }
+
+    /// <summary>True when active GPU/render-thread bindings need deterministic render-thread teardown.</summary>
+    bool RequiresRenderThreadRetirement { get; }
+
+    void Render(ImmediateDrawingContext context, BitmapInterpolationMode interpolationMode, BitmapBlendingMode blendingMode, EdgeMode edgeMode);
+
+    /// <summary>Stops new image draws so a submitted frame can finish before native resources are torn down.</summary>
+    void BeginRetirement();
+
+    /// <summary>
+    /// Releases GPU bindings on the owning render thread while its graphics context is current.
+    /// Returns true once GPU bindings are retired (or none remain); returns false on an incompatible/software frame.
+    /// </summary>
+    bool RetireOnRenderThread(ImmediateDrawingContext context);
+}
+
+/// <summary>
 /// A control that allows direct SkiaSharp rendering into a WriteableBitmap.
 /// This acts as the high-performance raster layer.
 /// </summary>
 public class SKCanvasControl : Control, IDisposable
 {
+    private sealed class PendingSurfaceRetirement(IDirectSurfaceSource surface)
+    {
+        public IDirectSurfaceSource Surface { get; } = surface;
+        public TaskCompletionSource<bool> Completed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
     private WriteableBitmap? _bitmap;
     private DirectSource? _direct;
-    private object _lock = new object();
+    private IDirectSurfaceSource? _directSurface;
+    private readonly List<PendingSurfaceRetirement> _pendingSurfaceRetirements = [];
+    private readonly object _lock = new();
 
-    /// <summary>True while a bitmap is shown by <see cref="ShowDirectly"/> instead of the backing store.</summary>
-    public bool HasDirectSource => _direct != null;
+    /// <summary>True while a bitmap or direct surface is shown instead of the backing store.</summary>
+    public bool HasDirectSource => _direct != null || _directSurface != null;
+
+    /// <summary>True while a platform direct surface is shown via <see cref="ShowDirectSurface"/>.</summary>
+    public bool HasDirectSurface => _directSurface != null;
 
     /// <summary>
     /// True when <paramref name="bitmap"/> is the very bitmap shown by <see cref="ShowDirectly"/>.
     /// Only compares references: the bitmap itself may already be disposed by its owner.
     /// </summary>
     public bool IsDirectSource(SKBitmap? bitmap) => bitmap != null && ReferenceEquals(_direct?.Bitmap, bitmap);
+
+    /// <summary>
+    /// Shows a platform-supplied direct surface instead of a CPU backing store.
+    /// Ownership of <paramref name="surface"/> transfers to this control.
+    /// </summary>
+    public void ShowDirectSurface(IDirectSurfaceSource surface)
+    {
+        ArgumentNullException.ThrowIfNull(surface);
+
+        DirectSource? oldDirect;
+        IDirectSurfaceSource? oldSurface;
+
+        lock (_lock)
+        {
+            _bitmap?.Dispose();
+            _bitmap = null;
+            oldDirect = _direct;
+            _direct = null;
+            oldSurface = _directSurface;
+            _directSurface = surface;
+        }
+
+        RetireDirectSource(oldDirect);
+        InvalidateVisual();
+        ScheduleDirectSurfaceRetirement(oldSurface);
+    }
 
     /// <summary>
     /// Shows a bitmap straight from its own pixels instead of a copy in the backing store.
@@ -66,6 +127,7 @@ public class SKCanvasControl : Control, IDisposable
 
         DirectSource direct = new(bitmap);
         DirectSource? old;
+        IDirectSurfaceSource? oldSurface;
 
         lock (_lock)
         {
@@ -73,10 +135,13 @@ public class SKCanvasControl : Control, IDisposable
             _bitmap = null;
             old = _direct;
             _direct = direct;
+            oldSurface = _directSurface;
+            _directSurface = null;
         }
 
         RetireDirectSource(old);
         InvalidateVisual();
+        ScheduleDirectSurfaceRetirement(oldSurface);
     }
 
     /// <summary>
@@ -86,20 +151,173 @@ public class SKCanvasControl : Control, IDisposable
     {
         if (width <= 0 || height <= 0) return;
 
+        DirectSource? oldDirect;
+        IDirectSurfaceSource? oldSurface;
+
+        bool unchangedSize = false;
         lock (_lock)
         {
-            RetireDirectSource(_direct);
+            oldDirect = _direct;
             _direct = null;
+            oldSurface = _directSurface;
+            _directSurface = null;
 
             if (_bitmap?.PixelSize.Width == width && _bitmap?.PixelSize.Height == height)
-                return;
-
-            _bitmap?.Dispose();
-            // Create a WriteableBitmap with Bgra8888 which is standard for Skia/Avalonia interop
-            _bitmap = new WriteableBitmap(new PixelSize(width, height), new Vector(96, 96), PixelFormat.Bgra8888, AlphaFormat.Premul);
+            {
+                unchangedSize = true;
+            }
+            else
+            {
+                _bitmap?.Dispose();
+                // Create a WriteableBitmap with Bgra8888 which is standard for Skia/Avalonia interop
+                _bitmap = new WriteableBitmap(new PixelSize(width, height), new Vector(96, 96), PixelFormat.Bgra8888, AlphaFormat.Premul);
+            }
         }
 
-        InvalidateVisual();
+        RetireDirectSource(oldDirect);
+        if (!unchangedSize || oldDirect != null || oldSurface != null)
+        {
+            InvalidateVisual();
+        }
+        ScheduleDirectSurfaceRetirement(oldSurface);
+    }
+
+    /// <summary>
+    /// Stops issuing draws for any active or pending direct surface, waits for a confirmed compositor frame
+    /// to retire GPU bindings on the owning render thread, and falls back to explicit disposal if detached.
+    /// </summary>
+    public async Task RetireDirectSurfaceAsync()
+    {
+        List<PendingSurfaceRetirement> toAwait = [];
+        bool anyRequiresRenderThread = false;
+
+        lock (_lock)
+        {
+            if (_directSurface != null)
+            {
+                IDirectSurfaceSource active = _directSurface;
+                _directSurface = null;
+                active.BeginRetirement();
+
+                if (active.RequiresRenderThreadRetirement)
+                {
+                    PendingSurfaceRetirement item = new(active);
+                    _pendingSurfaceRetirements.Add(item);
+                    toAwait.Add(item);
+                    anyRequiresRenderThread = true;
+                }
+                else
+                {
+                    active.Dispose();
+                }
+            }
+
+            foreach (PendingSurfaceRetirement pending in _pendingSurfaceRetirements)
+            {
+                if (!toAwait.Contains(pending))
+                {
+                    toAwait.Add(pending);
+                }
+
+                if (pending.Surface.RequiresRenderThreadRetirement && !pending.Completed.Task.IsCompleted)
+                {
+                    anyRequiresRenderThread = true;
+                }
+            }
+        }
+
+        if (toAwait.Count == 0)
+        {
+            return;
+        }
+
+        if (anyRequiresRenderThread)
+        {
+            InvalidateVisual();
+
+            Task? rendered = null;
+            try
+            {
+                rendered = ElementComposition.GetElementVisual(this)?.Compositor.RequestCompositionBatchCommitAsync().Rendered;
+            }
+            catch (Exception)
+            {
+                // Not attached to a live compositor.
+            }
+
+            if (rendered != null)
+            {
+                List<Task> waitTasks = new(toAwait.Count + 1) { rendered };
+                foreach (PendingSurfaceRetirement item in toAwait)
+                {
+                    waitTasks.Add(item.Completed.Task);
+                }
+
+                // Wait for both the compositor render fence and the render-thread retirement callback.
+                await Task.WhenAny(Task.WhenAll(waitTasks), Task.Delay(500));
+            }
+        }
+
+        lock (_lock)
+        {
+            foreach (PendingSurfaceRetirement item in toAwait)
+            {
+                _pendingSurfaceRetirements.Remove(item);
+            }
+        }
+
+        foreach (PendingSurfaceRetirement item in toAwait)
+        {
+            item.Surface.Dispose();
+        }
+    }
+
+    private void ScheduleDirectSurfaceRetirement(IDirectSurfaceSource? surface)
+    {
+        if (surface == null) return;
+
+        surface.BeginRetirement();
+        if (!surface.RequiresRenderThreadRetirement)
+        {
+            surface.Dispose();
+            return;
+        }
+
+        PendingSurfaceRetirement item = new(surface);
+        lock (_lock)
+        {
+            _pendingSurfaceRetirements.Add(item);
+        }
+
+        Task? rendered = null;
+        try
+        {
+            rendered = ElementComposition.GetElementVisual(this)?.Compositor.RequestCompositionBatchCommitAsync().Rendered;
+        }
+        catch (Exception)
+        {
+        }
+
+        if (rendered == null)
+        {
+            lock (_lock)
+            {
+                _pendingSurfaceRetirements.Remove(item);
+            }
+
+            surface.Dispose();
+            return;
+        }
+
+        _ = Task.WhenAny(Task.WhenAll(rendered, item.Completed.Task), Task.Delay(500)).ContinueWith(_ =>
+        {
+            lock (_lock)
+            {
+                _pendingSurfaceRetirements.Remove(item);
+            }
+
+            surface.Dispose();
+        }, TaskScheduler.Default);
     }
 
     // A scene already sent to the render thread may still draw the old source, and drawing a disposed one leaves
@@ -130,16 +348,47 @@ public class SKCanvasControl : Control, IDisposable
 
     public override void Render(DrawingContext context)
     {
-        if (_direct != null)
+        IDirectSurfaceSource? directSurface;
+        DirectSource? direct;
+        WriteableBitmap? bitmap;
+        PendingSurfaceRetirement[]? retirements = null;
+
+        lock (_lock)
         {
-            context.Custom(new DirectDrawOperation(_direct, this));
+            directSurface = _directSurface;
+            direct = _direct;
+            bitmap = _bitmap;
+            if (_pendingSurfaceRetirements.Count > 0)
+            {
+                retirements = _pendingSurfaceRetirements.ToArray();
+            }
         }
-        else if (_bitmap != null)
+
+        if (retirements != null)
+        {
+            foreach (PendingSurfaceRetirement retirement in retirements)
+            {
+                if (!retirement.Completed.Task.IsCompleted)
+                {
+                    context.Custom(new RetireSurfaceDrawOperation(retirement));
+                }
+            }
+        }
+
+        if (directSurface != null)
+        {
+            context.Custom(new DirectSurfaceDrawOperation(directSurface, this));
+        }
+        else if (direct != null)
+        {
+            context.Custom(new DirectDrawOperation(direct, this));
+        }
+        else if (bitmap != null)
         {
             // Keep raster pixels at their native size. Stretching the backing bitmap to
             // transient stale bounds causes freshly resized images (crop/cut/undo) to be
             // painted into the previous canvas size until layout catches up.
-            context.DrawImage(_bitmap, new Rect(0, 0, _bitmap.PixelSize.Width, _bitmap.PixelSize.Height));
+            context.DrawImage(bitmap, new Rect(0, 0, bitmap.PixelSize.Width, bitmap.PixelSize.Height));
         }
     }
 
@@ -152,6 +401,8 @@ public class SKCanvasControl : Control, IDisposable
 
         lock (_lock)
         {
+            if (_bitmap == null) return;
+
             using (var buffer = _bitmap.Lock())
             {
                 var info = new SKImageInfo(
@@ -181,11 +432,33 @@ public class SKCanvasControl : Control, IDisposable
     /// </summary>
     public virtual void Dispose()
     {
-        _bitmap?.Dispose();
-        _bitmap = null;
+        WriteableBitmap? bitmap;
+        DirectSource? direct;
+        IDirectSurfaceSource? directSurface;
+        PendingSurfaceRetirement[] retirements;
+
+        lock (_lock)
+        {
+            bitmap = _bitmap;
+            _bitmap = null;
+            direct = _direct;
+            _direct = null;
+            directSurface = _directSurface;
+            _directSurface = null;
+            retirements = _pendingSurfaceRetirements.ToArray();
+            _pendingSurfaceRetirements.Clear();
+        }
+
+        bitmap?.Dispose();
         // At once: the owner is closing, and the pixel memory is large.
-        _direct?.Dispose();
-        _direct = null;
+        direct?.Dispose();
+        directSurface?.BeginRetirement();
+        directSurface?.Dispose();
+        foreach (PendingSurfaceRetirement item in retirements)
+        {
+            item.Surface.Dispose();
+            item.Completed.TrySetResult(false);
+        }
     }
 
     /// <summary>
@@ -310,6 +583,74 @@ public class SKCanvasControl : Control, IDisposable
 
                 SKRect rect = new(0, 0, _source.Width, _source.Height);
                 lease.SkCanvas.DrawImage(image, rect, rect, sampling, paint);
+            }
+        }
+    }
+
+    private sealed class DirectSurfaceDrawOperation : ICustomDrawOperation
+    {
+        private readonly IDirectSurfaceSource _surface;
+        private readonly BitmapInterpolationMode _interpolationMode;
+        private readonly BitmapBlendingMode _blendingMode;
+        private readonly EdgeMode _edgeMode;
+
+        public DirectSurfaceDrawOperation(IDirectSurfaceSource surface, Visual visual)
+        {
+            _surface = surface;
+
+            for (Visual? current = visual; current != null; current = current.GetVisualParent())
+            {
+                BitmapInterpolationMode interpolationMode = RenderOptions.GetBitmapInterpolationMode(current);
+                if (interpolationMode != BitmapInterpolationMode.Unspecified) _interpolationMode = interpolationMode;
+
+                BitmapBlendingMode blendingMode = RenderOptions.GetBitmapBlendingMode(current);
+                if (blendingMode != BitmapBlendingMode.Unspecified) _blendingMode = blendingMode;
+
+                EdgeMode edgeMode = RenderOptions.GetEdgeMode(current);
+                if (edgeMode != EdgeMode.Unspecified) _edgeMode = edgeMode;
+            }
+        }
+
+        public Rect Bounds => new(0, 0, _surface.Width, _surface.Height);
+
+        public bool HitTest(Point p) => Bounds.Contains(p);
+
+        public bool Equals(ICustomDrawOperation? other) => false;
+
+        public void Dispose()
+        {
+        }
+
+        public void Render(ImmediateDrawingContext context)
+        {
+            _surface.Render(context, _interpolationMode, _blendingMode, _edgeMode);
+        }
+    }
+
+    private sealed class RetireSurfaceDrawOperation(PendingSurfaceRetirement retirement) : ICustomDrawOperation
+    {
+        public Rect Bounds => new(0, 0, 1, 1);
+
+        public bool HitTest(Point p) => false;
+
+        public bool Equals(ICustomDrawOperation? other) => false;
+
+        public void Dispose()
+        {
+        }
+
+        public void Render(ImmediateDrawingContext context)
+        {
+            try
+            {
+                if (retirement.Surface.RetireOnRenderThread(context))
+                {
+                    retirement.Completed.TrySetResult(true);
+                }
+            }
+            catch
+            {
+                retirement.Completed.TrySetResult(false);
             }
         }
     }

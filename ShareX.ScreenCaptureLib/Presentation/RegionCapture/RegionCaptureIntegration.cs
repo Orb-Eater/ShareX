@@ -31,8 +31,11 @@ using ShareX.HelpersLib;
 using ShareX.ImageEditor.Integration;
 using SkiaSharp;
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace ShareX.ScreenCaptureLib.Presentation.RegionCapture;
@@ -40,6 +43,10 @@ namespace ShareX.ScreenCaptureLib.Presentation.RegionCapture;
 /// <summary>UI-thread boundary for the Avalonia region capture experience.</summary>
 public static class RegionCaptureIntegration
 {
+    private static readonly object ActiveLock = new();
+    private static readonly HashSet<RegionCaptureWindow> ActiveWindows = [];
+    private static int _shutdown;
+
     /// <summary>Bounds of the last captured region, or of all regions when several were captured.</summary>
     public static Rectangle LastRegionRectangle { get; private set; }
 
@@ -52,18 +59,200 @@ public static class RegionCaptureIntegration
         LastRegionRectangles = regions;
     }
 
-    public static Task<AvaloniaRegionCaptureResult?> CaptureDesktopAsync(Screenshot screenshot,
+    internal static int ActiveWindowCount
+    {
+        get
+        {
+            lock (ActiveLock)
+            {
+                return ActiveWindows.Count;
+            }
+        }
+    }
+
+    internal static bool TryRegisterWindow(RegionCaptureWindow window)
+    {
+        lock (ActiveLock)
+        {
+            if (Volatile.Read(ref _shutdown) != 0)
+            {
+                return false;
+            }
+
+            ActiveWindows.Add(window);
+            return true;
+        }
+    }
+
+    internal static void UnregisterWindow(RegionCaptureWindow window)
+    {
+        lock (ActiveLock)
+        {
+            ActiveWindows.Remove(window);
+        }
+    }
+
+    /// <summary>
+    /// Stops new capture registrations and retires all active overlays before Avalonia or DXGI shuts down.
+    /// </summary>
+    public static void Shutdown()
+    {
+        RegionCaptureWindow[] windows;
+        lock (ActiveLock)
+        {
+            Volatile.Write(ref _shutdown, 1);
+            windows = new RegionCaptureWindow[ActiveWindows.Count];
+            ActiveWindows.CopyTo(windows);
+        }
+
+        if (windows.Length == 0) return;
+
+        void RetireAllOnUiThread()
+        {
+            foreach (RegionCaptureWindow window in windows)
+            {
+                try
+                {
+                    window.ForceCloseForShutdown();
+                }
+                catch (Exception ex)
+                {
+                    DebugHelper.WriteException(ex, "Region capture shutdown retirement failed.");
+                }
+            }
+        }
+
+        try
+        {
+            if (Dispatcher.UIThread.CheckAccess())
+            {
+                RetireAllOnUiThread();
+            }
+            else
+            {
+                Dispatcher.UIThread.Invoke(RetireAllOnUiThread);
+            }
+        }
+        catch (Exception ex)
+        {
+            DebugHelper.WriteException(ex, "Region capture shutdown dispatch failed; forcing owner cleanup.");
+            foreach (RegionCaptureWindow window in windows)
+            {
+                try { window.ForceRetireGpuResourcesOffThread(); } catch { }
+            }
+        }
+    }
+
+    internal static void ResetShutdownForTesting()
+    {
+        lock (ActiveLock)
+        {
+            Volatile.Write(ref _shutdown, 0);
+        }
+    }
+
+    public static async Task<AvaloniaRegionCaptureResult?> CaptureDesktopAsync(Screenshot screenshot,
         Rectangle bounds, RegionCaptureOptions options, ImageEditorOptions editorOptions,
         bool enableAnnotations, bool allowMultipleRegions, bool showCursor)
     {
+        if (Volatile.Read(ref _shutdown) != 0)
+        {
+            return null;
+        }
+
+        RegionCaptureSessionDiagnostics? diagnostics = RegionCaptureDiagnostics.StartIfEnabled();
+        diagnostics?.RecordAcquisitionStart();
+
         screenshot.CaptureCursor = false;
         // Capture the exact bounds used for all subsequent image-local coordinates.
         screenshot.RemoveOutsideScreenArea = false;
-        SKBitmap? pixels = screenshot.CaptureRectangle(bounds);
-        if (pixels == null) return Task.FromResult<AvaloniaRegionCaptureResult?>(null);
 
-        SKBitmap? cursor = null;
-        Point position = Point.Empty;
+        // Perform DXGI/GDI acquisition and producer D3D11_QUERY_EVENT polling off the UI/render thread.
+        AvaloniaRegionCaptureRequest? request = await Task.Run(() =>
+            AcquireDesktopRequest(screenshot, bounds, options, editorOptions,
+                enableAnnotations, allowMultipleRegions, showCursor, diagnostics)).ConfigureAwait(false);
+
+        if (request == null)
+        {
+            return null;
+        }
+
+        if (Volatile.Read(ref _shutdown) != 0)
+        {
+            request.DisposeOwnedResources();
+            return null;
+        }
+
+        return await CaptureAsync(request).ConfigureAwait(false);
+    }
+
+    private static AvaloniaRegionCaptureRequest? AcquireDesktopRequest(Screenshot screenshot,
+        Rectangle bounds, RegionCaptureOptions options, ImageEditorOptions editorOptions,
+        bool enableAnnotations, bool allowMultipleRegions, bool showCursor,
+        RegionCaptureSessionDiagnostics? diagnostics)
+    {
+        if (Volatile.Read(ref _shutdown) != 0)
+        {
+            return null;
+        }
+
+        DxgiGpuDesktopSnapshot? gpuSnapshot = null;
+        if (!screenshot.HDRScreenshotColorCorrection && OperatingSystem.IsWindows())
+        {
+            gpuSnapshot = DxgiDesktopCapturer.TryCaptureGpuSnapshot(bounds, out bool cancelRequest);
+            if (cancelRequest)
+            {
+                return null;
+            }
+        }
+
+        if (gpuSnapshot != null)
+        {
+            diagnostics?.RecordAcquisitionEnd("DXGI-GPU-DualTexture");
+            SKBitmap? cursor = null;
+            Point position = Point.Empty;
+
+            try
+            {
+                if (showCursor)
+                {
+                    if (!TryCaptureCursorForGpuSnapshot(gpuSnapshot, bounds, out cursor, out position))
+                    {
+                        // Frozen snapshot readback failed (e.g. device lost): cancel cleanly without live recapture.
+                        gpuSnapshot.Dispose();
+                        return null;
+                    }
+                }
+
+                return new AvaloniaRegionCaptureRequest
+                {
+                    GpuSnapshot = gpuSnapshot,
+                    Diagnostics = diagnostics,
+                    ScreenshotIsOpaque = true,
+                    ScreenBounds = bounds,
+                    RegionCaptureOptions = options,
+                    ImageEditorOptions = editorOptions,
+                    EnableAnnotations = enableAnnotations,
+                    AllowMultipleRegions = allowMultipleRegions,
+                    CursorBitmap = cursor,
+                    CursorPosition = position
+                };
+            }
+            catch
+            {
+                cursor?.Dispose();
+                gpuSnapshot.Dispose();
+                throw;
+            }
+        }
+
+        // On DXGI acquisition failure choose the stock GDI path once without a redundant second DXGI attempt.
+        SKBitmap? pixels = screenshot.CaptureRectangleNoDxgi(bounds);
+        diagnostics?.RecordAcquisitionEnd(screenshot.HDRScreenshotColorCorrection ? "GDI-HDR" : "GDI-CPU");
+        if (pixels == null) return null;
+
+        SKBitmap? gdiCursor = null;
+        Point gdiCursorPosition = Point.Empty;
         try
         {
             if (showCursor)
@@ -73,8 +262,8 @@ public static class RegionCaptureIntegration
                     CursorData data = new();
                     if (data.IsVisible)
                     {
-                        position = new Point(data.DrawPosition.X - bounds.X, data.DrawPosition.Y - bounds.Y);
-                        cursor = data.ToBitmap(pixels, bounds.Location);
+                        gdiCursorPosition = new Point(data.DrawPosition.X - bounds.X, data.DrawPosition.Y - bounds.Y);
+                        gdiCursor = data.ToBitmap(pixels, bounds.Location);
                     }
                 }
                 catch (Exception ex)
@@ -83,30 +272,156 @@ public static class RegionCaptureIntegration
                 }
             }
 
-            return CaptureAsync(new AvaloniaRegionCaptureRequest
+            return new AvaloniaRegionCaptureRequest
             {
                 Screenshot = pixels,
+                Diagnostics = diagnostics,
                 ScreenshotIsOpaque = true,
                 ScreenBounds = bounds,
                 RegionCaptureOptions = options,
                 ImageEditorOptions = editorOptions,
                 EnableAnnotations = enableAnnotations,
                 AllowMultipleRegions = allowMultipleRegions,
-                CursorBitmap = cursor,
-                CursorPosition = position
-            });
+                CursorBitmap = gdiCursor,
+                CursorPosition = gdiCursorPosition
+            };
         }
         catch
         {
-            cursor?.Dispose();
+            gdiCursor?.Dispose();
             pixels.Dispose();
             throw;
         }
     }
 
+    /// <summary>
+    /// Converts the live cursor shape against the frozen snapshot's independent readback texture.
+    /// Returns false only if the frozen snapshot readback itself failed (caller must cancel without live recapture);
+    /// cursor-icon failures return true with <paramref name="cursor"/> set to null so capture continues without a cursor.
+    /// </summary>
+    internal static unsafe bool TryCaptureCursorForGpuSnapshot(
+        DxgiGpuDesktopSnapshot snapshot,
+        Rectangle bounds,
+        out SKBitmap? cursor,
+        out Point position)
+    {
+        cursor = null;
+        position = Point.Empty;
+
+        CursorData data;
+        Size cursorSize;
+        try
+        {
+            data = new CursorData();
+            if (!data.IsVisible || data.Handle == IntPtr.Zero) return true;
+            position = new Point(data.DrawPosition.X - bounds.X, data.DrawPosition.Y - bounds.Y);
+            cursorSize = ResolveCursorSize(data);
+            if (cursorSize.Width <= 0 || cursorSize.Height <= 0) return true;
+        }
+        catch (Exception ex)
+        {
+            DebugHelper.WriteException(ex, "Cursor capture metadata failed.");
+            return true;
+        }
+
+        using SKBitmap cursorBackground = new(new SKImageInfo(cursorSize.Width, cursorSize.Height, SKColorType.Bgra8888, SKAlphaType.Unpremul));
+        int bgStride = cursorBackground.RowBytes;
+        IntPtr bgPixels = cursorBackground.GetPixels();
+        if (bgPixels == IntPtr.Zero) return true;
+
+        // Fill out-of-bounds and gap areas with opaque black to match WindowsImageInterop.FromIcon.
+        for (int y = 0; y < cursorSize.Height; y++)
+        {
+            new Span<uint>((byte*)bgPixels + (long)y * bgStride, cursorSize.Width).Fill(0xFF000000u);
+        }
+
+        Rectangle cursorBounds = new(position.X, position.Y, cursorSize.Width, cursorSize.Height);
+        Rectangle visible = Rectangle.Intersect(cursorBounds, new Rectangle(0, 0, bounds.Width, bounds.Height));
+        if (visible.Width > 0 && visible.Height > 0)
+        {
+            int pixelCount = checked(visible.Width * visible.Height);
+            uint[] patch = ArrayPool<uint>.Shared.Rent(pixelCount);
+            try
+            {
+                try
+                {
+                    snapshot.ReadPixelPatch(visible.X, visible.Y, visible.Width, visible.Height, patch.AsSpan(0, pixelCount));
+                }
+                catch (Exception ex)
+                {
+                    DebugHelper.WriteException(ex, "Frozen GPU snapshot readback failed during cursor capture.");
+                    return false;
+                }
+
+                int dstOffsetX = visible.X - position.X;
+                int dstOffsetY = visible.Y - position.Y;
+                for (int y = 0; y < visible.Height; y++)
+                {
+                    Span<uint> dstRow = new((byte*)bgPixels + (long)(dstOffsetY + y) * bgStride, cursorSize.Width);
+                    patch.AsSpan(y * visible.Width, visible.Width).CopyTo(dstRow.Slice(dstOffsetX, visible.Width));
+                }
+            }
+            finally
+            {
+                ArrayPool<uint>.Shared.Return(patch);
+            }
+        }
+
+        cursorBackground.NotifyPixelsChanged();
+        GC.KeepAlive(cursorBackground);
+
+        try
+        {
+            cursor = WindowsImageInterop.FromIcon(data.Handle, cursorSize, cursorBackground, Point.Empty);
+        }
+        catch (Exception ex)
+        {
+            DebugHelper.WriteException(ex, "Cursor icon conversion failed.");
+            cursor = null;
+        }
+
+        return true;
+    }
+
+    private static Size ResolveCursorSize(CursorData data)
+    {
+        if (!data.Size.IsEmpty) return data.Size;
+        if (data.Handle == IntPtr.Zero) return Size.Empty;
+
+        if (NativeMethods.GetIconInfo(data.Handle, out IconInfo info))
+        {
+            try
+            {
+                IntPtr bmp = info.hbmColor != IntPtr.Zero ? info.hbmColor : info.hbmMask;
+                if (bmp == IntPtr.Zero) return Size.Empty;
+                Size maskSize = WindowsImageInterop.GetBitmapSize(bmp);
+                return new Size(maskSize.Width, info.hbmColor != IntPtr.Zero ? maskSize.Height : maskSize.Height / 2);
+            }
+            finally
+            {
+                if (info.hbmColor != IntPtr.Zero) NativeMethods.DeleteObject(info.hbmColor);
+                if (info.hbmMask != IntPtr.Zero) NativeMethods.DeleteObject(info.hbmMask);
+            }
+        }
+
+        return Size.Empty;
+    }
+
     public static Task<AvaloniaRegionCaptureResult?> CaptureAsync(AvaloniaRegionCaptureRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
+
+        if (request.Screenshot == null && request.GpuSnapshot == null)
+        {
+            request.DisposeOwnedResources();
+            throw new ArgumentException("Either Screenshot or GpuSnapshot must be provided.", nameof(request));
+        }
+
+        if (Volatile.Read(ref _shutdown) != 0)
+        {
+            request.DisposeOwnedResources();
+            return Task.FromResult<AvaloniaRegionCaptureResult?>(null);
+        }
 
         try
         {
@@ -114,30 +429,50 @@ public static class RegionCaptureIntegration
         }
         catch (Exception ex)
         {
-            request.Screenshot.Dispose();
-            request.CursorBitmap?.Dispose();
+            request.DisposeOwnedResources();
             return Task.FromException<AvaloniaRegionCaptureResult?>(ex);
         }
 
         TaskCompletionSource<AvaloniaRegionCaptureResult?> completion =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+        request.Diagnostics?.RecordDispatchPosted();
+
         Dispatcher.UIThread.Post(async () =>
         {
+            if (Volatile.Read(ref _shutdown) != 0)
+            {
+                request.DisposeOwnedResources();
+                completion.TrySetResult(null);
+                return;
+            }
+
             RegionCaptureWindow? window = null;
 
             try
             {
+                request.Diagnostics?.RecordUiThreadStart();
                 ImageEditorIntegration.Initialize();
+                request.Diagnostics?.RecordWindowCtorStart();
                 window = new RegionCaptureWindow(request);
+                if (!TryRegisterWindow(window))
+                {
+                    try { window.ForceCloseForShutdown(); } catch { }
+                    completion.TrySetResult(null);
+                    return;
+                }
                 completion.TrySetResult(await window.CaptureAsync());
             }
             catch (Exception ex)
             {
-                if (window == null || !window.IsVisible)
+                if (window == null)
                 {
-                    request.Screenshot.Dispose();
-                    request.CursorBitmap?.Dispose();
+                    request.DisposeOwnedResources();
+                }
+                else
+                {
+                    UnregisterWindow(window);
+                    try { window.ForceCloseForShutdown(); } catch { }
                 }
 
                 completion.TrySetException(ex);

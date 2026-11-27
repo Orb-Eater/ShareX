@@ -46,10 +46,7 @@ public static class RegionCaptureTasks
             return null;
         }
 
-        using (result.Image)
-        {
-            return result.Image.Copy();
-        }
+        return result.Image;
     }
 
     public static async Task<(Bitmap Image, Rectangle Rectangle)?> GetRegionImageWithRectangleAsync(
@@ -61,10 +58,7 @@ public static class RegionCaptureTasks
             return null;
         }
 
-        using (result.Image)
-        {
-            return (result.Image.Copy(), result.ScreenRectangle);
-        }
+        return (result.Image, result.ScreenRectangle);
     }
 
     public static async Task<(Rectangle Rectangle, WindowInfo? WindowInfo)?> GetRectangleRegionAsync(

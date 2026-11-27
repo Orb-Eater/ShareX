@@ -68,17 +68,29 @@ namespace ShareX
                 return null;
             }
 
-            using (result.Image)
+            Bitmap output = null;
+            TaskMetadata metadata = null;
+            bool resultImageHandled = false;
+            try
             {
-                Bitmap output = null;
-
                 if (result.WindowHandle != IntPtr.Zero && taskSettings.CaptureSettings.CaptureTransparent)
                 {
                     output = await CaptureWindowTransparentAsync(taskSettings, result);
                 }
 
-                output ??= result.Image.Copy();
-                TaskMetadata metadata = new TaskMetadata(output);
+                if (output != null)
+                {
+                    result.Image.Dispose();
+                    resultImageHandled = true;
+                }
+                else
+                {
+                    output = result.Image;
+                    resultImageHandled = true;
+                }
+
+                metadata = new TaskMetadata(output);
+                output = null;
 
                 if (result.ImageModified)
                 {
@@ -90,7 +102,20 @@ namespace ShareX
                     metadata.UpdateInfo(result.WindowInfo);
                 }
 
-                return metadata;
+                TaskMetadata completed = metadata;
+                metadata = null;
+                return completed;
+            }
+            catch
+            {
+                metadata?.Dispose();
+                output?.Dispose();
+                if (!resultImageHandled)
+                {
+                    result.Image.Dispose();
+                }
+
+                throw;
             }
         }
 

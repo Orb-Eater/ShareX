@@ -36,19 +36,18 @@ public class SpotlightOverlayControl : SKCanvasControl
 
     public void UpdateSpotlights(IReadOnlyList<SpotlightAnnotation> spotlights, SKBitmap? sourceImage, int width, int height)
     {
-        width = Math.Max(1, width);
-        height = Math.Max(1, height);
-
-        Initialize(width, height);
-
         if (spotlights == null || spotlights.Count == 0)
         {
             IsVisible = false;
             ClearBlurCache();
-            Draw(canvas => canvas.Clear(SKColors.Transparent));
+            base.Dispose();
             return;
         }
 
+        width = Math.Max(1, width);
+        height = Math.Max(1, height);
+
+        Initialize(width, height);
         IsVisible = true;
 
         byte darkenOpacity = spotlights.Max(spotlight => spotlight.DarkenOpacity);

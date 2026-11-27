@@ -140,7 +140,15 @@ namespace ShareX.ImageEditor.Presentation.Views
                 return;
             }
 
-            if (!vm.HasPreviewImage || _editorCore.SourceImage == null)
+            if (_isWorkspaceHostMode)
+            {
+                if (!EnsureWorkspaceReadyForEdit())
+                {
+                    skBitmap.Dispose();
+                    return;
+                }
+            }
+            else if (!vm.HasPreviewImage || _editorCore.SourceImage == null)
             {
                 LoadBitmapIntoEditor(vm, skBitmap, sourceFilePath);
                 return;
@@ -270,6 +278,7 @@ namespace ShareX.ImageEditor.Presentation.Views
 
         internal void CloneRegion(Rect sourceRectangle)
         {
+            EnsureWorkspaceReadyForEdit();
             SKBitmap? sourceImage = _editorCore.SourceImage;
             if (sourceImage == null)
             {
@@ -302,7 +311,8 @@ namespace ShareX.ImageEditor.Presentation.Views
             Point? position = null,
             bool showNotification = true,
             bool selectAnnotation = true,
-            EditorTool toolType = EditorTool.Image)
+            EditorTool toolType = EditorTool.Image,
+            bool insertAtBottom = false)
         {
             var canvas = this.FindControl<Canvas>("AnnotationCanvas");
             if (canvas == null || DataContext is not MainViewModel vm)
@@ -339,8 +349,16 @@ namespace ShareX.ImageEditor.Presentation.Views
                 return;
             }
 
-            canvas.Children.Add(control);
-            _editorCore.AddAnnotation(annotation);
+            if (insertAtBottom)
+            {
+                canvas.Children.Insert(0, control);
+                _editorCore.InsertAnnotationAtBottom(annotation);
+            }
+            else
+            {
+                canvas.Children.Add(control);
+                _editorCore.AddAnnotation(annotation);
+            }
             vm.HasAnnotations = true;
             if (selectAnnotation)
             {

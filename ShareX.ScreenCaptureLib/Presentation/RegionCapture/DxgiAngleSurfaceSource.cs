@@ -1,0 +1,1168 @@
+#region License Information (GPL v3)
+
+/*
+    ShareX - A program that allows you to take screenshots and share any file type
+    Copyright (c) 2007-2026 ShareX Team
+
+    This program is free software; you can redistribute it and/or
+    modify it under the terms of the GNU General Public License
+    as published by the Free Software Foundation; either version 2
+    of the License, or (at your option) any later version.
+
+    This program is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with this program; if not, write to the Free Software
+    Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
+
+    Optionally you can also view the license at <http://www.gnu.org/licenses/>.
+*/
+
+#endregion License Information (GPL v3)
+
+#nullable enable
+
+using Avalonia;
+using Avalonia.Media;
+using Avalonia.Media.Imaging;
+using Avalonia.OpenGL;
+using Avalonia.OpenGL.Egl;
+using Avalonia.Platform;
+using Avalonia.Skia;
+using ShareX.HelpersLib;
+using ShareX.ImageEditor.Presentation.Controls;
+using SkiaSharp;
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
+using Vortice.Direct3D11;
+using Vortice.DXGI;
+
+namespace ShareX.ScreenCaptureLib.Presentation.RegionCapture;
+
+/// <summary>
+/// Direct GPU display source for <see cref="SKCanvasControl"/> that imports a <see cref="DxgiGpuDesktopSnapshot"/>'s
+/// dedicated shared preview textures into Avalonia's active ANGLE EGL/Skia context.
+/// HUD sampling, crops, CPU promotion, and software/non-Skia fallbacks always read from the snapshot's separate
+/// immutable readback textures.
+/// </summary>
+public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
+{
+    private const uint GL_BGRA8_EXT = 0x93A1;
+    private const int GL_CLAMP_TO_EDGE = 0x812F;
+    private const int EGL_BIND_TO_TEXTURE_RGBA = 0x303A;
+    private const string RequiredD3DTextureClientBufferExtension = "EGL_ANGLE_d3d_texture_client_buffer";
+
+    // Scoped strictly to each live Avalonia EglDisplay object lifetime so recreated displays never inherit stale symbols/configs.
+    private static readonly ConditionalWeakTable<EglDisplay, DisplayInteropCache> DisplayCaches = new();
+
+    private static int _activeBindingCount;
+    private static int _gpuImportSuccessCount;
+    private static int _cpuFallbackRenderCount;
+    private static int _nonSkiaFallbackRenderCount;
+    private static int _contextReplacementReimportCount;
+    private static int _renderThreadRetirementCount;
+    private static int _lostContextAbandonmentCount;
+
+    internal static int ActiveBindingCount => Volatile.Read(ref _activeBindingCount);
+    internal static int GpuImportSuccessCount => Volatile.Read(ref _gpuImportSuccessCount);
+    internal static int CpuFallbackRenderCount => Volatile.Read(ref _cpuFallbackRenderCount);
+    internal static int NonSkiaFallbackRenderCount => Volatile.Read(ref _nonSkiaFallbackRenderCount);
+    internal static int ContextReplacementReimportCount => Volatile.Read(ref _contextReplacementReimportCount);
+    internal static int RenderThreadRetirementCount => Volatile.Read(ref _renderThreadRetirementCount);
+    internal static int LostContextAbandonmentCount => Volatile.Read(ref _lostContextAbandonmentCount);
+
+    internal static void ResetDiagnosticsCounters()
+    {
+        Volatile.Write(ref _gpuImportSuccessCount, 0);
+        Volatile.Write(ref _cpuFallbackRenderCount, 0);
+        Volatile.Write(ref _nonSkiaFallbackRenderCount, 0);
+        Volatile.Write(ref _contextReplacementReimportCount, 0);
+        Volatile.Write(ref _renderThreadRetirementCount, 0);
+        Volatile.Write(ref _lostContextAbandonmentCount, 0);
+    }
+
+    private readonly object _sync = new();
+    private readonly DxgiGpuDesktopSnapshot _snapshot;
+    private readonly RegionCaptureSessionDiagnostics? _diagnostics;
+    private readonly Action? _requestInvalidateVisual;
+
+    private List<TileBinding>? _bindings;
+    private List<DxgiPreviewResource>? _replacementPreviewResources;
+    private List<DxgiPreviewResource>? _pendingReplacementResources;
+    private bool _reimportInFlight;
+    private bool _reimportFailed;
+    private GRContext? _boundGrContext;
+    private EglDisplay? _boundEglDisplay;
+    private EglContext? _boundEglContext;
+    private IntPtr _boundEglContextHandle;
+    private DisplayInteropCache? _boundDisplayCache;
+    private bool _bindingAttempted;
+    private bool _retiring;
+    private bool _retired;
+    private bool _firstRenderRecorded;
+
+    private SKBitmap? _softwareFallbackBitmap;
+    private SKImage? _softwareFallbackImage;
+    private Bitmap? _nonSkiaFallbackBitmap;
+    private string _lastRenderBackend = "None";
+
+    public DxgiAngleSurfaceSource(DxgiGpuDesktopSnapshot snapshot) : this(snapshot, null, null)
+    {
+    }
+
+    internal DxgiAngleSurfaceSource(DxgiGpuDesktopSnapshot snapshot, RegionCaptureSessionDiagnostics? diagnostics,
+        Action? requestInvalidateVisual = null)
+    {
+        _snapshot = snapshot ?? throw new ArgumentNullException(nameof(snapshot));
+        _diagnostics = diagnostics;
+        _requestInvalidateVisual = requestInvalidateVisual;
+    }
+
+    public int Width => _snapshot.Width;
+    public int Height => _snapshot.Height;
+
+    public bool RequiresRenderThreadRetirement
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _bindings != null && _bindings.Count > 0;
+            }
+        }
+    }
+
+    internal bool HasActiveGpuBindings => RequiresRenderThreadRetirement;
+    internal string LastRenderBackend => _lastRenderBackend;
+
+    public void BeginRetirement()
+    {
+        lock (_sync)
+        {
+            _retiring = true;
+        }
+    }
+
+    public bool RetireOnRenderThread(ImmediateDrawingContext context)
+    {
+        lock (_sync)
+        {
+            _retiring = true;
+            if (_bindings == null || _bindings.Count == 0)
+            {
+                DisposeFallbacksLocked();
+                _retired = true;
+                return true;
+            }
+
+            ISkiaSharpApiLeaseFeature? feature = context.TryGetFeature<ISkiaSharpApiLeaseFeature>();
+            if (feature == null)
+            {
+                return false;
+            }
+
+            using ISkiaSharpApiLease lease = feature.Lease();
+            if (lease.GrContext == null)
+            {
+                return false;
+            }
+
+            if (TryTeardownBindingsOnCurrentLeaseLocked(lease, _bindings, _boundGrContext, _boundEglDisplay,
+                _boundEglContext, _boundEglContextHandle, _boundDisplayCache, _replacementPreviewResources))
+            {
+                _bindings = null;
+                _replacementPreviewResources = null;
+                DisposePendingReplacementResourcesLocked();
+                _boundGrContext = null;
+                _boundEglDisplay = null;
+                _boundEglContext = null;
+                _boundEglContextHandle = IntPtr.Zero;
+                _boundDisplayCache = null;
+                DisposeFallbacksLocked();
+                _retired = true;
+                Interlocked.Increment(ref _renderThreadRetirementCount);
+                return true;
+            }
+
+            return false;
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (_sync)
+        {
+            _retiring = true;
+            DisposePendingReplacementResourcesLocked();
+            if (_bindings != null && _bindings.Count > 0)
+            {
+                TeardownBindingsOnOwnerOrLostContextLocked(_bindings, _boundGrContext, _boundEglDisplay,
+                    _boundEglContext, _boundDisplayCache, _replacementPreviewResources);
+                _bindings = null;
+                _replacementPreviewResources = null;
+                _boundGrContext = null;
+                _boundEglDisplay = null;
+                _boundEglContext = null;
+                _boundEglContextHandle = IntPtr.Zero;
+                _boundDisplayCache = null;
+            }
+
+            DisposeFallbacksLocked();
+            _retired = true;
+        }
+    }
+
+    public void Render(ImmediateDrawingContext context, BitmapInterpolationMode interpolationMode,
+        BitmapBlendingMode blendingMode, EdgeMode edgeMode)
+    {
+        long renderStart = _diagnostics != null && !_firstRenderRecorded ? Stopwatch.GetTimestamp() : 0;
+
+        ISkiaSharpApiLeaseFeature? feature = context.TryGetFeature<ISkiaSharpApiLeaseFeature>();
+        if (feature == null)
+        {
+            RenderNonSkiaFallback(context, renderStart);
+            return;
+        }
+
+        using ISkiaSharpApiLease lease = feature.Lease();
+
+        lock (_sync)
+        {
+            if (_retiring || _retired) return;
+
+            SKSamplingOptions sampling = interpolationMode == BitmapInterpolationMode.HighQuality
+                ? new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear)
+                : interpolationMode.ToSKSamplingOptions();
+
+            using SKPaint paint = new()
+            {
+                Color = new SKColor(255, 255, 255, (byte)(255 * lease.CurrentOpacity)),
+                BlendMode = blendingMode.ToSKBlendMode(),
+                IsAntialias = edgeMode != EdgeMode.Aliased
+            };
+
+            if (lease.GrContext != null && !lease.GrContext.IsAbandoned && OperatingSystem.IsWindows())
+            {
+                if (_bindings != null && !IsCurrentLeaseCompatibleWithOwnerLocked(lease))
+                {
+                    StartAsyncContextReplacementLocked();
+                }
+                else if (_bindings == null && _pendingReplacementResources != null)
+                {
+                    List<DxgiPreviewResource> readyReplacement = _pendingReplacementResources;
+                    _pendingReplacementResources = null;
+                    List<TileBinding>? rebound = TryBindTilesOnAngleLocked(lease, _snapshot, readyReplacement);
+                    if (rebound != null)
+                    {
+                        _bindings = rebound;
+                        _replacementPreviewResources = readyReplacement;
+                        Interlocked.Increment(ref _contextReplacementReimportCount);
+                    }
+                    else
+                    {
+                        DisposePreviewResources(readyReplacement);
+                        _reimportFailed = true;
+                    }
+                }
+                else if (!_bindingAttempted)
+                {
+                    _bindingAttempted = true;
+                    long importStart = _diagnostics != null ? Stopwatch.GetTimestamp() : 0;
+                    _bindings = TryBindTilesOnAngleLocked(lease, _snapshot, replacementResources: null);
+                    if (_diagnostics != null)
+                    {
+                        _diagnostics.RecordAngleImport(importStart, Stopwatch.GetTimestamp(), _bindings != null);
+                    }
+                }
+
+                if (_bindings != null)
+                {
+                    DrawBoundTilesLocked(lease, sampling, paint, blendingMode);
+                    _lastRenderBackend = "ANGLE-D3D11";
+                    if (!_firstRenderRecorded && _diagnostics != null)
+                    {
+                        _firstRenderRecorded = true;
+                        _diagnostics.RecordFirstRender(renderStart, Stopwatch.GetTimestamp(), _lastRenderBackend);
+                    }
+                    return;
+                }
+            }
+
+            RenderSkiaCpuFallbackLocked(lease, sampling, paint, renderStart);
+        }
+    }
+
+    private void DrawBoundTilesLocked(ISkiaSharpApiLease lease, SKSamplingOptions sampling, SKPaint paint,
+        BitmapBlendingMode blendingMode)
+    {
+        DrawBoundTilesToCanvasLocked(lease.SkCanvas, (float)lease.CurrentOpacity, sampling, paint, blendingMode);
+    }
+
+    private void DrawBoundTilesToCanvasLocked(SKCanvas canvas, float opacity, SKSamplingOptions sampling, SKPaint paint,
+        BitmapBlendingMode blendingMode)
+    {
+        SKRect canvasRect = new(0, 0, Width, Height);
+        canvas.Save();
+        canvas.ClipRect(canvasRect);
+
+        // Always start at opaque black; never elide the clear without an explicit full-coverage guarantee.
+        using (SKPaint bgPaint = new()
+        {
+            Color = new SKColor(0, 0, 0, (byte)(255 * opacity)),
+            BlendMode = blendingMode.ToSKBlendMode()
+        })
+        {
+            canvas.DrawRect(canvasRect, bgPaint);
+        }
+
+        int originX = _snapshot.VirtualBounds.X;
+        int originY = _snapshot.VirtualBounds.Y;
+
+        foreach (TileBinding binding in _bindings!)
+        {
+            if (binding.Image == null) continue;
+
+            float destX = binding.Bounds.X - originX;
+            float destY = binding.Bounds.Y - originY;
+
+            canvas.Save();
+            switch (binding.Rotation)
+            {
+                case ModeRotation.Rotate90:
+                    canvas.Translate(destX + binding.Bounds.Width, destY);
+                    canvas.RotateDegrees(90f);
+                    break;
+                case ModeRotation.Rotate180:
+                    canvas.Translate(destX + binding.Bounds.Width, destY + binding.Bounds.Height);
+                    canvas.RotateDegrees(180f);
+                    break;
+                case ModeRotation.Rotate270:
+                    canvas.Translate(destX, destY + binding.Bounds.Height);
+                    canvas.RotateDegrees(270f);
+                    break;
+                default:
+                    canvas.Translate(destX, destY);
+                    break;
+            }
+
+            canvas.DrawImage(binding.Image, 0, 0, sampling, paint);
+            canvas.Restore();
+        }
+
+        canvas.Restore();
+    }
+
+    private bool IsCurrentLeaseCompatibleWithOwnerLocked(ISkiaSharpApiLease lease)
+    {
+        if (lease.GrContext == null || lease.GrContext.IsAbandoned || !ReferenceEquals(lease.GrContext, _boundGrContext))
+        {
+            return false;
+        }
+
+        try
+        {
+            using ISkiaSharpPlatformGraphicsApiLease? api = lease.TryLeasePlatformGraphicsApi();
+            if (api?.Context is not EglContext egl || egl.IsLost || egl.Display.IsLost)
+            {
+                return false;
+            }
+
+            if (!ReferenceEquals(egl.Display, _boundEglDisplay))
+            {
+                return false;
+            }
+
+            return egl.Context == _boundEglContextHandle ||
+                (_boundEglContext != null && egl.IsSharedWith(_boundEglContext));
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void StartAsyncContextReplacementLocked()
+    {
+        if (_bindings != null)
+        {
+            TeardownBindingsOnOwnerOrLostContextLocked(_bindings, _boundGrContext, _boundEglDisplay,
+                _boundEglContext, _boundDisplayCache, _replacementPreviewResources);
+            _bindings = null;
+            _replacementPreviewResources = null;
+            _boundGrContext = null;
+            _boundEglDisplay = null;
+            _boundEglContext = null;
+            _boundEglContextHandle = IntPtr.Zero;
+            _boundDisplayCache = null;
+        }
+
+        if (_reimportInFlight || _reimportFailed || _retiring || _retired)
+        {
+            return;
+        }
+
+        // EGL 1.5 §3.6.2 leaves previously bound pbuffer contents undefined after release. Populate fresh preview
+        // textures from the immutable readback storage and wait on producer D3D11_QUERY_EVENTs off the render/UI
+        // thread while the current frame displays the exact same-frame immutable CPU fallback without blocking.
+        _reimportInFlight = true;
+        _ = Task.Run(() =>
+        {
+            List<DxgiPreviewResource>? replacement = null;
+            try
+            {
+                replacement = _snapshot.TryCreateReplacementPreviewResources();
+            }
+            catch (Exception ex)
+            {
+                DebugHelper.WriteException(ex, "Off-thread replacement preview allocation failed.");
+            }
+
+            Action? invalidate = null;
+            lock (_sync)
+            {
+                _reimportInFlight = false;
+                if (_retiring || _retired)
+                {
+                    DisposePreviewResources(replacement);
+                    return;
+                }
+
+                if (replacement != null)
+                {
+                    DisposePendingReplacementResourcesLocked();
+                    _pendingReplacementResources = replacement;
+                    invalidate = _requestInvalidateVisual;
+                }
+                else
+                {
+                    _reimportFailed = true;
+                }
+            }
+
+            try { invalidate?.Invoke(); } catch { }
+        });
+    }
+
+    private void DisposePendingReplacementResourcesLocked()
+    {
+        DisposePreviewResources(_pendingReplacementResources);
+        _pendingReplacementResources = null;
+    }
+
+    private static void DisposePreviewResources(List<DxgiPreviewResource>? resources)
+    {
+        if (resources == null) return;
+        foreach (DxgiPreviewResource res in resources)
+        {
+            res.Dispose();
+        }
+    }
+
+    private void RenderSkiaCpuFallbackLocked(ISkiaSharpApiLease lease, SKSamplingOptions sampling, SKPaint paint, long renderStart)
+    {
+        try
+        {
+            if (_softwareFallbackImage == null)
+            {
+                if (_softwareFallbackBitmap == null)
+                {
+                    _softwareFallbackBitmap = _snapshot.ReadbackFullBitmap();
+                    _softwareFallbackBitmap.SetImmutable();
+                }
+
+                _softwareFallbackImage = SKImage.FromBitmap(_softwareFallbackBitmap);
+            }
+
+            if (_softwareFallbackImage != null)
+            {
+                SKRect rect = new(0, 0, Width, Height);
+                lease.SkCanvas.DrawImage(_softwareFallbackImage, rect, rect, sampling, paint);
+                Interlocked.Increment(ref _cpuFallbackRenderCount);
+                _lastRenderBackend = lease.GrContext == null ? "Skia-Software-CPU" : "Skia-GPU-CPUFallback";
+                if (!_firstRenderRecorded && _diagnostics != null)
+                {
+                    _firstRenderRecorded = true;
+                    _diagnostics.RecordFirstRender(renderStart, Stopwatch.GetTimestamp(), _lastRenderBackend);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            DebugHelper.WriteException(ex, "DxgiAngleSurfaceSource CPU fallback failed.");
+        }
+    }
+
+    private void RenderNonSkiaFallback(ImmediateDrawingContext context, long renderStart)
+    {
+        lock (_sync)
+        {
+            if (_retiring || _retired) return;
+
+            try
+            {
+                if (_nonSkiaFallbackBitmap == null)
+                {
+                    if (_softwareFallbackBitmap == null)
+                    {
+                        _softwareFallbackBitmap = _snapshot.ReadbackFullBitmap();
+                        _softwareFallbackBitmap.SetImmutable();
+                    }
+
+                    IntPtr pixels = _softwareFallbackBitmap.GetPixels();
+                    if (pixels != IntPtr.Zero)
+                    {
+                        _nonSkiaFallbackBitmap = new Bitmap(
+                            PixelFormat.Bgra8888,
+                            AlphaFormat.Premul,
+                            pixels,
+                            new PixelSize(_softwareFallbackBitmap.Width, _softwareFallbackBitmap.Height),
+                            new Vector(96, 96),
+                            _softwareFallbackBitmap.RowBytes);
+                        GC.KeepAlive(_softwareFallbackBitmap);
+                    }
+                }
+
+                if (_nonSkiaFallbackBitmap != null)
+                {
+                    Rect rect = new(0, 0, Width, Height);
+                    context.DrawBitmap(_nonSkiaFallbackBitmap, rect, rect);
+                    Interlocked.Increment(ref _nonSkiaFallbackRenderCount);
+                    _lastRenderBackend = "NonSkia-BitmapFallback";
+                    if (!_firstRenderRecorded && _diagnostics != null)
+                    {
+                        _firstRenderRecorded = true;
+                        _diagnostics.RecordFirstRender(renderStart, Stopwatch.GetTimestamp(), _lastRenderBackend);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                DebugHelper.WriteException(ex, "DxgiAngleSurfaceSource non-Skia fallback failed.");
+            }
+        }
+    }
+
+    private List<TileBinding>? TryBindTilesOnAngleLocked(
+        ISkiaSharpApiLease lease,
+        DxgiGpuDesktopSnapshot snapshot,
+        List<DxgiPreviewResource>? replacementResources)
+    {
+        if (!OperatingSystem.IsWindows() || lease.GrContext == null || lease.GrContext.IsAbandoned)
+        {
+            return null;
+        }
+
+        List<TileBinding> bindings = new(snapshot.Tiles.Count);
+        EglDisplay? ownerDisplay = null;
+        EglContext? ownerContext = null;
+        IntPtr ownerContextHandle = IntPtr.Zero;
+        DisplayInteropCache? displayCache = null;
+        bool touchedGlTextureBinding = false;
+
+        try
+        {
+            using (ISkiaSharpPlatformGraphicsApiLease? api = lease.TryLeasePlatformGraphicsApi())
+            {
+                if (api?.Context is not EglContext egl || egl.IsLost || egl.Display.IsLost)
+                {
+                    return null;
+                }
+
+                EglDisplay display = egl.Display;
+                EglInterface eglApi = display.EglInterface;
+                GlInterface glApi = egl.GlInterface;
+                IntPtr eglDisplay = display.Handle;
+                if (eglDisplay == IntPtr.Zero)
+                {
+                    return null;
+                }
+
+                displayCache = GetOrCreateDisplayCache(display);
+                if (!displayCache.IsSupported)
+                {
+                    return null;
+                }
+
+                if (!eglApi.IsQueryDisplayAttribExtAvailable || !eglApi.IsQueryDeviceAttribExtAvailable ||
+                    !eglApi.QueryDisplayAttribExt(eglDisplay, EglConsts.EGL_DEVICE_EXT, out IntPtr eglDevice) ||
+                    eglDevice == IntPtr.Zero ||
+                    !eglApi.QueryDeviceAttribExt(eglDevice, EglConsts.EGL_D3D11_DEVICE_ANGLE, out IntPtr d3dDevicePtr) ||
+                    d3dDevicePtr == IntPtr.Zero)
+                {
+                    return null;
+                }
+
+                ownerDisplay = display;
+                ownerContext = egl;
+                ownerContextHandle = egl.Context;
+
+                // ANGLE owns d3dDevicePtr: AddRef before wrapping in a disposable Vortice wrapper.
+                Marshal.AddRef(d3dDevicePtr);
+                using ID3D11Device angleDevice = new(d3dDevicePtr);
+                using ID3D11Device1? angleDevice1 = TryQueryDevice1(angleDevice);
+
+                int[] pbufAttribs =
+                [
+                    EglConsts.EGL_TEXTURE_FORMAT, EglConsts.EGL_TEXTURE_RGBA,
+                    EglConsts.EGL_TEXTURE_TARGET, EglConsts.EGL_TEXTURE_2D,
+                    EglConsts.EGL_NONE
+                ];
+
+                for (int i = 0; i < snapshot.Tiles.Count; i++)
+                {
+                    DxgiGpuOutputTile tile = snapshot.Tiles[i];
+                    IntPtr handle = replacementResources != null ? replacementResources[i].SharedHandle : tile.PreviewHandle;
+                    bool isNtHandle = replacementResources != null ? replacementResources[i].IsNtHandle : tile.IsNtHandle;
+
+                    ID3D11Texture2D? openedTex = null;
+                    IntPtr pbuffer = IntPtr.Zero;
+                    int glTex = 0;
+                    bool boundTexImage = false;
+
+                    try
+                    {
+                        openedTex = OpenSharedPreviewTexture(angleDevice, angleDevice1, handle, isNtHandle);
+                        if (openedTex == null)
+                        {
+                            throw new InvalidOperationException("Unable to open shared D3D11 preview texture on ANGLE device.");
+                        }
+
+                        pbuffer = eglApi.CreatePbufferFromClientBuffer(
+                            eglDisplay,
+                            EglConsts.EGL_D3D_TEXTURE_ANGLE,
+                            openedTex.NativePointer,
+                            displayCache.EglConfig,
+                            pbufAttribs);
+                        if (pbuffer == IntPtr.Zero)
+                        {
+                            throw new InvalidOperationException($"eglCreatePbufferFromClientBuffer failed (0x{eglApi.GetError():X}).");
+                        }
+
+                        glTex = glApi.GenTexture();
+                        if (glTex == 0)
+                        {
+                            throw new InvalidOperationException("glGenTextures returned 0.");
+                        }
+
+                        touchedGlTextureBinding = true;
+                        glApi.BindTexture(GlConsts.GL_TEXTURE_2D, glTex);
+                        glApi.TexParameteri(GlConsts.GL_TEXTURE_2D, GlConsts.GL_TEXTURE_MIN_FILTER, GlConsts.GL_LINEAR);
+                        glApi.TexParameteri(GlConsts.GL_TEXTURE_2D, GlConsts.GL_TEXTURE_MAG_FILTER, GlConsts.GL_LINEAR);
+                        glApi.TexParameteri(GlConsts.GL_TEXTURE_2D, GlConsts.GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                        glApi.TexParameteri(GlConsts.GL_TEXTURE_2D, GlConsts.GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+                        if (eglApi.BindTexImage(eglDisplay, pbuffer, EglConsts.EGL_BACK_BUFFER) == 0)
+                        {
+                            throw new InvalidOperationException($"eglBindTexImage failed (0x{eglApi.GetError():X}).");
+                        }
+
+                        boundTexImage = true;
+                        glApi.BindTexture(GlConsts.GL_TEXTURE_2D, 0);
+
+                        bindings.Add(new TileBinding
+                        {
+                            EglDisplayHandle = eglDisplay,
+                            OpenedTexture = openedTex,
+                            Pbuffer = pbuffer,
+                            GlTextureId = (uint)glTex,
+                            Bounds = tile.Bounds,
+                            Rotation = tile.Rotation,
+                            TexWidth = tile.TexWidth,
+                            TexHeight = tile.TexHeight
+                        });
+                    }
+                    catch
+                    {
+                        if (boundTexImage && pbuffer != IntPtr.Zero)
+                        {
+                            displayCache.EglReleaseTexImage!(eglDisplay, pbuffer, EglConsts.EGL_BACK_BUFFER);
+                        }
+                        if (glTex != 0)
+                        {
+                            glApi.BindTexture(GlConsts.GL_TEXTURE_2D, 0);
+                            glApi.DeleteTexture(glTex);
+                        }
+                        if (pbuffer != IntPtr.Zero)
+                        {
+                            eglApi.DestroySurface(eglDisplay, pbuffer);
+                        }
+                        openedTex?.Dispose();
+                        throw;
+                    }
+                }
+            }
+
+            // Platform API lease is now closed: sync Skia's GL state before wrapping or drawing.
+            if (touchedGlTextureBinding)
+            {
+                lease.GrContext.ResetContext(GRGlBackendState.TextureBinding);
+            }
+
+            foreach (TileBinding binding in bindings)
+            {
+                GRGlTextureInfo glInfo = new((uint)GlConsts.GL_TEXTURE_2D, binding.GlTextureId, GL_BGRA8_EXT);
+                GRBackendTexture backendTexture = new(binding.TexWidth, binding.TexHeight, false, glInfo);
+                SKImage? image = SKImage.FromTexture(
+                    lease.GrContext, backendTexture, GRSurfaceOrigin.TopLeft, SKColorType.Bgra8888, SKAlphaType.Opaque);
+                if (image == null)
+                {
+                    backendTexture.Dispose();
+                    throw new InvalidOperationException("SKImage.FromTexture returned null for shared D3D11 tile.");
+                }
+
+                binding.BackendTexture = backendTexture;
+                binding.Image = image;
+            }
+
+            _boundGrContext = lease.GrContext;
+            _boundEglDisplay = ownerDisplay;
+            _boundEglContext = ownerContext;
+            _boundEglContextHandle = ownerContextHandle;
+            _boundDisplayCache = displayCache;
+            Interlocked.Add(ref _activeBindingCount, bindings.Count);
+            Interlocked.Increment(ref _gpuImportSuccessCount);
+            return bindings;
+        }
+        catch (Exception ex)
+        {
+            DebugHelper.WriteException(ex, "D3D11->ANGLE texture import failed; using frozen CPU readback.");
+            if (bindings.Count > 0)
+            {
+                TeardownPartialBindingsAfterImportFailure(lease, bindings, ownerDisplay, ownerContext, displayCache);
+            }
+            else if (touchedGlTextureBinding)
+            {
+                try { lease.GrContext.ResetContext(GRGlBackendState.TextureBinding); } catch { }
+            }
+            return null;
+        }
+    }
+
+    private static void TeardownPartialBindingsAfterImportFailure(
+        ISkiaSharpApiLease lease,
+        List<TileBinding> bindings,
+        EglDisplay? ownerDisplay,
+        EglContext? ownerContext,
+        DisplayInteropCache? displayCache)
+    {
+        foreach (TileBinding b in bindings)
+        {
+            b.Image?.Dispose();
+            b.Image = null;
+            b.BackendTexture?.Dispose();
+            b.BackendTexture = null;
+        }
+
+        bool destroyedOnCurrentLease = false;
+        try
+        {
+            using ISkiaSharpPlatformGraphicsApiLease? api = lease.TryLeasePlatformGraphicsApi();
+            if (api?.Context is EglContext egl && ownerDisplay != null && displayCache != null &&
+                ReferenceEquals(egl.Display, ownerDisplay) && !egl.IsLost && !egl.Display.IsLost)
+            {
+                DestroyEglAndGlObjects(egl, displayCache, bindings);
+                destroyedOnCurrentLease = true;
+            }
+        }
+        catch
+        {
+        }
+
+        // Platform API lease is now closed before any EnsureCurrent() fallback on the owner context.
+        if (!destroyedOnCurrentLease && ownerContext != null && displayCache != null)
+        {
+            DestroyOrAbandonOnOwnerContext(lease.GrContext, ownerContext, displayCache, bindings);
+        }
+
+        try { lease.GrContext?.ResetContext(GRGlBackendState.TextureBinding); } catch { }
+
+        foreach (TileBinding b in bindings)
+        {
+            b.OpenedTexture?.Dispose();
+            b.OpenedTexture = null;
+        }
+    }
+
+    private static bool TryTeardownBindingsOnCurrentLeaseLocked(
+        ISkiaSharpApiLease lease,
+        List<TileBinding> bindings,
+        GRContext? ownerGrContext,
+        EglDisplay? ownerDisplay,
+        EglContext? ownerContext,
+        IntPtr ownerContextHandle,
+        DisplayInteropCache? displayCache,
+        List<DxgiPreviewResource>? replacementResources)
+    {
+        if (lease.GrContext == null || lease.GrContext.IsAbandoned || !ReferenceEquals(lease.GrContext, ownerGrContext))
+        {
+            return false;
+        }
+
+        bool compatible = false;
+        try
+        {
+            using ISkiaSharpPlatformGraphicsApiLease? probe = lease.TryLeasePlatformGraphicsApi();
+            if (probe?.Context is EglContext egl && ReferenceEquals(egl.Display, ownerDisplay) &&
+                !egl.IsLost && !egl.Display.IsLost &&
+                (egl.Context == ownerContextHandle || (ownerContext != null && egl.IsSharedWith(ownerContext))))
+            {
+                compatible = true;
+            }
+        }
+        catch
+        {
+            return false;
+        }
+
+        if (!compatible)
+        {
+            return false;
+        }
+
+        // Wait for all submitted Skia GPU draws referencing these textures to finish before tearing down GL/EGL/D3D objects.
+        try
+        {
+            lease.GrContext.Flush(submit: true, synchronous: true);
+        }
+        catch
+        {
+        }
+
+        foreach (TileBinding b in bindings)
+        {
+            b.Image?.Dispose();
+            b.Image = null;
+            b.BackendTexture?.Dispose();
+            b.BackendTexture = null;
+        }
+
+        try
+        {
+            using ISkiaSharpPlatformGraphicsApiLease? api = lease.TryLeasePlatformGraphicsApi();
+            if (api?.Context is EglContext egl && displayCache != null && !egl.IsLost && !egl.Display.IsLost)
+            {
+                DestroyEglAndGlObjects(egl, displayCache, bindings);
+            }
+        }
+        catch
+        {
+        }
+
+        try
+        {
+            lease.GrContext.ResetContext(GRGlBackendState.TextureBinding);
+        }
+        catch
+        {
+        }
+
+        ReleaseNativeOwners(bindings, replacementResources);
+        return true;
+    }
+
+    private static void TeardownBindingsOnOwnerOrLostContextLocked(
+        List<TileBinding> bindings,
+        GRContext? ownerGrContext,
+        EglDisplay? ownerDisplay,
+        EglContext? ownerContext,
+        DisplayInteropCache? displayCache,
+        List<DxgiPreviewResource>? replacementResources)
+    {
+        bool contextLost = ownerGrContext == null || ownerGrContext.IsAbandoned ||
+            ownerDisplay == null || ownerDisplay.IsLost ||
+            ownerContext == null || ownerContext.IsLost;
+
+        if (contextLost || displayCache == null)
+        {
+            // Explicit lost-context contract: never delete GL/EGL objects through an unrelated context.
+            foreach (TileBinding b in bindings)
+            {
+                b.Image?.Dispose();
+                b.Image = null;
+                b.BackendTexture?.Dispose();
+                b.BackendTexture = null;
+                b.Pbuffer = IntPtr.Zero;
+                b.GlTextureId = 0;
+            }
+            Interlocked.Increment(ref _lostContextAbandonmentCount);
+        }
+        else
+        {
+            DestroyOrAbandonOnOwnerContext(ownerGrContext, ownerContext!, displayCache, bindings);
+        }
+
+        ReleaseNativeOwners(bindings, replacementResources);
+    }
+
+    private static void DestroyOrAbandonOnOwnerContext(
+        GRContext? ownerGrContext,
+        EglContext ownerContext,
+        DisplayInteropCache displayCache,
+        List<TileBinding> bindings)
+    {
+        if (ownerContext.IsLost || ownerContext.Display.IsLost)
+        {
+            AbandonBindingsLocked(bindings);
+            return;
+        }
+
+        try
+        {
+            using (ownerContext.EnsureCurrent())
+            {
+                if (ownerGrContext != null && !ownerGrContext.IsAbandoned)
+                {
+                    try { ownerGrContext.Flush(submit: true, synchronous: true); } catch { }
+                }
+
+                foreach (TileBinding b in bindings)
+                {
+                    b.Image?.Dispose();
+                    b.Image = null;
+                    b.BackendTexture?.Dispose();
+                    b.BackendTexture = null;
+                }
+
+                if (!ownerContext.IsLost && !ownerContext.Display.IsLost)
+                {
+                    ownerContext.GlInterface.Finish();
+                    DestroyEglAndGlObjects(ownerContext, displayCache, bindings);
+
+                    if (ownerGrContext != null && !ownerGrContext.IsAbandoned)
+                    {
+                        try { ownerGrContext.ResetContext(GRGlBackendState.TextureBinding); } catch { }
+                    }
+                }
+                else
+                {
+                    AbandonBindingsLocked(bindings);
+                }
+            }
+        }
+        catch
+        {
+            AbandonBindingsLocked(bindings);
+        }
+    }
+
+    private static void AbandonBindingsLocked(List<TileBinding> bindings)
+    {
+        foreach (TileBinding b in bindings)
+        {
+            b.Image?.Dispose();
+            b.Image = null;
+            b.BackendTexture?.Dispose();
+            b.BackendTexture = null;
+            b.Pbuffer = IntPtr.Zero;
+            b.GlTextureId = 0;
+        }
+        Interlocked.Increment(ref _lostContextAbandonmentCount);
+    }
+
+    private static void DestroyEglAndGlObjects(EglContext egl, DisplayInteropCache displayCache, List<TileBinding> bindings)
+    {
+        IntPtr display = egl.Display.Handle;
+        EglInterface eglApi = egl.Display.EglInterface;
+        GlInterface glApi = egl.GlInterface;
+
+        foreach (TileBinding b in bindings)
+        {
+            if (b.EglDisplayHandle != display) continue;
+
+            // EGL 1.5 spec order: release bound pbuffer texture before deleting GL texture and destroying pbuffer.
+            if (b.Pbuffer != IntPtr.Zero)
+            {
+                displayCache.EglReleaseTexImage!(display, b.Pbuffer, EglConsts.EGL_BACK_BUFFER);
+            }
+
+            if (b.GlTextureId != 0)
+            {
+                glApi.DeleteTexture((int)b.GlTextureId);
+                b.GlTextureId = 0;
+            }
+
+            if (b.Pbuffer != IntPtr.Zero)
+            {
+                eglApi.DestroySurface(display, b.Pbuffer);
+                b.Pbuffer = IntPtr.Zero;
+            }
+        }
+    }
+
+    private static void ReleaseNativeOwners(List<TileBinding> bindings, List<DxgiPreviewResource>? replacementResources)
+    {
+        foreach (TileBinding b in bindings)
+        {
+            b.OpenedTexture?.Dispose();
+            b.OpenedTexture = null;
+        }
+
+        if (replacementResources != null)
+        {
+            foreach (DxgiPreviewResource res in replacementResources)
+            {
+                res.Dispose();
+            }
+        }
+
+        Interlocked.Add(ref _activeBindingCount, -bindings.Count);
+    }
+
+    private void DisposeFallbacksLocked()
+    {
+        _softwareFallbackImage?.Dispose();
+        _softwareFallbackImage = null;
+        _softwareFallbackBitmap?.Dispose();
+        _softwareFallbackBitmap = null;
+        _nonSkiaFallbackBitmap?.Dispose();
+        _nonSkiaFallbackBitmap = null;
+    }
+
+    private static ID3D11Device1? TryQueryDevice1(ID3D11Device device)
+    {
+        try
+        {
+            return device.QueryInterface<ID3D11Device1>();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static ID3D11Texture2D? OpenSharedPreviewTexture(
+        ID3D11Device angleDevice,
+        ID3D11Device1? angleDevice1,
+        IntPtr handle,
+        bool isNtHandle)
+    {
+        if (handle == IntPtr.Zero) return null;
+
+        if (isNtHandle)
+        {
+            return angleDevice1?.OpenSharedResource1<ID3D11Texture2D>(handle);
+        }
+
+        return angleDevice.OpenSharedResource<ID3D11Texture2D>(handle);
+    }
+
+    private static DisplayInteropCache GetOrCreateDisplayCache(EglDisplay display)
+    {
+        return DisplayCaches.GetValue(display, static d => CreateDisplayCache(d));
+    }
+
+    private static DisplayInteropCache CreateDisplayCache(EglDisplay display)
+    {
+        try
+        {
+            IntPtr handle = display.Handle;
+            EglInterface eglApi = display.EglInterface;
+            if (handle == IntPtr.Zero)
+            {
+                return DisplayInteropCache.Unsupported;
+            }
+
+            string? extensions = eglApi.QueryString(handle, EglConsts.EGL_EXTENSIONS);
+            if (!HasExtensionToken(extensions, RequiredD3DTextureClientBufferExtension))
+            {
+                return DisplayInteropCache.Unsupported;
+            }
+
+            IntPtr releasePtr = ResolveEglProc(eglApi, "eglReleaseTexImage");
+            if (releasePtr == IntPtr.Zero)
+            {
+                return DisplayInteropCache.Unsupported;
+            }
+
+            EglReleaseTexImageDelegate releaseTexImage = Marshal.GetDelegateForFunctionPointer<EglReleaseTexImageDelegate>(releasePtr);
+
+            int[] attribs =
+            [
+                EglConsts.EGL_SURFACE_TYPE, EglConsts.EGL_PBUFFER_BIT,
+                EglConsts.EGL_RED_SIZE, 8,
+                EglConsts.EGL_GREEN_SIZE, 8,
+                EglConsts.EGL_BLUE_SIZE, 8,
+                EglConsts.EGL_ALPHA_SIZE, 8,
+                EGL_BIND_TO_TEXTURE_RGBA, EglConsts.EGL_TRUE,
+                EglConsts.EGL_RENDERABLE_TYPE, EglConsts.EGL_OPENGL_ES2_BIT,
+                EglConsts.EGL_NONE
+            ];
+
+            IntPtr[] configs = new IntPtr[1];
+            if (!eglApi.ChooseConfigs(handle, attribs, configs, 1, out int numConfigs) ||
+                numConfigs <= 0 || configs[0] == IntPtr.Zero)
+            {
+                return DisplayInteropCache.Unsupported;
+            }
+
+            return new DisplayInteropCache(true, configs[0], releaseTexImage);
+        }
+        catch (Exception ex)
+        {
+            DebugHelper.WriteException(ex, "ANGLE EGL display capability probe failed.");
+            return DisplayInteropCache.Unsupported;
+        }
+    }
+
+    private static bool HasExtensionToken(string? extensions, string required)
+    {
+        if (string.IsNullOrWhiteSpace(extensions)) return false;
+
+        foreach (string token in extensions.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (string.Equals(token, required, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static IntPtr ResolveEglProc(EglInterface eglApi, string name)
+    {
+        IntPtr ansi = Marshal.StringToHGlobalAnsi(name);
+        try
+        {
+            return eglApi.GetProcAddress(ansi);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(ansi);
+        }
+    }
+
+    private sealed class DisplayInteropCache(bool isSupported, IntPtr eglConfig, EglReleaseTexImageDelegate? eglReleaseTexImage)
+    {
+        public static readonly DisplayInteropCache Unsupported = new(false, IntPtr.Zero, null);
+
+        public bool IsSupported { get; } = isSupported;
+        public IntPtr EglConfig { get; } = eglConfig;
+        public EglReleaseTexImageDelegate? EglReleaseTexImage { get; } = eglReleaseTexImage;
+    }
+
+    private sealed class TileBinding
+    {
+        public IntPtr EglDisplayHandle;
+        public ID3D11Texture2D? OpenedTexture;
+        public IntPtr Pbuffer;
+        public uint GlTextureId;
+        public GRBackendTexture? BackendTexture;
+        public SKImage? Image;
+        public System.Drawing.Rectangle Bounds;
+        public ModeRotation Rotation;
+        public int TexWidth;
+        public int TexHeight;
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int EglReleaseTexImageDelegate(IntPtr dpy, IntPtr surface, int buffer);
+}

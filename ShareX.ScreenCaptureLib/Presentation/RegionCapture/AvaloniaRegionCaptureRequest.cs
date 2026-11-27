@@ -33,8 +33,14 @@ namespace ShareX.ScreenCaptureLib.Presentation.RegionCapture;
 
 public sealed class AvaloniaRegionCaptureRequest
 {
-    /// <summary>Frozen screenshot. Ownership transfers to the capture window.</summary>
-    public required SKBitmap Screenshot { get; init; }
+    /// <summary>Frozen CPU screenshot when not backed by <see cref="GpuSnapshot"/>. Ownership transfers to the capture window.</summary>
+    public SKBitmap? Screenshot { get; init; }
+
+    /// <summary>Frozen dual-texture GPU snapshot when captured via DXGI. Ownership transfers to the capture window.</summary>
+    internal DxgiGpuDesktopSnapshot? GpuSnapshot { get; init; }
+
+    /// <summary>Opt-in monotonic startup diagnostics for this request.</summary>
+    internal RegionCaptureSessionDiagnostics? Diagnostics { get; init; }
 
     /// <summary>
     /// Every pixel of <see cref="Screenshot"/> has alpha 255, as in a screen capture. The overlay then draws
@@ -42,7 +48,7 @@ public sealed class AvaloniaRegionCaptureRequest
     /// </summary>
     public bool ScreenshotIsOpaque { get; init; }
 
-    /// <summary>Physical-pixel desktop bounds represented by <see cref="Screenshot"/>.</summary>
+    /// <summary>Physical-pixel desktop bounds represented by the frozen screenshot.</summary>
     public required Rectangle ScreenBounds { get; init; }
 
     public required RegionCaptureOptions RegionCaptureOptions { get; init; }
@@ -62,4 +68,11 @@ public sealed class AvaloniaRegionCaptureRequest
 
     /// <summary>Cursor draw position in screenshot pixel coordinates.</summary>
     public Point CursorPosition { get; init; }
+
+    internal void DisposeOwnedResources()
+    {
+        Screenshot?.Dispose();
+        GpuSnapshot?.Dispose();
+        CursorBitmap?.Dispose();
+    }
 }
