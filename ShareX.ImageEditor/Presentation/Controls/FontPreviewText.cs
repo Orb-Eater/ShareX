@@ -149,8 +149,24 @@ public sealed class FontPreviewText : Control
         Color color = brush.Color;
         byte alpha = (byte)Math.Clamp(Math.Round(color.A * brush.Opacity), 0, 255);
 
-        context.Custom(new TextDrawOperation(new Rect(Bounds.Size), _typeface, (float)FontSize, text, baseline,
-            new SKColor(color.R, color.G, color.B, alpha), trimmed));
+        // The compositor redraws only what an operation says it covers, so report the drawn glyphs too: swashes and
+        // italic overhang can reach outside the control, as with a TextBlock. A trimmed line is cut at its right edge.
+        Rect box = new(Bounds.Size);
+        Rect clip = new(-box.Height, -box.Height, box.Width + box.Height, 3 * box.Height);
+        Rect drawn;
+        using (SKFont font = CreateFont(_typeface, FontSize))
+        {
+            font.MeasureText(text, out SKRect ink);
+            drawn = box.Union(new Rect(ink.Left, ink.Top + baseline, ink.Width, ink.Height).Inflate(1));
+        }
+
+        if (trimmed)
+        {
+            drawn = drawn.Intersect(clip);
+        }
+
+        context.Custom(new TextDrawOperation(box, drawn, trimmed ? clip : null, _typeface, (float)FontSize, text,
+            baseline, new SKColor(color.R, color.G, color.B, alpha)));
     }
 
     private static SKTypeface ResolveTypeface(string? familyName, string text)
@@ -207,12 +223,14 @@ public sealed class FontPreviewText : Control
         return string.Concat(text.AsSpan(0, length).TrimEnd(), ellipsis);
     }
 
-    private sealed class TextDrawOperation(Rect bounds, SKTypeface typeface, float size, string text, float baseline,
-        SKColor color, bool trimmed) : ICustomDrawOperation
+    // box: the control (hit testing); drawn: everything this operation may paint (what the compositor redraws);
+    // clip: set when the line was trimmed.
+    private sealed class TextDrawOperation(Rect box, Rect drawn, Rect? clip, SKTypeface typeface, float size, string text,
+        float baseline, SKColor color) : ICustomDrawOperation
     {
-        public Rect Bounds => bounds;
+        public Rect Bounds => drawn;
 
-        public bool HitTest(Point p) => bounds.Contains(p);
+        public bool HitTest(Point p) => box.Contains(p);
 
         public bool Equals(ICustomDrawOperation? other) => false;
 
@@ -237,16 +255,20 @@ public sealed class FontPreviewText : Control
             };
 
             SKCanvas canvas = lease.SkCanvas;
-            // Like a TextBlock, let swashes and italic overhang show; only a trimmed line is cut at its right edge.
-            canvas.Save();
-            if (trimmed)
+            int saved = canvas.Save();
+            try
             {
-                float h = (float)bounds.Height;
-                canvas.ClipRect(new SKRect(-h, -h, (float)bounds.Width, 2 * h));
-            }
+                if (clip is Rect c)
+                {
+                    canvas.ClipRect(new SKRect((float)c.Left, (float)c.Top, (float)c.Right, (float)c.Bottom));
+                }
 
-            canvas.DrawText(text, 0, baseline, SKTextAlign.Left, font, paint);
-            canvas.Restore();
+                canvas.DrawText(text, 0, baseline, SKTextAlign.Left, font, paint);
+            }
+            finally
+            {
+                canvas.RestoreToCount(saved);
+            }
         }
     }
 }
