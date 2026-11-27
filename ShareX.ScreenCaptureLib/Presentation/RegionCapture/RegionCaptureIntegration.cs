@@ -497,6 +497,7 @@ public static class RegionCaptureIntegration
 
         TaskCompletionSource<AvaloniaRegionCaptureResult?> completion =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
+        long start = System.Diagnostics.Stopwatch.GetTimestamp();
 
         bool inFlightStarted = false;
         try
@@ -622,6 +623,7 @@ public static class RegionCaptureIntegration
                         continue;
                     }
 
+                    LogCaptureEnd(window.EndReason, result, start);
                     completion.TrySetResult(result);
                     return;
                 }
@@ -632,6 +634,9 @@ public static class RegionCaptureIntegration
             }
             catch (Exception ex)
             {
+                try { DebugHelper.WriteLine($"Region capture ended: failed after {ElapsedMilliseconds(start)} ms ({ex.GetType().Name}: {ex.Message})."); }
+                catch { } // Logging only: the failure below must still reach the caller.
+
                 DxgiAngleSurfaceSource.DisposePreviewResources(retryGpuReplacements);
                 if (window == null)
                 {
@@ -670,6 +675,32 @@ public static class RegionCaptureIntegration
     /// for JIT, XAML loading, styles, templates, icons and font enumeration. Must run on the UI thread.
     /// Uses default options so the user's settings are never touched.
     /// </summary>
+    // One line per capture, so the log shows whether a capture was taken or cancelled and why. The warm-up does
+    // not come here. It must never turn a good capture into a failed one, so nothing it does may throw.
+    private static void LogCaptureEnd(string reason, AvaloniaRegionCaptureResult? result, long start)
+    {
+        try
+        {
+            long elapsed = ElapsedMilliseconds(start);
+
+            if (result == null)
+            {
+                DebugHelper.WriteLine($"Region capture ended: {reason}, nothing captured, open {elapsed} ms.");
+                return;
+            }
+
+            Rectangle area = result.ScreenRectangle;
+            string annotated = result.ImageModified ? ", with annotations" : "";
+            DebugHelper.WriteLine($"Region capture ended: {reason}, captured {result.Image.Width}x{result.Image.Height} at {area.X},{area.Y}{annotated}, open {elapsed} ms.");
+        }
+        catch
+        {
+            // Logging only.
+        }
+    }
+
+    private static long ElapsedMilliseconds(long start) => (long)System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+
     public static void WarmUp()
     {
         RegionCaptureWindow? window = null;
