@@ -46,6 +46,19 @@ public static class RegionCaptureIntegration
     private static readonly object ActiveLock = new();
     private static readonly HashSet<RegionCaptureWindow> ActiveWindows = [];
     private static int _shutdown;
+    private static int _userCaptureActivityCount;
+    private static int _geometryRetryCount;
+
+    public static bool HasUserCaptureActivity => Volatile.Read(ref _userCaptureActivityCount) > 0;
+    internal static int GeometryRetryCount => Volatile.Read(ref _geometryRetryCount);
+
+    internal static void NotifyUserCaptureStarted() => Interlocked.Increment(ref _userCaptureActivityCount);
+
+    internal static void ResetTestCounters()
+    {
+        Volatile.Write(ref _userCaptureActivityCount, 0);
+        Volatile.Write(ref _geometryRetryCount, 0);
+    }
 
     /// <summary>Bounds of the last captured region, or of all regions when several were captured.</summary>
     public static Rectangle LastRegionRectangle { get; private set; }
@@ -59,7 +72,7 @@ public static class RegionCaptureIntegration
         LastRegionRectangles = regions;
     }
 
-    internal static int ActiveWindowCount
+    public static int ActiveWindowCount
     {
         get
         {
@@ -155,6 +168,8 @@ public static class RegionCaptureIntegration
         Rectangle bounds, RegionCaptureOptions options, ImageEditorOptions editorOptions,
         bool enableAnnotations, bool allowMultipleRegions, bool showCursor)
     {
+        NotifyUserCaptureStarted();
+
         if (Volatile.Read(ref _shutdown) != 0)
         {
             return null;
@@ -417,6 +432,8 @@ public static class RegionCaptureIntegration
             throw new ArgumentException("Either Screenshot or GpuSnapshot must be provided.", nameof(request));
         }
 
+        NotifyUserCaptureStarted();
+
         if (Volatile.Read(ref _shutdown) != 0)
         {
             request.DisposeOwnedResources();
@@ -447,24 +464,126 @@ public static class RegionCaptureIntegration
                 return;
             }
 
+            const int MaxAttempts = 2; // Initial attempt + at most one freshly anchored retry on post-show geometry mismatch.
             RegionCaptureWindow? window = null;
+            List<DxgiPreviewResource>? retryGpuReplacements = null;
 
             try
             {
                 request.Diagnostics?.RecordUiThreadStart();
                 ImageEditorIntegration.Initialize();
-                request.Diagnostics?.RecordWindowCtorStart();
-                window = new RegionCaptureWindow(request);
-                if (!TryRegisterWindow(window))
+
+                for (int attempt = 0; attempt < MaxAttempts; attempt++)
                 {
-                    try { window.ForceCloseForShutdown(); } catch { }
-                    completion.TrySetResult(null);
+                    if (Volatile.Read(ref _shutdown) != 0)
+                    {
+                        DxgiAngleSurfaceSource.DisposePreviewResources(retryGpuReplacements);
+                        retryGpuReplacements = null;
+                        request.DisposeOwnedResources();
+                        completion.TrySetResult(null);
+                        return;
+                    }
+
+                    bool canRetry = attempt == 0;
+                    if (attempt == 0)
+                    {
+                        request.Diagnostics?.RecordWindowCtorStart();
+                    }
+
+                    List<DxgiPreviewResource>? attemptReplacements = retryGpuReplacements;
+                    retryGpuReplacements = null;
+
+                    window = new RegionCaptureWindow(request, canRetryGeometryMismatch: canRetry, attemptReplacements);
+                    if (!TryRegisterWindow(window))
+                    {
+                        try { window.ForceCloseForShutdown(); } catch { }
+                        completion.TrySetResult(null);
+                        return;
+                    }
+
+                    AvaloniaRegionCaptureResult? result = await window.CaptureAsync();
+                    if (window.GeometryRetryRequested && canRetry)
+                    {
+                        if (Volatile.Read(ref _shutdown) != 0)
+                        {
+                            request.DisposeOwnedResources();
+                            completion.TrySetResult(null);
+                            return;
+                        }
+
+                        bool needsFreshGpuPreview = request.GpuSnapshot != null && window.RequiresReplacementGpuPreviewForRetry;
+                        window = null;
+
+                        if (needsFreshGpuPreview && request.GpuSnapshot != null)
+                        {
+                            // EGL 1.5 §3.6.2 leaves released pbuffer textures undefined; allocate fresh shared preview
+                            // textures from immutable ReadbackTexture (waiting on producer D3D11_QUERY_EVENT) off the UI thread.
+                            DxgiGpuDesktopSnapshot snapshotForRetry = request.GpuSnapshot;
+                            retryGpuReplacements = await Task.Run(() =>
+                            {
+                                try { return snapshotForRetry.TryCreateReplacementPreviewResources(); }
+                                catch { return null; }
+                            });
+
+                            if (Volatile.Read(ref _shutdown) != 0)
+                            {
+                                DxgiAngleSurfaceSource.DisposePreviewResources(retryGpuReplacements);
+                                retryGpuReplacements = null;
+                                request.DisposeOwnedResources();
+                                completion.TrySetResult(null);
+                                return;
+                            }
+
+                            if (retryGpuReplacements == null)
+                            {
+                                // Fallback to frozen CPU readback off the UI thread when replacement GPU preview allocation fails.
+                                SKBitmap? cpuFallback = await Task.Run(() =>
+                                {
+                                    try { return snapshotForRetry.ReadbackFullBitmap(); }
+                                    catch { return null; }
+                                });
+
+                                if (Volatile.Read(ref _shutdown) != 0 || cpuFallback == null)
+                                {
+                                    cpuFallback?.Dispose();
+                                    request.DisposeOwnedResources();
+                                    completion.TrySetResult(null);
+                                    return;
+                                }
+
+                                snapshotForRetry.Dispose();
+                                request = new AvaloniaRegionCaptureRequest
+                                {
+                                    Screenshot = cpuFallback,
+                                    GpuSnapshot = null,
+                                    Diagnostics = request.Diagnostics,
+                                    ScreenshotIsOpaque = request.ScreenshotIsOpaque,
+                                    ScreenBounds = request.ScreenBounds,
+                                    RegionCaptureOptions = request.RegionCaptureOptions,
+                                    ImageEditorOptions = request.ImageEditorOptions,
+                                    EnableAnnotations = request.EnableAnnotations,
+                                    AllowMultipleRegions = request.AllowMultipleRegions,
+                                    CursorBitmap = request.CursorBitmap,
+                                    CursorPosition = request.CursorPosition
+                                };
+                            }
+                        }
+
+                        Interlocked.Increment(ref _geometryRetryCount);
+                        continue;
+                    }
+
+                    completion.TrySetResult(result);
                     return;
                 }
-                completion.TrySetResult(await window.CaptureAsync());
+
+                DxgiAngleSurfaceSource.DisposePreviewResources(retryGpuReplacements);
+                request.DisposeOwnedResources();
+                completion.TrySetResult(null);
             }
             catch (Exception ex)
             {
+                DxgiAngleSurfaceSource.DisposePreviewResources(retryGpuReplacements);
                 if (window == null)
                 {
                     request.DisposeOwnedResources();
@@ -473,6 +592,10 @@ public static class RegionCaptureIntegration
                 {
                     UnregisterWindow(window);
                     try { window.ForceCloseForShutdown(); } catch { }
+                    if (window.PreservedRequestResourcesForRetry)
+                    {
+                        request.DisposeOwnedResources();
+                    }
                 }
 
                 completion.TrySetException(ex);
@@ -542,6 +665,7 @@ public static class RegionCaptureIntegration
     /// </summary>
     public static Task<Rectangle?> SelectTransparentRegionAsync(Rectangle screenBounds, bool lockCursorToWindow)
     {
+        NotifyUserCaptureStarted();
         AvaloniaBootstrapper.EnsureInitialized();
 
         TaskCompletionSource<Rectangle?> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);

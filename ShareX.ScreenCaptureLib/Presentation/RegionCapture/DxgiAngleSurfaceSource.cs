@@ -105,6 +105,8 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
     private IntPtr _boundEglContextHandle;
     private DisplayInteropCache? _boundDisplayCache;
     private bool _bindingAttempted;
+    private bool _hasEverBoundPreviewTiles;
+    private bool _initialImportRecorded;
     private bool _retiring;
     private bool _retired;
     private bool _firstRenderRecorded;
@@ -114,16 +116,21 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
     private Bitmap? _nonSkiaFallbackBitmap;
     private string _lastRenderBackend = "None";
 
-    public DxgiAngleSurfaceSource(DxgiGpuDesktopSnapshot snapshot) : this(snapshot, null, null)
+    public DxgiAngleSurfaceSource(DxgiGpuDesktopSnapshot snapshot) : this(snapshot, null, null, null)
     {
     }
 
     internal DxgiAngleSurfaceSource(DxgiGpuDesktopSnapshot snapshot, RegionCaptureSessionDiagnostics? diagnostics,
-        Action? requestInvalidateVisual = null)
+        Action? requestInvalidateVisual = null, List<DxgiPreviewResource>? initialReplacementResources = null)
     {
         _snapshot = snapshot ?? throw new ArgumentNullException(nameof(snapshot));
         _diagnostics = diagnostics;
         _requestInvalidateVisual = requestInvalidateVisual;
+        if (initialReplacementResources != null)
+        {
+            _pendingReplacementResources = initialReplacementResources;
+            _bindingAttempted = true;
+        }
     }
 
     public int Width => _snapshot.Width;
@@ -141,6 +148,16 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
     }
 
     internal bool HasActiveGpuBindings => RequiresRenderThreadRetirement;
+    internal bool HasEverBoundPreviewTiles
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _hasEverBoundPreviewTiles;
+            }
+        }
+    }
     internal string LastRenderBackend => _lastRenderBackend;
 
     public void BeginRetirement()
@@ -158,6 +175,7 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
             _retiring = true;
             if (_bindings == null || _bindings.Count == 0)
             {
+                DisposePendingReplacementResourcesLocked();
                 DisposeFallbacksLocked();
                 _retired = true;
                 return true;
@@ -259,7 +277,14 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
                 {
                     List<DxgiPreviewResource> readyReplacement = _pendingReplacementResources;
                     _pendingReplacementResources = null;
+                    bool recordInitialImport = !_initialImportRecorded && _diagnostics != null;
+                    long importStart = recordInitialImport ? Stopwatch.GetTimestamp() : 0;
                     List<TileBinding>? rebound = TryBindTilesOnAngleLocked(lease, _snapshot, readyReplacement);
+                    if (recordInitialImport)
+                    {
+                        _initialImportRecorded = true;
+                        _diagnostics!.RecordAngleImport(importStart, Stopwatch.GetTimestamp(), rebound != null);
+                    }
                     if (rebound != null)
                     {
                         _bindings = rebound;
@@ -275,6 +300,7 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
                 else if (!_bindingAttempted)
                 {
                     _bindingAttempted = true;
+                    _initialImportRecorded = true;
                     long importStart = _diagnostics != null ? Stopwatch.GetTimestamp() : 0;
                     _bindings = TryBindTilesOnAngleLocked(lease, _snapshot, replacementResources: null);
                     if (_diagnostics != null)
@@ -457,7 +483,7 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         _pendingReplacementResources = null;
     }
 
-    private static void DisposePreviewResources(List<DxgiPreviewResource>? resources)
+    internal static void DisposePreviewResources(List<DxgiPreviewResource>? resources)
     {
         if (resources == null) return;
         foreach (DxgiPreviewResource res in resources)
@@ -644,6 +670,11 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
                         if (pbuffer == IntPtr.Zero)
                         {
                             throw new InvalidOperationException($"eglCreatePbufferFromClientBuffer failed (0x{eglApi.GetError():X}).");
+                        }
+
+                        if (replacementResources == null)
+                        {
+                            _hasEverBoundPreviewTiles = true;
                         }
 
                         glTex = glApi.GenTexture();
@@ -933,12 +964,17 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
 
                 if (!ownerContext.IsLost && !ownerContext.Display.IsLost)
                 {
-                    ownerContext.GlInterface.Finish();
-                    DestroyEglAndGlObjects(ownerContext, displayCache, bindings);
-
-                    if (ownerGrContext != null && !ownerGrContext.IsAbandoned)
+                    try
                     {
-                        try { ownerGrContext.ResetContext(GRGlBackendState.TextureBinding); } catch { }
+                        ownerContext.GlInterface.Finish();
+                        DestroyEglAndGlObjects(ownerContext, displayCache, bindings);
+                    }
+                    finally
+                    {
+                        if (ownerGrContext != null && !ownerGrContext.IsAbandoned)
+                        {
+                            try { ownerGrContext.ResetContext(GRGlBackendState.TextureBinding); } catch { }
+                        }
                     }
                 }
                 else

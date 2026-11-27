@@ -135,9 +135,9 @@ internal sealed class RegionCaptureSessionDiagnostics(long requestStartTimestamp
         RenderBackend = renderBackend;
     }
 
-    public void RecordCompositorRendered()
+    public void RecordCompositorRendered(long timestamp = 0)
     {
-        CompositorRenderedTimestamp = Stopwatch.GetTimestamp();
+        CompositorRenderedTimestamp = timestamp != 0 ? timestamp : Stopwatch.GetTimestamp();
         PublishOnce();
     }
 

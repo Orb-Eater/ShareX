@@ -41,7 +41,12 @@ namespace ShareX
 {
     public static class ScreenRecordManager
     {
-        public static bool IsRecording { get; private set; }
+        private static volatile bool _isRecording;
+        public static bool IsRecording
+        {
+            get => _isRecording;
+            private set => _isRecording = value;
+        }
 
         private static ScreenRecorder screenRecorder;
         private static NativeScreenRecorder nativeRecorder;

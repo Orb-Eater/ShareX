@@ -140,7 +140,8 @@
                     <editorControls:AnnotationToolbar x:Name="CaptureAnnotationToolbar"
                                                       MainToolbarBorderThickness="1"
                                                       MainToolbarCornerRadius="0,0,4,4"
-                                                      ShowEditingActions="False">
+                                                      ShowEditingActions="False"
+                                                      ShowToolOptions="False">
                         <editorControls:AnnotationToolbar.MainToolbarLeadingContent>
                             <StackPanel Classes="toolbar-row">
                                 <Border x:Name="ToolbarDragHandle"

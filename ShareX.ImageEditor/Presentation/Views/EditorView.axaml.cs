@@ -34,6 +34,7 @@ using Avalonia.Media.Imaging;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
+using ShareX.AvaloniaUI.Controls;
 using ShareX.ImageEditor.Core.Annotations;
 using ShareX.ImageEditor.Core.Editor;
 using ShareX.ImageEditor.Integration;
@@ -42,6 +43,7 @@ using ShareX.ImageEditor.Presentation.Controllers;
 using ShareX.ImageEditor.Presentation.Controls;
 using ShareX.ImageEditor.Presentation.Emoji;
 using ShareX.ImageEditor.Presentation.Rendering;
+using ShareX.ImageEditor.Presentation.Theming;
 using ShareX.ImageEditor.Presentation.ViewModels;
 using SkiaSharp;
 using System.ComponentModel;
@@ -1135,6 +1137,12 @@ namespace ShareX.ImageEditor.Presentation.Views
         public void InvalidateCanvas() => _canvasControl?.InvalidateVisual();
 
         /// <summary>
+        /// Detaches the workspace's owned CPU screenshot without disposing it so a freshly anchored retry window
+        /// can take ownership cleanly.
+        /// </summary>
+        public SKBitmap? DetachWorkspaceSourceImage() => _editorCore.DetachSourceImage();
+
+        /// <summary>
         /// Retires any active direct surface on the owning compositor render thread before closing the host window.
         /// </summary>
         public Task RetireDirectSurfaceAsync()
@@ -1284,6 +1292,13 @@ namespace ShareX.ImageEditor.Presentation.Views
             ClearEffectPreviewCache();
             this.FindControl<SpotlightOverlayControl>("SpotlightOverlayControl")?.Dispose();
             ReleaseAnnotationDisplayBitmaps();
+            if (_editorContextMenu != null)
+            {
+                _editorContextMenu.Close();
+                _editorContextMenu.PlacementTarget = null;
+                _editorContextMenu = null;
+            }
+
             _canvasControl?.Dispose();
             _editorCore.Dispose();
         }
@@ -2639,13 +2654,71 @@ namespace ShareX.ImageEditor.Presentation.Views
             }
         }
 
+        private ContextMenu? _editorContextMenu;
+
         public void OpenContextMenu(Control target)
         {
-            if (this.Resources["EditorContextMenu"] is ContextMenu menu)
+            ContextMenu menu = _editorContextMenu ??= BuildEditorContextMenu();
+            menu.PlacementTarget = target;
+            menu.Open(target);
+        }
+
+        private static ContextMenu BuildEditorContextMenu()
+        {
+            static MenuItem Item(object header, string commandPath, string? gesture, string icon)
             {
-                menu.PlacementTarget = target;
-                menu.Open(target);
+                MenuItem item = new()
+                {
+                    Header = header,
+                    Icon = new IconPresenter { Icon = icon }
+                };
+                if (!string.IsNullOrEmpty(gesture))
+                {
+                    item.InputGesture = KeyGesture.Parse(gesture);
+                }
+                item[!MenuItem.CommandProperty] = new Avalonia.Data.Binding(commandPath);
+                return item;
             }
+
+            MenuItem toggleToolbars = new()
+            {
+                InputGesture = KeyGesture.Parse("Ctrl+H"),
+                Icon = new IconPresenter { Icon = EditorIcons.ActionToggleToolbars }
+            };
+            toggleToolbars[!HeaderedSelectingItemsControl.HeaderProperty] = new Avalonia.Data.Binding(nameof(MainViewModel.ToggleToolbarsMenuHeader));
+            toggleToolbars[!MenuItem.CommandProperty] = new Avalonia.Data.Binding(nameof(MainViewModel.ToggleToolbarsCommand));
+
+            ContextMenu menu = new()
+            {
+                Placement = PlacementMode.Pointer,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(6, 2),
+                Cursor = ArrowCursor,
+                Items =
+                {
+                    Item(Strings.EditorView_Undo, nameof(MainViewModel.UndoCommand), "Ctrl+Z", EditorIcons.ActionUndo),
+                    Item(Strings.EditorView_Redo, nameof(MainViewModel.RedoCommand), "Ctrl+Y", EditorIcons.ActionRedo),
+                    new Separator(),
+                    Item(Strings.EditorView_Delete, nameof(MainViewModel.DeleteSelectedCommand), "Delete", EditorIcons.ActionDelete),
+                    Item(Strings.EditorView_Deleteall, nameof(MainViewModel.ClearAnnotationsCommand), "Shift+Delete", EditorIcons.ActionClearAll),
+                    Item(Strings.EditorView_Flatten, nameof(MainViewModel.FlattenImageCommand), "Ctrl+Shift+F", EditorIcons.LayerFlatten),
+                    new Separator(),
+                    Item(Strings.EditorView_Cut, nameof(MainViewModel.CutAnnotationCommand), "Ctrl+X", EditorIcons.ActionCut),
+                    Item(Strings.EditorView_Copy, nameof(MainViewModel.CopyAnnotationCommand), "Ctrl+Shift+C", EditorIcons.ActionCopy),
+                    Item(Strings.EditorView_Paste, nameof(MainViewModel.PasteCommand), "Ctrl+V", EditorIcons.ActionPaste),
+                    Item(Strings.EditorView_Duplicate, nameof(MainViewModel.DuplicateSelectedCommand), "Ctrl+D", EditorIcons.ActionDuplicate),
+                    new Separator(),
+                    Item(Strings.EditorView_Bringtofront, nameof(MainViewModel.BringToFrontCommand), "Home", EditorIcons.ActionBringToFront),
+                    Item(Strings.EditorView_Bringforward, nameof(MainViewModel.BringForwardCommand), "PageUp", EditorIcons.ActionBringForward),
+                    Item(Strings.EditorView_Sendbackward, nameof(MainViewModel.SendBackwardCommand), "PageDown", EditorIcons.ActionSendBackward),
+                    Item(Strings.EditorView_Sendtoback, nameof(MainViewModel.SendToBackCommand), "End", EditorIcons.ActionSendToBack),
+                    new Separator(),
+                    toggleToolbars
+                }
+            };
+            menu[!TemplatedControl.BorderBrushProperty] = new Avalonia.Markup.Xaml.MarkupExtensions.DynamicResourceExtension("ShareX.Brush.Border");
+            return menu;
         }
     }
 }

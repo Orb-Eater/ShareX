@@ -233,6 +233,17 @@ public class EditorCore : IDisposable
     }
 
     /// <summary>
+    /// Detaches and returns the owned source image without disposing it (used when transferring frozen capture
+    /// pixels to a freshly anchored retry window).
+    /// </summary>
+    public SKBitmap? DetachSourceImage()
+    {
+        SKBitmap? owned = SourceImage;
+        SourceImage = null;
+        return owned;
+    }
+
+    /// <summary>
     /// Applies an image mutation and records it in the unified core history stack.
     /// </summary>
     /// <param name="operation">Operation that takes current source image and returns the mutated image.</param>

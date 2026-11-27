@@ -70,7 +70,7 @@ public partial class AnnotationToolbar : UserControl
     private readonly Panel _inlineToolOptionsArea;
     private readonly ContentControl _inlineToolOptionsHost;
     private readonly ScrollViewer _toolOptionsScrollViewer;
-    private readonly Control _toolOptionsPanel;
+    private AnnotationToolOptionsPanel? _toolOptionsPanel;
     private readonly ContentControl _toolOptionsOverflowHost;
     private readonly Popup _toolOptionsOverflowPopup;
     private bool _inlineToolOptionsFit = true;
@@ -106,15 +106,15 @@ public partial class AnnotationToolbar : UserControl
         _inlineToolOptionsArea = this.FindControl<Panel>("InlineToolOptionsArea")!;
         _inlineToolOptionsHost = this.FindControl<ContentControl>("InlineToolOptionsHost")!;
         _toolOptionsScrollViewer = this.FindControl<ScrollViewer>("ToolOptionsScrollViewer")!;
-        _toolOptionsPanel = this.FindControl<StackPanel>("ToolOptionsPanel")!;
         _toolOptionsOverflowHost = this.FindControl<ContentControl>("ToolOptionsOverflowHost")!;
         _toolOptionsOverflowPopup = this.FindControl<Popup>("ToolOptionsOverflowPopup")!;
-        WireCompatibilityEvents();
         LayoutUpdated += OnLayoutUpdated;
         DataContextChanged += OnDataContextChanged;
         Loaded += OnLoaded;
         Unloaded += OnUnloaded;
     }
+
+    internal bool HasRealizedToolOptionsPanel => _toolOptionsPanel != null;
 
     public bool ShowEditingActions
     {
@@ -191,7 +191,9 @@ public partial class AnnotationToolbar : UserControl
         {
             PseudoClasses.Set(":compact", change.GetNewValue<bool>());
         }
-        else if (change.Property == InlineToolOptionsProperty || change.Property == ShowToolOptionsProperty)
+        else if (change.Property == InlineToolOptionsProperty ||
+                 change.Property == ShowToolOptionsProperty ||
+                 change.Property == IsVisibleProperty)
         {
             UpdateToolOptionsPlacement();
         }
@@ -202,9 +204,25 @@ public partial class AnnotationToolbar : UserControl
         CheckInlineToolOptionsFit();
     }
 
+    private bool ShouldRealizeToolOptions() =>
+        IsVisible && ShowToolOptions && DataContext is IAnnotationToolbarAdapter { ShowToolOptionsSeparator: true };
+
+    private AnnotationToolOptionsPanel EnsureToolOptionsPanel()
+    {
+        if (_toolOptionsPanel != null)
+        {
+            return _toolOptionsPanel;
+        }
+
+        AnnotationToolOptionsPanel panel = new();
+        WireCompatibilityEvents(panel);
+        _toolOptionsPanel = panel;
+        return panel;
+    }
+
     private void CheckInlineToolOptionsFit()
     {
-        if (!InlineToolOptions || !ShowToolOptions)
+        if (!InlineToolOptions || !ShowToolOptions || _toolOptionsPanel == null)
         {
             return;
         }
@@ -257,19 +275,31 @@ public partial class AnnotationToolbar : UserControl
             _toolOptionsOverflowPopup.IsOpen = false;
         }
 
+        if (_toolOptionsPanel == null && !ShouldRealizeToolOptions())
+        {
+            return;
+        }
+
+        AnnotationToolOptionsPanel panel = EnsureToolOptionsPanel();
+
         // The same panel moves between its hosts, so its named pickers and their event wiring stay as they are.
         ContentControl target = inline ? _inlineToolOptionsHost : overflow ? _toolOptionsOverflowHost : _toolOptionsScrollViewer;
-        if (target.Content != _toolOptionsPanel)
+        if (target.Content != panel)
         {
             _inlineToolOptionsHost.Content = null;
             _toolOptionsOverflowHost.Content = null;
             _toolOptionsScrollViewer.Content = null;
-            target.Content = _toolOptionsPanel;
+            target.Content = panel;
         }
     }
 
     private void OnToolOptionsOverflowClick(object? sender, RoutedEventArgs e)
     {
+        if (!_toolOptionsOverflowPopup.IsOpen && ShouldRealizeToolOptions())
+        {
+            UpdateToolOptionsPlacement();
+        }
+
         _toolOptionsOverflowPopup.IsOpen = !_toolOptionsOverflowPopup.IsOpen;
     }
 
@@ -278,67 +308,76 @@ public partial class AnnotationToolbar : UserControl
         AvaloniaXamlLoader.Load(this);
     }
 
-    private void WireCompatibilityEvents()
+    private void WireCompatibilityEvents(AnnotationToolOptionsPanel panel)
     {
-        if (this.FindControl<ColorPickerDropdown>("StrokeColorPicker") is ColorPickerDropdown strokePicker)
+        if (panel.FindControl<ColorPickerDropdown>("StrokeColorPicker") is ColorPickerDropdown strokePicker)
         {
             strokePicker.ColorChanged += (_, brush) => ColorChanged?.Invoke(this, brush);
         }
 
-        if (this.FindControl<ColorPickerDropdown>("FillColorPicker") is ColorPickerDropdown fillPicker)
+        if (panel.FindControl<ColorPickerDropdown>("FillColorPicker") is ColorPickerDropdown fillPicker)
         {
             fillPicker.ColorChanged += (_, brush) => FillColorChanged?.Invoke(this, brush);
         }
 
-        if (this.FindControl<ColorPickerDropdown>("TextColorPicker") is ColorPickerDropdown textColorPicker)
+        if (panel.FindControl<ColorPickerDropdown>("TextColorPicker") is ColorPickerDropdown textColorPicker)
         {
             textColorPicker.ColorChanged += (_, brush) => TextColorChanged?.Invoke(this, brush);
         }
 
-        if (this.FindControl<WidthPickerDropdown>("StrokeWidthPicker") is WidthPickerDropdown widthPicker)
+        if (panel.FindControl<WidthPickerDropdown>("StrokeWidthPicker") is WidthPickerDropdown widthPicker)
         {
             widthPicker.WidthChanged += (_, width) => WidthChanged?.Invoke(this, width);
         }
 
-        if (this.FindControl<BorderStylePickerDropdown>("BorderStylePicker") is BorderStylePickerDropdown borderStylePicker)
+        if (panel.FindControl<BorderStylePickerDropdown>("BorderStylePicker") is BorderStylePickerDropdown borderStylePicker)
         {
             borderStylePicker.BorderStyleChanged += (_, borderStyle) => BorderStyleChanged?.Invoke(this, borderStyle);
         }
 
-        if (this.FindControl<CornerRadiusPickerDropdown>("CornerRadiusPicker") is CornerRadiusPickerDropdown cornerRadiusPicker)
+        if (panel.FindControl<CornerRadiusPickerDropdown>("CornerRadiusPicker") is CornerRadiusPickerDropdown cornerRadiusPicker)
         {
             cornerRadiusPicker.CornerRadiusChanged += (_, cornerRadius) => CornerRadiusChanged?.Invoke(this, cornerRadius);
         }
 
-        if (this.FindControl<FontSizePickerDropdown>("FontSizePicker") is FontSizePickerDropdown fontSizePicker)
+        if (panel.FindControl<FontSizePickerDropdown>("FontSizePicker") is FontSizePickerDropdown fontSizePicker)
         {
             fontSizePicker.FontSizeChanged += (_, fontSize) => FontSizeChanged?.Invoke(this, fontSize);
         }
 
-        if (this.FindControl<FontFamilyPickerDropdown>("FontFamilyPicker") is FontFamilyPickerDropdown fontFamilyPicker)
+        if (panel.FindControl<FontFamilyPickerDropdown>("FontFamilyPicker") is FontFamilyPickerDropdown fontFamilyPicker)
         {
             fontFamilyPicker.FontFamilyChanged += (_, fontFamily) => FontFamilyChanged?.Invoke(this, fontFamily);
         }
 
-        if (this.FindControl<ArrowStylePickerDropdown>("ArrowStylePicker") is ArrowStylePickerDropdown arrowStylePicker)
+        if (panel.FindControl<ArrowStylePickerDropdown>("ArrowStylePicker") is ArrowStylePickerDropdown arrowStylePicker)
         {
             arrowStylePicker.ArrowStyleChanged += (_, arrowStyle) => ArrowStyleChanged?.Invoke(this, arrowStyle);
         }
 
-        if (this.FindControl<CursorTypePickerDropdown>("CursorTypePicker") is CursorTypePickerDropdown cursorTypePicker)
+        if (panel.FindControl<CursorTypePickerDropdown>("CursorTypePicker") is CursorTypePickerDropdown cursorTypePicker)
         {
             cursorTypePicker.CursorTypeChanged += (_, cursorType) => CursorTypeChanged?.Invoke(this, cursorType);
         }
 
-        if (this.FindControl<StrengthSlider>("EffectStrengthSlider") is StrengthSlider strengthSlider)
+        if (panel.FindControl<StrengthSlider>("EffectStrengthSlider") is StrengthSlider strengthSlider)
         {
             strengthSlider.StrengthChanged += (_, strength) => StrengthChanged?.Invoke(this, strength);
         }
 
-        if (this.FindControl<StrengthSlider>("SpotlightBlurSlider") is StrengthSlider spotlightBlurSlider)
+        if (panel.FindControl<StrengthSlider>("SpotlightBlurSlider") is StrengthSlider spotlightBlurSlider)
         {
             spotlightBlurSlider.StrengthChanged += (_, blurAmount) => SpotlightBlurChanged?.Invoke(this, blurAmount);
         }
+
+        panel.TextBoldChanged += (_, v) => TextBoldChanged?.Invoke(this, v);
+        panel.TextItalicChanged += (_, v) => TextItalicChanged?.Invoke(this, v);
+        panel.ShadowChanged += (_, v) => ShadowChanged?.Invoke(this, v);
+        panel.ArrowRoundedCornersChanged += (_, v) => ArrowRoundedCornersChanged?.Invoke(this, v);
+        panel.FreehandArrowChanged += (_, v) => FreehandArrowChanged?.Invoke(this, v);
+        panel.SpeechBalloonTailChanged += (_, v) => SpeechBalloonTailChanged?.Invoke(this, v);
+        panel.SpeechBalloonAutoSizeChanged += (_, v) => SpeechBalloonAutoSizeChanged?.Invoke(this, v);
+        panel.EffectEllipseChanged += (_, v) => EffectEllipseChanged?.Invoke(this, v);
     }
 
     private void OnLoaded(object? sender, RoutedEventArgs e)
@@ -373,14 +412,23 @@ public partial class AnnotationToolbar : UserControl
         if (_toolbarAdapter != null)
         {
             _toolbarAdapter.PropertyChanged += OnToolbarAdapterPropertyChanged;
+            if (ShouldRealizeToolOptions())
+            {
+                UpdateToolOptionsPlacement();
+            }
         }
     }
 
     private void OnToolbarAdapterPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (_toolOptionsPanel == null && ShouldRealizeToolOptions())
+        {
+            UpdateToolOptionsPlacement();
+        }
+
         // A different tool or option can change how wide the options are, and options in a closed popup
         // do not cause a layout pass that would check again.
-        if (_toolOptionsOverflowHost.Content == _toolOptionsPanel)
+        if (_toolOptionsPanel != null && _toolOptionsOverflowHost.Content == _toolOptionsPanel)
         {
             Dispatcher.UIThread.Post(CheckInlineToolOptionsFit);
         }
@@ -462,97 +510,4 @@ public partial class AnnotationToolbar : UserControl
         FavoriteEffectsMenuRequested?.Invoke(this, control);
         e.Handled = true;
     }
-
-    private void OnTextBoldClick(object? sender, RoutedEventArgs e)
-    {
-        if (DataContext is IAnnotationToolbarAdapter toolbar)
-        {
-            toolbar.TextBold = !toolbar.TextBold;
-            TextBoldChanged?.Invoke(this, toolbar.TextBold);
-        }
-    }
-
-    private void OnTextItalicClick(object? sender, RoutedEventArgs e)
-    {
-        if (DataContext is IAnnotationToolbarAdapter toolbar)
-        {
-            toolbar.TextItalic = !toolbar.TextItalic;
-            TextItalicChanged?.Invoke(this, toolbar.TextItalic);
-        }
-    }
-
-    private void OnShadowClick(object? sender, RoutedEventArgs e)
-    {
-        if (DataContext is IAnnotationToolbarAdapter toolbar)
-        {
-            toolbar.ShadowEnabled = !toolbar.ShadowEnabled;
-            ShadowChanged?.Invoke(this, toolbar.ShadowEnabled);
-        }
-    }
-
-    private void OnShadowPointerPressed(object? sender, PointerPressedEventArgs e)
-    {
-        if (sender is not Control control)
-        {
-            return;
-        }
-
-        PointerPointProperties properties = e.GetCurrentPoint(control).Properties;
-        if (!properties.IsRightButtonPressed)
-        {
-            return;
-        }
-
-        if (this.FindControl<Popup>("ShadowOptionsPopup") is Popup popup)
-        {
-            popup.IsOpen = true;
-            e.Handled = true;
-        }
-    }
-
-    private void OnArrowRoundedCornersClick(object? sender, RoutedEventArgs e)
-    {
-        if (DataContext is IAnnotationToolbarAdapter toolbar)
-        {
-            toolbar.ArrowRoundedCorners = !toolbar.ArrowRoundedCorners;
-            ArrowRoundedCornersChanged?.Invoke(this, toolbar.ArrowRoundedCorners);
-        }
-    }
-
-    private void OnFreehandArrowClick(object? sender, RoutedEventArgs e)
-    {
-        if (DataContext is IAnnotationToolbarAdapter toolbar)
-        {
-            toolbar.FreehandArrow = !toolbar.FreehandArrow;
-            FreehandArrowChanged?.Invoke(this, toolbar.FreehandArrow);
-        }
-    }
-
-    private void OnSpeechBalloonTailClick(object? sender, RoutedEventArgs e)
-    {
-        if (DataContext is IAnnotationToolbarAdapter toolbar)
-        {
-            toolbar.SpeechBalloonTail = !toolbar.SpeechBalloonTail;
-            SpeechBalloonTailChanged?.Invoke(this, toolbar.SpeechBalloonTail);
-        }
-    }
-
-    private void OnSpeechBalloonAutoSizeClick(object? sender, RoutedEventArgs e)
-    {
-        if (DataContext is IAnnotationToolbarAdapter toolbar)
-        {
-            toolbar.SpeechBalloonAutoSize = !toolbar.SpeechBalloonAutoSize;
-            SpeechBalloonAutoSizeChanged?.Invoke(this, toolbar.SpeechBalloonAutoSize);
-        }
-    }
-
-    private void OnEffectEllipseClick(object? sender, RoutedEventArgs e)
-    {
-        if (DataContext is IAnnotationToolbarAdapter toolbar)
-        {
-            toolbar.EffectEllipse = !toolbar.EffectEllipse;
-            EffectEllipseChanged?.Invoke(this, toolbar.EffectEllipse);
-        }
-    }
-
 }

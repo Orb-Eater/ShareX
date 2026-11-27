@@ -77,18 +77,32 @@ public static class WindowGeometryLog
     /// <summary>Stops tracking DPI changes for a destroyed window, so a reused handle starts clean.</summary>
     public static void NoteWindowDestroyed(IntPtr handle)
     {
+        DetachAndFreeze(handle);
+    }
+
+    /// <summary>Detaches DPI change tracking for <paramref name="handle"/> and freezes its recorded history.</summary>
+    public static void DetachAndFreeze(IntPtr handle)
+    {
+        if (handle == IntPtr.Zero) return;
+
         lock (entriesLock)
         {
-            dpiChanges.Remove(handle);
+            if (dpiChanges.Remove(handle, out WindowDpiChanges? changes))
+            {
+                changes.Freeze();
+            }
         }
     }
 
     /// <summary>
     /// Records the window once layout has settled. An empty expected size means only the position is checked. The optional
     /// checks compare where parts of the window should be on screen with where they are, in physical pixels.
+    /// When <paramref name="isStillValid"/> is provided, sampling and attachment are skipped if the tracked window/session
+    /// is no longer active or its handle changed before the background callback executes.
     /// </summary>
     public static void Record(Window window, string source, Rectangle expectedBounds, Size imageSize = default,
-        Func<IEnumerable<WindowGeometryCheck>>? checks = null, bool trackDpiChanges = false)
+        Func<IEnumerable<WindowGeometryCheck>>? checks = null, bool trackDpiChanges = false,
+        Func<IntPtr, bool>? isStillValid = null)
     {
         if (!OperatingSystem.IsWindows())
         {
@@ -96,6 +110,7 @@ public static class WindowGeometryLog
         }
 
         DateTime openedTime = DateTime.Now;
+        IntPtr expectedHandle = window.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
 
         Dispatcher.UIThread.Post(() =>
         {
@@ -103,6 +118,16 @@ public static class WindowGeometryLog
             {
                 IntPtr handle = window.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
                 if (handle == IntPtr.Zero)
+                {
+                    return;
+                }
+
+                if (expectedHandle != IntPtr.Zero && handle != expectedHandle)
+                {
+                    return;
+                }
+
+                if (isStillValid != null && !isStillValid(handle))
                 {
                     return;
                 }
@@ -145,7 +170,13 @@ public static class WindowGeometryLog
 
                 lock (entriesLock)
                 {
-                    // Share the window's tracker with the entry, so DPI changes after this point still reach the report.
+                    if (isStillValid != null && !isStillValid(handle))
+                    {
+                        return;
+                    }
+
+                    // Share the window's tracker with the entry, so DPI changes after this point still reach the report
+                    // until DetachAndFreeze freezes it on close.
                     if (!dpiChanges.TryGetValue(handle, out WindowDpiChanges? changes) && trackDpiChanges)
                     {
                         changes = new WindowDpiChanges();
@@ -263,9 +294,42 @@ public sealed class WindowDpiChanges
 {
     private readonly object changesLock = new();
     private readonly List<string> history = new();
+    private int _received;
+    private int _suppressed;
+    private bool _frozen;
 
-    public int Received { get; private set; }
-    public int Suppressed { get; private set; }
+    public int Received
+    {
+        get
+        {
+            lock (changesLock)
+            {
+                return _received;
+            }
+        }
+    }
+
+    public int Suppressed
+    {
+        get
+        {
+            lock (changesLock)
+            {
+                return _suppressed;
+            }
+        }
+    }
+
+    public bool IsFrozen
+    {
+        get
+        {
+            lock (changesLock)
+            {
+                return _frozen;
+            }
+        }
+    }
 
     /// <summary>The DPI values in the order they arrived, marked when ShareX dropped them.</summary>
     public string History
@@ -279,14 +343,24 @@ public sealed class WindowDpiChanges
         }
     }
 
+    internal void Freeze()
+    {
+        lock (changesLock)
+        {
+            _frozen = true;
+        }
+    }
+
     internal void Add(uint dpi, bool suppressed)
     {
         lock (changesLock)
         {
-            Received++;
+            if (_frozen) return;
+
+            _received++;
             if (suppressed)
             {
-                Suppressed++;
+                _suppressed++;
             }
 
             if (history.Count < 20)

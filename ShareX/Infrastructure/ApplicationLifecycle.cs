@@ -70,6 +70,7 @@ internal static class ApplicationLifecycle
         }
 
         Interlocked.Exchange(ref _exitStarted, 1);
+        StartupWarmupCoordinator.Cancel();
         ShareX.Tools.MouseHighlighterManager.Shutdown();
         ShareX.ScreenCaptureLib.Presentation.RegionCapture.RegionCaptureIntegration.Shutdown();
         MainWindowIntegration.Close();
@@ -135,6 +136,8 @@ internal static class ApplicationLifecycle
             {
                 return;
             }
+
+            StartupWarmupCoordinator.Cancel();
 
             if (_hotkeyHost is { IsDisposed: false } hotkeyHost)
             {

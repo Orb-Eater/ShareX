@@ -48,6 +48,12 @@ namespace ShareX
         public static RecentTaskManager RecentManager { get; } = new RecentTaskManager();
         public static bool IsBusy => Tasks.Count > 0 && Tasks.Any(task => task.IsBusy);
 
+        // Thread-safe snapshot updated on UI-thread task transitions so off-UI coordinators never enumerate Tasks.
+        private static volatile bool _isBusySnapshot;
+        internal static bool IsBusySnapshot => _isBusySnapshot;
+
+        private static void UpdateBusySnapshot() => _isBusySnapshot = IsBusy;
+
         private static int lastIconStatus = -1;
 
         public static void Start(WorkerTask task)
@@ -55,6 +61,7 @@ namespace ShareX
             if (task != null)
             {
                 Tasks.Add(task);
+                UpdateBusySnapshot();
 
                 if (task.Status != TaskStatus.History)
                 {
@@ -83,6 +90,7 @@ namespace ShareX
             {
                 task.Stop();
                 Tasks.Remove(task);
+                UpdateBusySnapshot();
 
                 TaskRemoved?.Invoke(task);
                 TaskCollectionChanged?.Invoke();
@@ -128,6 +136,7 @@ namespace ShareX
         {
             DebugHelper.WriteLine("Task status: " + task.Status);
 
+            UpdateBusySnapshot();
             UpdateProgressUI();
             TaskChanged?.Invoke(task);
         }
@@ -304,6 +313,7 @@ namespace ShareX
             }
             finally
             {
+                UpdateBusySnapshot();
                 TaskChanged?.Invoke(task);
 
                 if (!IsBusy && StartupOptions.AutoClose)

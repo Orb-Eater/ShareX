@@ -43,31 +43,130 @@ namespace ShareX.ScreenCaptureLib.Presentation.RegionCapture;
 /// and drawing land in the wrong place.
 /// </para>
 /// </summary>
+internal readonly record struct DpiAnchorInfo(System.Drawing.Point AnchorPoint, uint ExpectedDpi, bool HasExpectedDpi);
+
 internal static unsafe partial class RegionCaptureFixedScale
 {
     private const uint WM_NCDESTROY = 0x0082;
     private const uint WM_DPICHANGED = 0x02E0;
     private const nuint SubclassId = 0x53585343; // "SXSC"
+    private const int MDT_EFFECTIVE_DPI = 0;
+
+    // Optional test seams for deterministic mixed-DPI / geometry verification without affecting production.
+    internal static Func<System.Drawing.Rectangle, DpiAnchorInfo>? ResolveAnchorOverride { get; set; }
+    internal static Func<IntPtr, (uint WindowDpi, System.Drawing.Point ClientOrigin, System.Drawing.Size ClientSize)?>? NativeGeometryOverride { get; set; }
+
+    /// <summary>
+    /// Resolves both the anchor monitor origin and that monitor's independently queried effective DPI for
+    /// <paramref name="bounds"/>.
+    /// </summary>
+    public static DpiAnchorInfo ResolveAnchor(System.Drawing.Rectangle bounds)
+    {
+        Func<System.Drawing.Rectangle, DpiAnchorInfo>? anchorOverride = ResolveAnchorOverride;
+        if (anchorOverride != null)
+        {
+            return anchorOverride(bounds);
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            Rect rect = new() { Left = bounds.Left, Top = bounds.Top, Right = bounds.Right, Bottom = bounds.Bottom };
+            IntPtr monitor = MonitorFromRect(ref rect, MonitorDefaultToNearest);
+            if (monitor != IntPtr.Zero)
+            {
+                MonitorInfo info = new() { Size = Marshal.SizeOf<MonitorInfo>() };
+                System.Drawing.Point anchorPoint = GetMonitorInfo(monitor, ref info)
+                    ? new System.Drawing.Point(info.Monitor.Left, info.Monitor.Top)
+                    : bounds.Location;
+
+                if (TryGetMonitorEffectiveDpi(monitor, out uint dpi))
+                {
+                    return new DpiAnchorInfo(anchorPoint, dpi, HasExpectedDpi: true);
+                }
+
+                return new DpiAnchorInfo(anchorPoint, 0, HasExpectedDpi: false);
+            }
+        }
+
+        return new DpiAnchorInfo(bounds.Location, 0, HasExpectedDpi: false);
+    }
 
     /// <summary>
     /// A point on the monitor Windows takes a window's DPI from once it covers <paramref name="bounds"/>: the monitor it
     /// overlaps most. Positioning the still small overlay there first gives Avalonia the same scale Windows ends up with.
     /// </summary>
-    public static System.Drawing.Point GetDpiAnchor(System.Drawing.Rectangle bounds)
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            Rect rect = new() { Left = bounds.Left, Top = bounds.Top, Right = bounds.Right, Bottom = bounds.Bottom };
-            IntPtr monitor = MonitorFromRect(ref rect, MonitorDefaultToNearest);
-            MonitorInfo info = new() { Size = Marshal.SizeOf<MonitorInfo>() };
+    public static System.Drawing.Point GetDpiAnchor(System.Drawing.Rectangle bounds) => ResolveAnchor(bounds).AnchorPoint;
 
-            if (monitor != IntPtr.Zero && GetMonitorInfo(monitor, ref info))
+    /// <summary>
+    /// Independently queries the window's live Win32 DPI, physical client screen origin, and physical client extent.
+    /// </summary>
+    internal static bool TryGetNativeWindowGeometry(
+        IntPtr handle,
+        out uint windowDpi,
+        out System.Drawing.Point clientOrigin,
+        out System.Drawing.Size clientSize)
+    {
+        Func<IntPtr, (uint WindowDpi, System.Drawing.Point ClientOrigin, System.Drawing.Size ClientSize)?>? geomOverride = NativeGeometryOverride;
+        if (geomOverride != null)
+        {
+            var ov = geomOverride(handle);
+            if (ov.HasValue)
             {
-                return new System.Drawing.Point(info.Monitor.Left, info.Monitor.Top);
+                windowDpi = ov.Value.WindowDpi;
+                clientOrigin = ov.Value.ClientOrigin;
+                clientSize = ov.Value.ClientSize;
+                return true;
             }
         }
 
-        return bounds.Location;
+        windowDpi = 0;
+        clientOrigin = default;
+        clientSize = default;
+
+        if (!OperatingSystem.IsWindows() || handle == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        try
+        {
+            windowDpi = GetDpiForWindow(handle);
+        }
+        catch (EntryPointNotFoundException)
+        {
+            windowDpi = 0;
+        }
+
+        NativePoint origin = default;
+        if (!ClientToScreen(handle, ref origin) || !GetClientRect(handle, out Rect clientRect))
+        {
+            return false;
+        }
+
+        clientOrigin = new System.Drawing.Point(origin.X, origin.Y);
+        clientSize = new System.Drawing.Size(clientRect.Right - clientRect.Left, clientRect.Bottom - clientRect.Top);
+        return true;
+    }
+
+    private static bool TryGetMonitorEffectiveDpi(IntPtr monitor, out uint dpi)
+    {
+        dpi = 0;
+        try
+        {
+            if (GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, out uint dpiX, out _) == 0 && dpiX > 0)
+            {
+                dpi = dpiX;
+                return true;
+            }
+        }
+        catch (EntryPointNotFoundException)
+        {
+        }
+        catch (DllNotFoundException)
+        {
+        }
+
+        return false;
     }
 
     /// <summary>Drops WM_DPICHANGED for the window. Returns false where nothing was done.</summary>
@@ -128,12 +227,33 @@ internal static unsafe partial class RegionCaptureFixedScale
         public uint Flags;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativePoint
+    {
+        public int X;
+        public int Y;
+    }
+
     [LibraryImport("user32.dll")]
     private static partial IntPtr MonitorFromRect(ref Rect rect, uint flags);
 
     [LibraryImport("user32.dll", EntryPoint = "GetMonitorInfoW")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool GetMonitorInfo(IntPtr monitor, ref MonitorInfo info);
+
+    [LibraryImport("user32.dll")]
+    private static partial uint GetDpiForWindow(IntPtr hwnd);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool ClientToScreen(IntPtr hwnd, ref NativePoint point);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool GetClientRect(IntPtr hwnd, out Rect rect);
+
+    [LibraryImport("shcore.dll")]
+    private static partial int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
 
     [LibraryImport("comctl32.dll")]
     private static partial nint DefSubclassProc(IntPtr hwnd, uint message, nuint wParam, nint lParam);

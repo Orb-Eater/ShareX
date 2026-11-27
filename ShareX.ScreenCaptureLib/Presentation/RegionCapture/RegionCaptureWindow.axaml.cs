@@ -63,7 +63,7 @@ public partial class RegionCaptureWindow : Window
 
     private readonly TaskCompletionSource<AvaloniaRegionCaptureResult?> _completionSource =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly long _sessionGeneration = Interlocked.Increment(ref _nextSessionGeneration);
+    private long _sessionGeneration = Interlocked.Increment(ref _nextSessionGeneration);
 
     private AvaloniaRegionCaptureRequest? _request;
     private AvaloniaRegionCaptureResult? _pendingResult;
@@ -75,7 +75,12 @@ public partial class RegionCaptureWindow : Window
     private Image _capturedCursorImage = null!;
     private bool _cursorPromotedToAnnotation;
     private bool _clipCursorEnabled;
+    private bool _windowDeactivated;
     private IntPtr _cursorClipHandle;
+    private long _cursorClipGeneration;
+    private List<DxgiPreviewResource>? _initialGpuReplacementResources;
+    private bool _requiresReplacementGpuPreviewForRetry;
+    private long _compositorRenderedTimestamp;
     private bool _allowNativeClose;
     private bool _retireAndCloseStarted;
     private bool _disposed;
@@ -150,6 +155,22 @@ public partial class RegionCaptureWindow : Window
     private bool _closing;
     private Exception? _startupException;
     private double _appliedPixelScaling;
+    private readonly bool _canRetryGeometryMismatch;
+    private uint _expectedAnchorDpi;
+    private bool _hasExpectedAnchorDpi;
+    private IntPtr _anchoredHandle;
+    private bool _geometryVerified;
+    private bool _geometryRejected;
+    private bool _retryRequested;
+    private bool _preserveRequestResourcesForRetry;
+
+    internal bool GeometryRetryRequested => _retryRequested;
+    internal bool PreservedRequestResourcesForRetry => _preserveRequestResourcesForRetry;
+    internal bool RequiresReplacementGpuPreviewForRetry =>
+        _requiresReplacementGpuPreviewForRetry || _gpuSurfaceSource is { HasEverBoundPreviewTiles: true };
+    internal bool IsGeometryVerified => _geometryVerified;
+    internal bool IsGeometryRejected => _geometryRejected;
+    private bool IsGeometryInputAllowed => _geometryVerified && !_geometryRejected && !_closing && !_disposed;
 
     public RegionCaptureWindow()
     {
@@ -162,12 +183,21 @@ public partial class RegionCaptureWindow : Window
         AddHandler(PointerPressedEvent, OnCaptureHostPointerPressed, RoutingStrategies.Tunnel, handledEventsToo: true);
         AddHandler(PointerMovedEvent, OnCaptureHostPointerMoved, RoutingStrategies.Tunnel, handledEventsToo: true);
         AddHandler(PointerReleasedEvent, OnCaptureHostPointerReleased, RoutingStrategies.Tunnel, handledEventsToo: true);
+        AddHandler(PointerWheelChangedEvent, OnCaptureHostPointerWheelChanged, RoutingStrategies.Tunnel, handledEventsToo: true);
         AddHandler(KeyDownEvent, OnCaptureHostKeyDown, RoutingStrategies.Tunnel, handledEventsToo: true);
+        AddHandler(TextInputEvent, OnCaptureHostTextInput, RoutingStrategies.Tunnel, handledEventsToo: true);
     }
 
-    public RegionCaptureWindow(AvaloniaRegionCaptureRequest request) : this()
+    public RegionCaptureWindow(AvaloniaRegionCaptureRequest request) : this(request, canRetryGeometryMismatch: false, null)
+    {
+    }
+
+    internal RegionCaptureWindow(AvaloniaRegionCaptureRequest request, bool canRetryGeometryMismatch,
+        List<DxgiPreviewResource>? initialGpuReplacementResources = null) : this()
     {
         _request = request ?? throw new ArgumentNullException(nameof(request));
+        _canRetryGeometryMismatch = canRetryGeometryMismatch;
+        _initialGpuReplacementResources = initialGpuReplacementResources;
         request.Diagnostics?.RecordXamlLoadEnd();
         _gpuSnapshot = request.GpuSnapshot;
         _pendingCursorBitmap = request.CursorBitmap;
@@ -204,6 +234,10 @@ public partial class RegionCaptureWindow : Window
             _startupException = ex;
             _allowNativeClose = true;
             Close();
+            if (!_disposed)
+            {
+                CleanupOwnedResourcesOnClose();
+            }
             return _completionSource.Task;
         }
 
@@ -211,14 +245,19 @@ public partial class RegionCaptureWindow : Window
         Show();
         _request.Diagnostics?.RecordShowReturn();
 
-        if (_request.Diagnostics is { } diagnostics)
+        if (_request.Diagnostics != null && !_geometryRejected && !_disposed)
         {
             try
             {
+                long attemptGeneration = Volatile.Read(ref _sessionGeneration);
                 Task? rendered = ElementComposition.GetElementVisual(this)?.Compositor.RequestCompositionBatchCommitAsync().Rendered;
                 if (rendered != null)
                 {
-                    _ = rendered.ContinueWith(_ => diagnostics.RecordCompositorRendered(), TaskScheduler.Default);
+                    _ = rendered.ContinueWith(_ =>
+                    {
+                        long ts = System.Diagnostics.Stopwatch.GetTimestamp();
+                        Avalonia.Threading.Dispatcher.UIThread.Post(() => OnCompositorRendered(attemptGeneration, ts));
+                    }, TaskScheduler.Default);
                 }
             }
             catch
@@ -227,6 +266,25 @@ public partial class RegionCaptureWindow : Window
         }
 
         return _completionSource.Task;
+    }
+
+    private void OnCompositorRendered(long attemptGeneration, long timestamp)
+    {
+        if (_geometryRejected || _preserveRequestResourcesForRetry || _disposed ||
+            attemptGeneration != Volatile.Read(ref _sessionGeneration))
+        {
+            return;
+        }
+
+        if (_compositorRenderedTimestamp == 0)
+        {
+            _compositorRenderedTimestamp = timestamp;
+        }
+
+        if (_geometryVerified)
+        {
+            _request?.Diagnostics?.RecordCompositorRendered(_compositorRenderedTimestamp);
+        }
     }
 
     protected override void OnClosing(WindowClosingEventArgs e)
@@ -253,6 +311,8 @@ public partial class RegionCaptureWindow : Window
         if (_disposed) return;
         _closing = true;
         _pendingResult = null;
+        _retryRequested = false;
+        _preserveRequestResourcesForRetry = false;
         ReleaseCursorClip();
         _allowNativeClose = true;
         Close();
@@ -265,6 +325,7 @@ public partial class RegionCaptureWindow : Window
 
     internal void ForceRetireGpuResourcesOffThread()
     {
+        try { DxgiAngleSurfaceSource.DisposePreviewResources(Interlocked.Exchange(ref _initialGpuReplacementResources, null)); } catch { }
         try { Interlocked.Exchange(ref _gpuSurfaceSource, null)?.Dispose(); } catch { }
         try { Interlocked.Exchange(ref _gpuSnapshot, null)?.Dispose(); } catch { }
     }
@@ -279,6 +340,10 @@ public partial class RegionCaptureWindow : Window
         try
         {
             ReleaseCursorClip();
+            if (_anchoredHandle != IntPtr.Zero)
+            {
+                WindowGeometryLog.DetachAndFreeze(_anchoredHandle);
+            }
             Opened -= OnOpened;
             if (_clipCursorEnabled)
             {
@@ -287,7 +352,10 @@ public partial class RegionCaptureWindow : Window
             }
 
             ClearDeferredCursorVisual();
-            _pendingCursorBitmap?.Dispose();
+            if (!_preserveRequestResourcesForRetry)
+            {
+                _pendingCursorBitmap?.Dispose();
+            }
             _pendingCursorBitmap = null;
 
             _magnifierBitmap?.Dispose();
@@ -304,16 +372,40 @@ public partial class RegionCaptureWindow : Window
 
             if (_workspacePrepared)
             {
+                if (_preserveRequestResourcesForRetry && _workspaceOwnsScreenshot)
+                {
+                    // Preserve the frozen CPU screenshot on _request for the single freshly anchored retry.
+                    _editorWorkspace.DetachWorkspaceSourceImage();
+                }
+
                 _editorWorkspace.DisposeWorkspace();
             }
 
-            if (!_workspaceOwnsScreenshot)
+            if (!_workspaceOwnsScreenshot && !_preserveRequestResourcesForRetry)
             {
                 _request?.Screenshot?.Dispose();
             }
 
-            Interlocked.Exchange(ref _gpuSurfaceSource, null)?.Dispose();
-            Interlocked.Exchange(ref _gpuSnapshot, null)?.Dispose();
+            DxgiAngleSurfaceSource.DisposePreviewResources(_initialGpuReplacementResources);
+            _initialGpuReplacementResources = null;
+
+            DxgiAngleSurfaceSource? gpuSource = Interlocked.Exchange(ref _gpuSurfaceSource, null);
+            if (gpuSource != null)
+            {
+                if (gpuSource.HasEverBoundPreviewTiles)
+                {
+                    _requiresReplacementGpuPreviewForRetry = true;
+                }
+                gpuSource.Dispose();
+            }
+            if (!_preserveRequestResourcesForRetry)
+            {
+                Interlocked.Exchange(ref _gpuSnapshot, null)?.Dispose();
+            }
+            else
+            {
+                Interlocked.Exchange(ref _gpuSnapshot, null);
+            }
             _viewModel?.Dispose();
             _viewModel = null;
         }
@@ -324,7 +416,10 @@ public partial class RegionCaptureWindow : Window
         finally
         {
             RegionCaptureIntegration.UnregisterWindow(this);
-            _request?.Diagnostics?.PublishOnce();
+            if (!_preserveRequestResourcesForRetry)
+            {
+                _request?.Diagnostics?.PublishOnce();
+            }
 
             if (closeException != null)
             {
@@ -353,17 +448,19 @@ public partial class RegionCaptureWindow : Window
 
     private void OnWindowActivatedForCursorClip(object? sender, EventArgs e)
     {
+        _windowDeactivated = false;
         TryAcquireCursorClip();
     }
 
     private void OnWindowDeactivatedForCursorClip(object? sender, EventArgs e)
     {
+        _windowDeactivated = true;
         ReleaseCursorClip();
     }
 
     private void TryAcquireCursorClip()
     {
-        if (!_clipCursorEnabled || _closing || _disposed || !OperatingSystem.IsWindows())
+        if (!_clipCursorEnabled || _windowDeactivated || !IsGeometryInputAllowed || !OperatingSystem.IsWindows())
         {
             return;
         }
@@ -372,10 +469,12 @@ public partial class RegionCaptureWindow : Window
         if (handle == IntPtr.Zero) return;
 
         DrawingRectangle bounds = NativeMethods.GetWindowRect(handle);
+        long generation = Volatile.Read(ref _sessionGeneration);
         if (bounds.Width > 0 && bounds.Height > 0 &&
-            RegionCaptureCursorClip.TryAcquire(handle, _sessionGeneration, bounds))
+            RegionCaptureCursorClip.TryAcquire(handle, generation, bounds))
         {
             _cursorClipHandle = handle;
+            _cursorClipGeneration = generation;
         }
     }
 
@@ -383,13 +482,23 @@ public partial class RegionCaptureWindow : Window
     {
         if (_cursorClipHandle != IntPtr.Zero)
         {
-            RegionCaptureCursorClip.Release(_cursorClipHandle, _sessionGeneration);
+            RegionCaptureCursorClip.Release(_cursorClipHandle, _cursorClipGeneration);
             _cursorClipHandle = IntPtr.Zero;
+            _cursorClipGeneration = 0;
         }
     }
 
     protected override void OnKeyDown(KeyEventArgs e)
     {
+        if (!IsGeometryInputAllowed)
+        {
+            if (e.Key != Key.Escape)
+            {
+                e.Handled = true;
+            }
+            return;
+        }
+
         // Focus navigation takes Tab before the editor's toolbar hotkeys see it, so a toolbar hotkey on Tab, such as
         // the rectangle region's default one, is used here.
         if (_keyboardInputEnabled && !_closing && _request != null && e.Key == Key.Tab &&
@@ -535,7 +644,7 @@ public partial class RegionCaptureWindow : Window
 
     private async Task<bool> CopyWorkspaceImageAsync()
     {
-        if (_closing || _disposed) return false;
+        if (!IsGeometryInputAllowed) return false;
 
         if (_gpuSnapshot != null && !_editorWorkspace.HasCpuWorkspaceImage && !_editorWorkspace.EnsureCpuWorkspaceImage())
         {
@@ -577,10 +686,10 @@ public partial class RegionCaptureWindow : Window
         _viewModel.HostToolbarItemRequested += OnHostToolbarItemRequested;
 
         _editorWorkspace.DataContext = _viewModel;
+        _annotationToolbar.ShowToolOptions = false;
+        _annotationToolbar.IsVisible = _request.EnableAnnotations;
         _annotationToolbar.DataContext = _viewModel.ToolbarAdapter;
         _editorWorkspace.AttachHostAnnotationToolbar(_annotationToolbar);
-        _annotationToolbar.IsVisible = _request.EnableAnnotations;
-        _annotationToolbar.ShowToolOptions = false;
 
         if (_request.RegionCaptureOptions.CompactToolbar)
         {
@@ -728,6 +837,8 @@ public partial class RegionCaptureWindow : Window
 
         if (_gpuSnapshot != null)
         {
+            List<DxgiPreviewResource>? initialReplacements = _initialGpuReplacementResources;
+            _initialGpuReplacementResources = null;
             _gpuSurfaceSource = new DxgiAngleSurfaceSource(
                 _gpuSnapshot,
                 _request.Diagnostics,
@@ -737,7 +848,8 @@ public partial class RegionCaptureWindow : Window
                     {
                         _editorWorkspace.InvalidateCanvas();
                     }
-                }, Avalonia.Threading.DispatcherPriority.Render));
+                }, Avalonia.Threading.DispatcherPriority.Render),
+                initialReplacements);
             _editorWorkspace.LoadWorkspaceDirectSurface(
                 _gpuSurfaceSource,
                 MaterializeCpuImageFromGpuSnapshot,
@@ -838,40 +950,83 @@ public partial class RegionCaptureWindow : Window
     private async void OnOpened(object? sender, EventArgs e)
     {
         MainViewModel? vm = _viewModel;
-        long generation = _sessionGeneration;
+        AvaloniaRegionCaptureRequest? req = _request;
+        long generation = Volatile.Read(ref _sessionGeneration);
 
         try
         {
-            if (_request == null || !IsActiveSession(vm))
+            if (req == null || !ReferenceEquals(_request, req) || !IsActiveSession(vm) || _geometryRejected)
             {
                 CancelCapture();
                 return;
             }
 
-            _request.Diagnostics?.RecordOpenedEvent();
+            req.Diagnostics?.RecordOpenedEvent();
 
             ApplyPixelSize();
-            Helpers.EnsureWindowPosition(this, _request.ScreenBounds.X, _request.ScreenBounds.Y);
+            Helpers.EnsureWindowPosition(this, req.ScreenBounds.X, req.ScreenBounds.Y);
             if (GetRenderScaling() != _appliedPixelScaling)
             {
                 UpdatePixelTransforms();
             }
 
-            WindowGeometryLog.Record(this, "Region capture", _request.ScreenBounds,
-                new System.Drawing.Size(_imageWidth, _imageHeight), GetGeometryChecks, trackDpiChanges: true);
+            // Geometry gate #1 (post-placement): verify HWND DPI, RenderScaling*96, and physical client rect.
+            if (!VerifyWindowGeometry(out string? placementMismatch))
+            {
+                RejectGeometryForRetry(placementMismatch);
+                return;
+            }
+
+            IntPtr trackedHandle = TryGetPlatformHandle()?.Handle ?? _anchoredHandle;
+            if (_anchoredHandle == IntPtr.Zero && trackedHandle != IntPtr.Zero)
+            {
+                _anchoredHandle = trackedHandle;
+            }
+
+            WindowGeometryLog.Record(this, "Region capture", req.ScreenBounds,
+                new System.Drawing.Size(_imageWidth, _imageHeight), GetGeometryChecks, trackDpiChanges: true,
+                isStillValid: h => h != IntPtr.Zero &&
+                                   (trackedHandle == IntPtr.Zero || h == trackedHandle) &&
+                                   ReferenceEquals(_request, req) &&
+                                   generation == Volatile.Read(ref _sessionGeneration) &&
+                                   IsActiveSession(vm) &&
+                                   !_geometryRejected);
 
             Activate();
             Focus();
             _regionInputSurface.Focus();
-            TryAcquireCursorClip();
 
             DrawingPoint cursorPosition = CaptureHelpers.GetCursorPosition();
             _lastPointerPoint = ClampPoint(new Point(
-                cursorPosition.X - _request.ScreenBounds.X,
-                cursorPosition.Y - _request.ScreenBounds.Y));
+                cursorPosition.X - req.ScreenBounds.X,
+                cursorPosition.Y - req.ScreenBounds.Y));
             UpdateToolbarPosition(new PixelPoint(cursorPosition.X, cursorPosition.Y));
             UpdateHud(_lastPointerPoint);
 
+            // Wait for the first settled layout pass, then re-verify geometry before enabling input, clipping, or completion.
+            TaskCompletionSource<bool> settledTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            Avalonia.Threading.Dispatcher.UIThread.Post(
+                () => settledTcs.TrySetResult(true),
+                Avalonia.Threading.DispatcherPriority.Loaded);
+            await settledTcs.Task;
+
+            if (!ReferenceEquals(_request, req) || generation != Volatile.Read(ref _sessionGeneration) || !IsActiveSession(vm) || _geometryRejected)
+            {
+                return;
+            }
+
+            if (!VerifyWindowGeometry(out string? settledMismatch))
+            {
+                RejectGeometryForRetry(settledMismatch);
+                return;
+            }
+
+            _geometryVerified = true;
+            if (_compositorRenderedTimestamp != 0)
+            {
+                req.Diagnostics?.RecordCompositorRendered(_compositorRenderedTimestamp);
+            }
+            TryAcquireCursorClip();
             _ = LoadWindowRegionsAsync(vm, generation);
 
             int inputDelay = Math.Max(0, RegionCaptureOptions.InputDelay);
@@ -880,14 +1035,16 @@ public partial class RegionCaptureWindow : Window
                 await Task.Delay(inputDelay);
             }
 
-            if (generation == _sessionGeneration && IsActiveSession(vm))
+            if (ReferenceEquals(_request, req) && generation == Volatile.Read(ref _sessionGeneration) &&
+                IsActiveSession(vm) && _geometryVerified && !_geometryRejected)
             {
                 _keyboardInputEnabled = true;
             }
         }
         catch (Exception ex)
         {
-            if (generation == _sessionGeneration && IsActiveSession(vm))
+            if (ReferenceEquals(_request, req) && generation == Volatile.Read(ref _sessionGeneration) &&
+                IsActiveSession(vm) && !_geometryRejected)
             {
                 _startupException = ex;
                 CancelCapture();
@@ -895,9 +1052,97 @@ public partial class RegionCaptureWindow : Window
         }
     }
 
+    private bool VerifyWindowGeometry(out string? mismatchReason)
+    {
+        mismatchReason = null;
+        if (_request == null)
+        {
+            mismatchReason = "Missing capture request.";
+            return false;
+        }
+
+        if (!OperatingSystem.IsWindows())
+        {
+            return true;
+        }
+
+        IntPtr handle = TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+        if (handle == IntPtr.Zero)
+        {
+            mismatchReason = "Overlay HWND is unavailable.";
+            return false;
+        }
+
+        if (_anchoredHandle != IntPtr.Zero && handle != _anchoredHandle)
+        {
+            mismatchReason = "Overlay HWND changed after anchoring.";
+            return false;
+        }
+
+        if (!RegionCaptureFixedScale.TryGetNativeWindowGeometry(handle, out uint windowDpi,
+            out DrawingPoint clientOrigin, out System.Drawing.Size clientSize))
+        {
+            mismatchReason = "Unable to query native window geometry.";
+            return false;
+        }
+
+        double renderDpi = GetRenderScaling() * 96.0;
+        if (!_hasExpectedAnchorDpi || _expectedAnchorDpi == 0)
+        {
+            mismatchReason = "Unable to independently resolve expected anchor monitor DPI.";
+            return false;
+        }
+
+        if (windowDpi != _expectedAnchorDpi)
+        {
+            mismatchReason = $"GetDpiForWindow ({windowDpi}) != expected anchor DPI ({_expectedAnchorDpi}).";
+            return false;
+        }
+
+        if (Math.Abs(renderDpi - _expectedAnchorDpi) > 0.5)
+        {
+            mismatchReason = $"RenderScaling*96 ({renderDpi:0.##}) != expected anchor DPI ({_expectedAnchorDpi}).";
+            return false;
+        }
+
+        DrawingRectangle expected = _request.ScreenBounds;
+        if (Math.Abs(clientOrigin.X - expected.X) > 1 || Math.Abs(clientOrigin.Y - expected.Y) > 1 ||
+            Math.Abs(clientSize.Width - expected.Width) > 1 || Math.Abs(clientSize.Height - expected.Height) > 1)
+        {
+            mismatchReason = $"Physical client rect ({clientOrigin.X},{clientOrigin.Y} {clientSize.Width}x{clientSize.Height}) != ScreenBounds ({expected.X},{expected.Y} {expected.Width}x{expected.Height}).";
+            return false;
+        }
+
+        return true;
+    }
+
+    private void RejectGeometryForRetry(string? reason)
+    {
+        if (_disposed || _geometryRejected)
+        {
+            return;
+        }
+
+        DebugHelper.WriteLine($"Region capture geometry check rejected overlay (canRetry={_canRetryGeometryMismatch}): {reason}");
+        _geometryRejected = true;
+        _geometryVerified = false;
+        _keyboardInputEnabled = false;
+        _closing = true;
+        _pendingResult = null;
+        _retryRequested = _canRetryGeometryMismatch;
+        _preserveRequestResourcesForRetry = _canRetryGeometryMismatch;
+        ReleaseCursorClip();
+        Interlocked.Increment(ref _sessionGeneration);
+        if (_anchoredHandle != IntPtr.Zero)
+        {
+            WindowGeometryLog.DetachAndFreeze(_anchoredHandle);
+        }
+        BeginRetireAndClose();
+    }
+
     private async Task LoadWindowRegionsAsync(MainViewModel? expectedViewModel, long expectedGeneration)
     {
-        if (_request == null || !_request.RegionCaptureOptions.DetectWindows || !IsActiveSession(expectedViewModel))
+        if (_request == null || !_request.RegionCaptureOptions.DetectWindows || !IsActiveSession(expectedViewModel) || _geometryRejected)
         {
             return;
         }
@@ -917,7 +1162,7 @@ public partial class RegionCaptureWindow : Window
             }
 
             IReadOnlyList<SimpleWindowInfo> result = await Task.Run(windows.GetWindowInfoList);
-            if (expectedGeneration == _sessionGeneration && IsActiveSession(expectedViewModel))
+            if (expectedGeneration == Volatile.Read(ref _sessionGeneration) && IsActiveSession(expectedViewModel) && _geometryVerified && !_geometryRejected)
             {
                 _windows = result;
                 UpdateHover(_lastPointerPoint);
@@ -925,7 +1170,10 @@ public partial class RegionCaptureWindow : Window
         }
         catch (Exception ex)
         {
-            DebugHelper.WriteException(ex);
+            if (expectedGeneration == Volatile.Read(ref _sessionGeneration) && IsActiveSession(expectedViewModel) && !_geometryRejected)
+            {
+                DebugHelper.WriteException(ex);
+            }
         }
     }
 
@@ -944,6 +1192,11 @@ public partial class RegionCaptureWindow : Window
 
     private void OnHostToolbarItemRequested(object? sender, string id)
     {
+        if (!IsGeometryInputAllowed)
+        {
+            return;
+        }
+
         if (RegionCaptureToolbar.GetRegionShape(id) is RegionShape shape)
         {
             ActivateRegionTool(shape);
@@ -953,6 +1206,10 @@ public partial class RegionCaptureWindow : Window
     /// <summary>Switches to the region tool, selecting <paramref name="shape"/> or else the last used shape.</summary>
     private void ActivateRegionTool(RegionShape? shape = null)
     {
+        if (!IsGeometryInputAllowed)
+        {
+            return;
+        }
         if (shape.HasValue && shape.Value != _regionShape &&
             _interaction is RegionInteraction.Creating or RegionInteraction.PendingHover)
         {
@@ -984,7 +1241,7 @@ public partial class RegionCaptureWindow : Window
 
     private void ActivateAnnotationTool()
     {
-        if (_closing || _disposed || _request?.EnableAnnotations != true)
+        if (!IsGeometryInputAllowed || _request?.EnableAnnotations != true)
         {
             return;
         }
@@ -1022,7 +1279,7 @@ public partial class RegionCaptureWindow : Window
 
     private void OnRegionPointerPressed(object? sender, PointerPressedEventArgs e)
     {
-        if (_closing || _request == null || !_regionToolActive)
+        if (!IsGeometryInputAllowed || _request == null || !_regionToolActive)
         {
             return;
         }
@@ -1144,7 +1401,7 @@ public partial class RegionCaptureWindow : Window
 
     private void OnRegionPointerMoved(object? sender, PointerEventArgs e)
     {
-        if (_closing || _request == null || !_regionToolActive)
+        if (!IsGeometryInputAllowed || _request == null || !_regionToolActive)
         {
             return;
         }
@@ -1197,7 +1454,7 @@ public partial class RegionCaptureWindow : Window
 
     private void OnRegionPointerReleased(object? sender, PointerReleasedEventArgs e)
     {
-        if (_closing || _request == null || !_regionToolActive)
+        if (!IsGeometryInputAllowed || _request == null || !_regionToolActive)
         {
             return;
         }
@@ -1311,7 +1568,7 @@ public partial class RegionCaptureWindow : Window
 
     private void OnRegionPointerWheelChanged(object? sender, PointerWheelEventArgs e)
     {
-        if (_request == null || !_regionToolActive)
+        if (!IsGeometryInputAllowed || _request == null || !_regionToolActive)
         {
             return;
         }
@@ -1606,7 +1863,7 @@ public partial class RegionCaptureWindow : Window
     /// </summary>
     private void OnCaptureToolbarPointerWheelChanged(object? sender, PointerWheelEventArgs e)
     {
-        if (_request == null || !e.KeyModifiers.HasFlag(KeyModifiers.Control) || e.Delta.Y == 0)
+        if (!IsGeometryInputAllowed || _request == null || !e.KeyModifiers.HasFlag(KeyModifiers.Control) || e.Delta.Y == 0)
         {
             return;
         }
@@ -1755,8 +2012,33 @@ public partial class RegionCaptureWindow : Window
             _request.ScreenBounds.Y + (int)Math.Round(top * scale));
     }
 
+    private void OnCaptureHostPointerWheelChanged(object? sender, PointerWheelEventArgs e)
+    {
+        if (!IsGeometryInputAllowed)
+        {
+            e.Handled = true;
+        }
+    }
+
+    private void OnCaptureHostTextInput(object? sender, TextInputEventArgs e)
+    {
+        if (!IsGeometryInputAllowed)
+        {
+            e.Handled = true;
+        }
+    }
+
     private void OnCaptureHostKeyDown(object? sender, KeyEventArgs e)
     {
+        if (!IsGeometryInputAllowed)
+        {
+            if (e.Key != Key.Escape)
+            {
+                e.Handled = true;
+            }
+            return;
+        }
+
         // Modifier keys alone are not an interaction, e.g. holding Shift while moving to another monitor.
         if (_keyboardInputEnabled && e.Key is not (Key.LeftShift or Key.RightShift or Key.LeftCtrl or Key.RightCtrl or
             Key.LeftAlt or Key.RightAlt or Key.LWin or Key.RWin))
@@ -1787,6 +2069,12 @@ public partial class RegionCaptureWindow : Window
 
     private void OnCaptureHostPointerPressed(object? sender, PointerPressedEventArgs e)
     {
+        if (!IsGeometryInputAllowed)
+        {
+            e.Handled = true;
+            return;
+        }
+
         _captureToolbarFollowsPointer = false;
 
         if (_regionToolActive || _closing || _request == null || !IsEditorWorkspaceSource(e.Source))
@@ -1842,6 +2130,12 @@ public partial class RegionCaptureWindow : Window
 
     private void OnCaptureHostPointerMoved(object? sender, PointerEventArgs e)
     {
+        if (!IsGeometryInputAllowed)
+        {
+            e.Handled = true;
+            return;
+        }
+
         FollowPointerWithCaptureToolbar(e);
 
         if (!_annotationMiddleButtonPressed)
@@ -1860,6 +2154,12 @@ public partial class RegionCaptureWindow : Window
 
     private void OnCaptureHostPointerReleased(object? sender, PointerReleasedEventArgs e)
     {
+        if (!IsGeometryInputAllowed)
+        {
+            e.Handled = true;
+            return;
+        }
+
         if (_annotationMiddleButtonPressed &&
             e.GetCurrentPoint(this).Properties.PointerUpdateKind == PointerUpdateKind.MiddleButtonReleased)
         {
@@ -2668,7 +2968,7 @@ public partial class RegionCaptureWindow : Window
     /// </summary>
     private void Complete(IReadOnlyList<CaptureRegion> selections, bool includeWindowInfo = true)
     {
-        if (_closing || _request == null)
+        if (!IsGeometryInputAllowed || _request == null)
         {
             return;
         }
@@ -2878,8 +3178,26 @@ public partial class RegionCaptureWindow : Window
         }
         finally
         {
-            Interlocked.Exchange(ref _gpuSurfaceSource, null)?.Dispose();
-            Interlocked.Exchange(ref _gpuSnapshot, null)?.Dispose();
+            DxgiAngleSurfaceSource.DisposePreviewResources(_initialGpuReplacementResources);
+            _initialGpuReplacementResources = null;
+
+            DxgiAngleSurfaceSource? gpuSource = Interlocked.Exchange(ref _gpuSurfaceSource, null);
+            if (gpuSource != null)
+            {
+                if (gpuSource.HasEverBoundPreviewTiles)
+                {
+                    _requiresReplacementGpuPreviewForRetry = true;
+                }
+                gpuSource.Dispose();
+            }
+            if (!_preserveRequestResourcesForRetry)
+            {
+                Interlocked.Exchange(ref _gpuSnapshot, null)?.Dispose();
+            }
+            else
+            {
+                Interlocked.Exchange(ref _gpuSnapshot, null);
+            }
 
             if (!_disposed)
             {
@@ -3008,13 +3326,16 @@ public partial class RegionCaptureWindow : Window
         // Set Position exactly once, while the HWND still has its small initial size, on the monitor Windows will take the
         // overlay's DPI from once it spans the desktop, so Avalonia and Windows agree on its scale. Then move it into place
         // in screen pixels without reassigning Position, which would let Avalonia change its cached scale.
-        System.Drawing.Point anchor = RegionCaptureFixedScale.GetDpiAnchor(_request.ScreenBounds);
-        Position = new PixelPoint(anchor.X, anchor.Y);
+        DpiAnchorInfo anchor = RegionCaptureFixedScale.ResolveAnchor(_request.ScreenBounds);
+        _expectedAnchorDpi = anchor.ExpectedDpi;
+        _hasExpectedAnchorDpi = anchor.HasExpectedDpi;
+        Position = new PixelPoint(anchor.AnchorPoint.X, anchor.AnchorPoint.Y);
         _request.Diagnostics?.RecordDpiAnchorSet();
 
         // From here the overlay spans monitors and is sized in device pixels. Keep the scale it now has, or Windows switches
         // it between the monitors' DPIs while it is resized and moved (mixed scaling) and selections miss the screenshot.
         IntPtr handle = TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+        _anchoredHandle = handle;
         RegionCaptureFixedScale.Apply(handle);
         _request.Diagnostics?.RecordFixedScaleApplied(handle);
         ApplyPixelSize();
