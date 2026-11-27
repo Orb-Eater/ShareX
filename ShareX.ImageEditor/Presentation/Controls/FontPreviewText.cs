@@ -134,7 +134,8 @@ public sealed class FontPreviewText : Control
         }
 
         float width = (float)Bounds.Width;
-        if (_textWidth > width)
+        bool trimmed = _textWidth > width;
+        if (trimmed)
         {
             text = TrimToWidth(_typeface, (float)FontSize, text, width);
             if (text.Length == 0)
@@ -149,7 +150,7 @@ public sealed class FontPreviewText : Control
         byte alpha = (byte)Math.Clamp(Math.Round(color.A * brush.Opacity), 0, 255);
 
         context.Custom(new TextDrawOperation(new Rect(Bounds.Size), _typeface, (float)FontSize, text, baseline,
-            new SKColor(color.R, color.G, color.B, alpha)));
+            new SKColor(color.R, color.G, color.B, alpha), trimmed));
     }
 
     private static SKTypeface ResolveTypeface(string? familyName, string text)
@@ -207,7 +208,7 @@ public sealed class FontPreviewText : Control
     }
 
     private sealed class TextDrawOperation(Rect bounds, SKTypeface typeface, float size, string text, float baseline,
-        SKColor color) : ICustomDrawOperation
+        SKColor color, bool trimmed) : ICustomDrawOperation
     {
         public Rect Bounds => bounds;
 
@@ -236,8 +237,14 @@ public sealed class FontPreviewText : Control
             };
 
             SKCanvas canvas = lease.SkCanvas;
+            // Like a TextBlock, let swashes and italic overhang show; only a trimmed line is cut at its right edge.
             canvas.Save();
-            canvas.ClipRect(new SKRect(0, 0, (float)bounds.Width, (float)bounds.Height));
+            if (trimmed)
+            {
+                float h = (float)bounds.Height;
+                canvas.ClipRect(new SKRect(-h, -h, (float)bounds.Width, 2 * h));
+            }
+
             canvas.DrawText(text, 0, baseline, SKTextAlign.Left, font, paint);
             canvas.Restore();
         }
