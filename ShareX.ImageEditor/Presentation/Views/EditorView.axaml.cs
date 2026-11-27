@@ -175,6 +175,7 @@ namespace ShareX.ImageEditor.Presentation.Views
 
                 Avalonia.Threading.Dispatcher.UIThread.Post(() =>
                 {
+                    if (_workspaceDisposed) return;
                     if (DataContext is MainViewModel vm)
                     {
                         UpdateViewModelHistoryState(vm);
@@ -1009,9 +1010,17 @@ namespace ShareX.ImageEditor.Presentation.Views
 
             _materializeCpuSource = materializeCpuSource;
             _onCpuSourceMaterialized = onCpuSourceMaterialized;
-            _suppressNextHistoryDirtyMark = true;
+            _onBeforeFirstUserEdit = null;
             _canvasControl.ShowDirectSurface(surface);
-            _editorCore.SetVirtualCanvasSize(surface.Width, surface.Height);
+            _suppressNextHistoryDirtyMark = true;
+            try
+            {
+                _editorCore.SetVirtualCanvasSize(surface.Width, surface.Height);
+            }
+            finally
+            {
+                _suppressNextHistoryDirtyMark = false;
+            }
 
             if (DataContext is MainViewModel vm)
             {
@@ -1114,14 +1123,12 @@ namespace ShareX.ImageEditor.Presentation.Views
                 _canvasControl.Initialize(bitmap.Width, bitmap.Height);
             }
 
-            if (_editorCore.Annotations.Count == 0)
+            // Always attach without clearing Undo/Redo history (LoadWorkspaceDirectSurface already reset history).
+            _editorCore.SetMaterializedSourceImage(bitmap);
+
+            if (!direct)
             {
-                _suppressNextHistoryDirtyMark = true;
-                _editorCore.LoadImage(bitmap);
-            }
-            else
-            {
-                _editorCore.SetMaterializedSourceImage(bitmap);
+                RenderCore();
             }
 
             if (DataContext is MainViewModel vm)
@@ -1170,7 +1177,6 @@ namespace ShareX.ImageEditor.Presentation.Views
             _materializeCpuSource = null;
             _onCpuSourceMaterialized = null;
             _onBeforeFirstUserEdit = null;
-            _suppressNextHistoryDirtyMark = true;
             // RenderCore goes back to the copy if the image is replaced.
             bool direct = false;
             if (isOpaque)
@@ -1191,7 +1197,20 @@ namespace ShareX.ImageEditor.Presentation.Views
                 _canvasControl.Initialize(bitmap.Width, bitmap.Height);
             }
 
-            _editorCore.LoadImage(bitmap);
+            _suppressNextHistoryDirtyMark = true;
+            try
+            {
+                _editorCore.LoadImage(bitmap);
+            }
+            finally
+            {
+                _suppressNextHistoryDirtyMark = false;
+            }
+
+            if (!direct)
+            {
+                RenderCore();
+            }
 
             if (DataContext is MainViewModel vm)
             {
@@ -1894,6 +1913,7 @@ namespace ShareX.ImageEditor.Presentation.Views
 
                 if (rect.Width > 0 && rect.Height > 0)
                 {
+                    EnsureWorkspaceReadyForEdit();
                     // Canvas coordinates are already in image-pixel space (AnnotationCanvas
                     // is sized to CanvasSize = bitmap.Width/Height). No DPI scaling needed.
                     var cropX = (int)Math.Round(rect.Left);
@@ -1927,11 +1947,13 @@ namespace ShareX.ImageEditor.Presentation.Views
         public void InsertWorkspaceImageAnnotation(SKBitmap skBitmap, Point? position = null, bool insertAtBottom = false)
         {
             _suppressNextHistoryDirtyMark = true;
-            InsertImageAnnotationCore(skBitmap, position, showNotification: false, selectAnnotation: false, insertAtBottom: insertAtBottom);
-
-            if (DataContext is MainViewModel vm)
+            try
             {
-                vm.IsDirty = false;
+                InsertImageAnnotationCore(skBitmap, position, showNotification: false, selectAnnotation: false, insertAtBottom: insertAtBottom);
+            }
+            finally
+            {
+                _suppressNextHistoryDirtyMark = false;
             }
         }
 

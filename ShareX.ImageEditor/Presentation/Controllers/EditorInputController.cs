@@ -325,6 +325,11 @@ public class EditorInputController
 
         var brush = new SolidColorBrush(Color.Parse(vm.SelectedColor));
 
+        if (vm.ActiveTool != EditorTool.Select)
+        {
+            _view.EnsureWorkspaceReadyForEdit();
+        }
+
         if (vm.ActiveTool == EditorTool.Crop)
         {
             BeginCrop();
@@ -1166,7 +1171,7 @@ public class EditorInputController
 
         if (_cachedSkBitmap == null)
         {
-            _view.EnsureCpuWorkspaceImage();
+            _view.EnsureWorkspaceReadyForEdit();
             _cachedSkBitmap = _view.EditorCore.SourceImage?.Copy();
 
             if (_cachedSkBitmap == null && vm.PreviewImage != null)
@@ -1577,6 +1582,7 @@ public class EditorInputController
         var cropW = (int)Math.Round(w);
         var cropH = (int)Math.Round(h);
 
+        _view.EnsureWorkspaceReadyForEdit();
         vm.CropImage(cropX, cropY, cropW, cropH);
 
         cropOverlay.IsVisible = false;
@@ -1591,6 +1597,7 @@ public class EditorInputController
         {
             if (cutOverlay.Width > 0 && cutOverlay.Height > 0 && _cutOutDirection.HasValue)
             {
+                _view.EnsureWorkspaceReadyForEdit();
                 // XIP0039 Guardrail 1: Annotation model coordinates are logical image pixels.
                 // AnnotationCanvas is sized 1:1 with the source bitmap in logical pixels,
                 // so no RenderScaling factor is needed — consistent with the Crop path.
@@ -1648,6 +1655,7 @@ public class EditorInputController
 
             if (files.Count > 0)
             {
+                _view.EnsureWorkspaceReadyForEdit();
                 using var stream = await files[0].OpenReadAsync();
                 var bitmap = new global::Avalonia.Media.Imaging.Bitmap(stream);
                 var imageControl = new Image { Source = bitmap, Width = bitmap.Size.Width, Height = bitmap.Size.Height, Stretch = Stretch.Fill };

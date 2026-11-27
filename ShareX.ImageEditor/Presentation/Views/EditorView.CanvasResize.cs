@@ -121,7 +121,13 @@ namespace ShareX.ImageEditor.Presentation.Views
 
         private void BeginCanvasResize()
         {
-            if (_workspaceDisposed || _canvasResizeActive || _editorCore.SourceImage == null)
+            if (_workspaceDisposed || _canvasResizeActive)
+            {
+                return;
+            }
+
+            EnsureWorkspaceReadyForEdit();
+            if (_editorCore.SourceImage == null)
             {
                 return;
             }

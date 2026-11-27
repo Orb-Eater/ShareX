@@ -70,6 +70,59 @@ public static unsafe partial class DxgiDesktopCapturer
     internal static Action? OnBeforeProducerEventWait { get; set; }
     internal static int ProducerEventTimeoutOverrideMs { get; set; }
     internal static Func<bool?>? ProducerEventPollOverride { get; set; }
+    internal static Func<(bool IsVisible, Point Position)?>? CursorInfoOverride { get; set; }
+
+    private const uint CURSOR_SHOWING = 0x00000001;
+    private const int CursorSafetyMargin = 256;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Win32Point
+    {
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Win32CursorInfo
+    {
+        public int cbSize;
+        public uint flags;
+        public IntPtr hCursor;
+        public Win32Point ptScreenPos;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool GetCursorInfo(ref Win32CursorInfo pci);
+
+    private static bool TryQueryCursorMayBeOnOutput(Rectangle outputBounds)
+    {
+        Func<(bool IsVisible, Point Position)?>? overrideFn = CursorInfoOverride;
+        bool isVisible;
+        Point pos;
+        if (overrideFn != null)
+        {
+            (bool IsVisible, Point Position)? sample = overrideFn();
+            if (sample == null) return true;
+            isVisible = sample.Value.IsVisible;
+            pos = sample.Value.Position;
+        }
+        else
+        {
+            Win32CursorInfo info = new() { cbSize = Marshal.SizeOf<Win32CursorInfo>() };
+            if (!GetCursorInfo(ref info)) return true;
+            isVisible = (info.flags & CURSOR_SHOWING) != 0;
+            pos = new Point(info.ptScreenPos.X, info.ptScreenPos.Y);
+        }
+
+        if (!isVisible) return false;
+
+        long left = (long)pos.X - CursorSafetyMargin;
+        long top = (long)pos.Y - CursorSafetyMargin;
+        long right = (long)pos.X + CursorSafetyMargin;
+        long bottom = (long)pos.Y + CursorSafetyMargin;
+        return left < outputBounds.Right && right > outputBounds.Left &&
+            top < outputBounds.Bottom && bottom > outputBounds.Top;
+    }
 
     // Keep a bounded pool of pinned buffers for repeated desktop sizes.
     private static readonly object PoolLock = new();
@@ -90,9 +143,15 @@ public static unsafe partial class DxgiDesktopCapturer
             try
             {
                 EnsureTopologyLocked();
-                foreach (AdapterSession adapter in _adapters)
+                // Warm only distinct adapters with at least one non-HDR attached output so zero-output
+                // software adapters (Microsoft Basic Render Driver / WARP) and sleeping dGPUs stay untouched.
+                HashSet<AdapterSession> warmed = [];
+                foreach (OutputSlot slot in _outputs)
                 {
-                    adapter.EnsureDevice();
+                    if (!slot.IsHdr && warmed.Add(slot.Adapter))
+                    {
+                        slot.Adapter.EnsureDevice();
+                    }
                 }
             }
             catch (Exception ex)
@@ -119,6 +178,7 @@ public static unsafe partial class DxgiDesktopCapturer
             if (_shutdown) return null;
             int generation = Volatile.Read(ref _generation);
             List<OutputSlot>? layoutOnFailure = null;
+            bool anyTileCopied = false;
             try
             {
                 if (!EnsureTopologyLocked() || _outputs.Count == 0) return null;
@@ -138,9 +198,9 @@ public static unsafe partial class DxgiDesktopCapturer
 
                 // ReleaseFrame can throw after a tile was copied but before acquisition returns.
                 layoutOnFailure = intersecting;
-                if (!AcquireOutputsLocked(intersecting, out bool acceptedOutput))
+                if (!AcquireOutputsLocked(intersecting, ref anyTileCopied))
                 {
-                    if (acceptedOutput && !FrozenLayoutMatchesLocked(rect, intersecting, generation))
+                    if (anyTileCopied && !FrozenLayoutMatchesLocked(rect, intersecting, generation, allowStaleFactoryGdiFallback: true))
                     {
                         cancelRequest = true;
                         DisposeAllLocked();
@@ -180,9 +240,9 @@ public static unsafe partial class DxgiDesktopCapturer
             }
             catch (Exception ex)
             {
-                if (layoutOnFailure != null && !cancelRequest)
+                if (anyTileCopied && layoutOnFailure != null && !cancelRequest)
                 {
-                    cancelRequest = !FrozenLayoutMatchesLocked(rect, layoutOnFailure, generation);
+                    cancelRequest = !FrozenLayoutMatchesLocked(rect, layoutOnFailure, generation, allowStaleFactoryGdiFallback: true);
                 }
                 DebugHelper.WriteException(ex, "DXGI desktop capture failed.");
                 DisposeAllLocked();
@@ -207,7 +267,7 @@ public static unsafe partial class DxgiDesktopCapturer
             if (_shutdown) return null;
             int generation = Volatile.Read(ref _generation);
             List<OutputSlot>? layoutOnFailure = null;
-            bool frozenStarted = false;
+            bool anyTileCopied = false;
             List<DxgiGpuOutputTile>? tiles = null;
 
             try
@@ -229,9 +289,9 @@ public static unsafe partial class DxgiDesktopCapturer
                 }
 
                 layoutOnFailure = intersecting;
-                if (!AcquireOutputsLocked(intersecting, out bool acceptedOutput))
+                if (!AcquireOutputsLocked(intersecting, ref anyTileCopied))
                 {
-                    if (acceptedOutput && !FrozenLayoutMatchesLocked(rect, intersecting, generation))
+                    if (anyTileCopied && !FrozenLayoutMatchesLocked(rect, intersecting, generation, allowStaleFactoryGdiFallback: true))
                     {
                         cancelRequest = true;
                         DisposeAllLocked();
@@ -249,7 +309,6 @@ public static unsafe partial class DxgiDesktopCapturer
                     return null;
                 }
 
-                frozenStarted = true;
                 tiles = new List<DxgiGpuOutputTile>(intersecting.Count);
                 HashSet<AdapterSession> producers = [];
 
@@ -302,7 +361,7 @@ public static unsafe partial class DxgiDesktopCapturer
                 {
                     DisposeTiles(tiles);
                     tiles = null;
-                    cancelRequest = true;
+                    cancelRequest = !FrozenLayoutMatchesLocked(rect, intersecting, generation, allowStaleFactoryGdiFallback: true);
                     DisposeAllLocked();
                     return null;
                 }
@@ -323,9 +382,9 @@ public static unsafe partial class DxgiDesktopCapturer
             catch (Exception ex)
             {
                 DisposeTiles(tiles);
-                if (frozenStarted || (layoutOnFailure != null && !cancelRequest && !FrozenLayoutMatchesLocked(rect, layoutOnFailure, generation)))
+                if (anyTileCopied && layoutOnFailure != null && !cancelRequest)
                 {
-                    cancelRequest = true;
+                    cancelRequest = !FrozenLayoutMatchesLocked(rect, layoutOnFailure, generation, allowStaleFactoryGdiFallback: true);
                 }
                 DebugHelper.WriteException(ex, "DXGI GPU snapshot capture failed.");
                 DisposeAllLocked();
@@ -561,8 +620,7 @@ public static unsafe partial class DxgiDesktopCapturer
                 if (tile.IsDisposed) throw new ObjectDisposedException(nameof(DxgiGpuDesktopSnapshot));
             }
 
-            List<AdapterSession> owners = tiles.Select(t => t.Adapter).Distinct().ToList();
-            SKBitmap bitmap = RentPooledBitmap(width, height, owners, out byte[] buffer);
+            SKBitmap bitmap = RentPooledBitmap(width, height, out byte[] buffer);
             try
             {
                 MemoryMarshal.Cast<byte, uint>(buffer).Fill(0xFF000000u);
@@ -624,6 +682,15 @@ public static unsafe partial class DxgiDesktopCapturer
         {
             throw new ArgumentOutOfRangeException(patchWidth <= 0 ? nameof(patchWidth) : nameof(patchHeight),
                 "Pixel patch dimensions must be positive.");
+        }
+
+        if (left < 0 || top < 0 ||
+            (long)left + patchWidth > virtualBounds.Width ||
+            (long)top + patchHeight > virtualBounds.Height ||
+            (long)virtualBounds.X + left + patchWidth > int.MaxValue ||
+            (long)virtualBounds.Y + top + patchHeight > int.MaxValue)
+        {
+            throw new ArgumentOutOfRangeException(nameof(left), "Requested pixel patch is outside snapshot bounds.");
         }
 
         if (destBgra.Length < checked((long)patchWidth * patchHeight))
@@ -959,6 +1026,11 @@ public static unsafe partial class DxgiDesktopCapturer
         }
         if (index != _outputs.Count) return false;
 
+        return GdiMonitorInventoryMatches(rect, contributing);
+    }
+
+    private static bool GdiMonitorInventoryMatches(Rectangle rect, List<OutputSlot> contributing)
+    {
         var monitors = GdiMonitorInventory.Read();
         if (monitors == null) return false;
         var live = monitors.FindAll(m => m.Bounds.IntersectsWith(rect));
@@ -982,12 +1054,26 @@ public static unsafe partial class DxgiDesktopCapturer
         return true;
     }
 
-    private static bool FrozenLayoutMatchesLocked(Rectangle rect, List<OutputSlot> slots, int generation)
+    private static bool FrozenLayoutMatchesLocked(Rectangle rect, List<OutputSlot> slots, int generation,
+        bool allowStaleFactoryGdiFallback = false)
     {
         try
         {
-            return generation == Volatile.Read(ref _generation) && LiveLayoutMatchesLocked(rect, slots) &&
-                generation == Volatile.Read(ref _generation);
+            if (generation != Volatile.Read(ref _generation)) return false;
+            if (LiveLayoutMatchesLocked(rect, slots))
+            {
+                return generation == Volatile.Read(ref _generation);
+            }
+
+            // A GPU TDR or fullscreen exclusive transition can flip IDXGIFactory1.IsCurrent to false without
+            // moving or unplugging monitors. On failure recovery, verify unchanged monitor geometry via GDI
+            // so callers cleanly fall back to GDI instead of dropping the capture.
+            if (allowStaleFactoryGdiFallback && _factory != null && !_factory.IsCurrent)
+            {
+                return GdiMonitorInventoryMatches(rect, slots) && generation == Volatile.Read(ref _generation);
+            }
+
+            return false;
         }
         catch (Exception ex)
         {
@@ -996,21 +1082,19 @@ public static unsafe partial class DxgiDesktopCapturer
         }
     }
 
-    private static bool AcquireOutputsLocked(List<OutputSlot> slots, out bool acceptedOutput)
+    private static bool AcquireOutputsLocked(List<OutputSlot> slots, ref bool anyTileCopied)
     {
-        acceptedOutput = false;
         foreach (OutputSlot slot in slots)
         {
-            if (!AcquireSingleOutputLocked(slot))
+            if (!AcquireSingleOutputLocked(slot, ref anyTileCopied))
             {
                 return false;
             }
-            acceptedOutput = true;
         }
         return true;
     }
 
-    private static bool AcquireSingleOutputLocked(OutputSlot slot)
+    private static bool AcquireSingleOutputLocked(OutputSlot slot, ref bool anyTileCopied)
     {
         if (!slot.Adapter.EnsureDevice() ||
             (slot.Duplication == null && !TryCreateDuplicationLocked(slot))) return false;
@@ -1019,10 +1103,15 @@ public static unsafe partial class DxgiDesktopCapturer
         // A cold output gets one bounded wait for the first real present. A warm output never waits.
         foreach (uint timeout in (ReadOnlySpan<uint>)[0, 36])
         {
+            bool cursorBefore = TryQueryCursorMayBeOnOutput(slot.Bounds);
             var result = duplication.AcquireNextFrame(timeout, out OutduplFrameInfo info, out IDXGIResource resource);
             if (result.Code == DXGI_ERROR_WAIT_TIMEOUT)
             {
-                if (slot.HasInitialFrame) return true;
+                if (slot.HasInitialFrame)
+                {
+                    anyTileCopied = true;
+                    return true;
+                }
                 continue;
             }
             result.CheckError();
@@ -1030,21 +1119,42 @@ public static unsafe partial class DxgiDesktopCapturer
             {
                 using (resource)
                 {
-                    // A hidden separate pointer can mean that the driver baked it into the pixels.
-                    // Only cache a present when this frame positively identifies a separate visible pointer.
-                    bool separatePointer = info.LastMouseUpdateTime != 0 && info.PointerPosition.Visible;
-                    if (info.ProtectedContentMaskedOut ||
-                        ((info.LastPresentTime != 0 || info.LastMouseUpdateTime != 0) && !separatePointer))
+                    if (info.ProtectedContentMaskedOut)
                     {
                         slot.HasInitialFrame = false;
                         return false;
                     }
+
+                    // PointerPosition.Visible is per-output (FALSE on every monitor not holding the cursor) and
+                    // LastMouseUpdateTime is 0 whenever the cursor did not move since the last AcquireNextFrame.
+                    // Persist per-output pointer state across stationary frames and require a positively visible
+                    // separate pointer only when the OS cursor is visible on or near this output.
+                    if (info.LastMouseUpdateTime != 0)
+                    {
+                        slot.HasPointerState = true;
+                        slot.SeparatePointerVisible = info.PointerPosition.Visible;
+                    }
+
+                    bool cursorMayBeOnOutput = cursorBefore || TryQueryCursorMayBeOnOutput(slot.Bounds);
+                    if (cursorMayBeOnOutput &&
+                        (info.LastPresentTime != 0 || info.LastMouseUpdateTime != 0) &&
+                        (!slot.HasPointerState || !slot.SeparatePointerVisible))
+                    {
+                        slot.HasInitialFrame = false;
+                        return false;
+                    }
+
                     if (info.LastPresentTime != 0)
                     {
+                        anyTileCopied = true;
                         slot.HasInitialFrame = CopyDesktopResourceToCacheLocked(slot, resource);
                         return slot.HasInitialFrame;
                     }
-                    if (slot.HasInitialFrame) return true;
+                    if (slot.HasInitialFrame)
+                    {
+                        anyTileCopied = true;
+                        return true;
+                    }
                 }
             }
             finally
@@ -1124,6 +1234,8 @@ public static unsafe partial class DxgiDesktopCapturer
             ModeRotation rotation = slot.Duplication.Description.Rotation;
             if (rotation != slot.Rotation) return false;
             slot.HasInitialFrame = false;
+            slot.HasPointerState = false;
+            slot.SeparatePointerVisible = false;
             return true;
         }
     }
@@ -1134,7 +1246,7 @@ public static unsafe partial class DxgiDesktopCapturer
         int height = captureRect.Height;
         int stride = checked(width * 4);
 
-        SKBitmap bitmap = RentPooledBitmap(width, height, slots, out byte[] buffer);
+        SKBitmap bitmap = RentPooledBitmap(width, height, out byte[] buffer);
         try
         {
             MemoryMarshal.Cast<byte, uint>(buffer).Fill(0xFF000000u);
@@ -1393,10 +1505,7 @@ public static unsafe partial class DxgiDesktopCapturer
         }
     }
 
-    private static SKBitmap RentPooledBitmap(int width, int height, List<OutputSlot> slots, out byte[] buffer)
-        => RentPooledBitmap(width, height, slots.Select(slot => slot.Adapter).Distinct().ToArray(), out buffer);
-
-    private static SKBitmap RentPooledBitmap(int width, int height, IReadOnlyList<AdapterSession> adapters, out byte[] buffer)
+    private static SKBitmap RentPooledBitmap(int width, int height, out byte[] buffer)
     {
         int stride = checked(width * 4);
         int byteCount = checked(stride * height);
@@ -1415,9 +1524,7 @@ public static unsafe partial class DxgiDesktopCapturer
             }
         }
 
-        AdapterSession[] owners = adapters as AdapterSession[] ?? adapters.Distinct().ToArray();
         SKBitmap bitmap = new();
-        foreach (AdapterSession owner in owners) owner.Retain();
         IntPtr pixelPtr;
         fixed (byte* data = buffer) pixelPtr = (IntPtr)data;
         byte[] capturedBuffer = buffer;
@@ -1427,7 +1534,6 @@ public static unsafe partial class DxgiDesktopCapturer
         {
             if (Interlocked.Exchange(ref released, 1) == 0)
             {
-                foreach (AdapterSession owner in owners) owner.Release();
                 ReturnPooledBuffer(capturedBuffer, byteCount, epoch);
             }
         }
@@ -1674,6 +1780,8 @@ public static unsafe partial class DxgiDesktopCapturer
         public ID3D11Texture2D? LastFrameTexture { get; set; }
         public ID3D11Texture2D? StagingTexture { get; set; }
         public bool HasInitialFrame { get; set; }
+        public bool HasPointerState { get; set; }
+        public bool SeparatePointerVisible { get; set; }
 
         public bool Matches(OutputDescription desc) =>
             desc.AttachedToDesktop && desc.Rotation == Rotation &&
@@ -1713,6 +1821,8 @@ public static unsafe partial class DxgiDesktopCapturer
             Duplication?.Dispose();
             Duplication = null;
             HasInitialFrame = false;
+            HasPointerState = false;
+            SeparatePointerVisible = false;
         }
 
         public void ReleaseTransient()

@@ -103,12 +103,20 @@ public class SKCanvasControl : Control, IDisposable
 
         lock (_lock)
         {
-            _bitmap?.Dispose();
-            _bitmap = null;
-            oldDirect = _direct;
-            _direct = null;
-            oldSurface = _directSurface;
-            _directSurface = surface;
+            if (ReferenceEquals(_directSurface, surface))
+            {
+                oldDirect = null;
+                oldSurface = null;
+            }
+            else
+            {
+                _bitmap?.Dispose();
+                _bitmap = null;
+                oldDirect = _direct;
+                _direct = null;
+                oldSurface = _directSurface;
+                _directSurface = surface;
+            }
         }
 
         RetireDirectSource(oldDirect);
@@ -629,7 +637,7 @@ public class SKCanvasControl : Control, IDisposable
 
     private sealed class RetireSurfaceDrawOperation(PendingSurfaceRetirement retirement) : ICustomDrawOperation
     {
-        public Rect Bounds => new(0, 0, 1, 1);
+        public Rect Bounds => new(0, 0, Math.Max(1, retirement.Surface.Width), Math.Max(1, retirement.Surface.Height));
 
         public bool HitTest(Point p) => false;
 

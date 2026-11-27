@@ -111,13 +111,13 @@ namespace ShareX.ScreenCaptureLib
                         }
                         IntPtr desktop = NativeMethods.GetDesktopWindow();
                         FlushCaptureBackground();
-                        whiteBackground = CaptureRectangleGDI(desktop, rect, false);
+                        whiteBackground = CaptureRectangleNative(desktop, rect, captureCursor: false, allowDxgi: false);
                         window.SetBackground(Color.Black, rect);
                         FlushCaptureBackground();
-                        blackBackground = CaptureRectangleGDI(desktop, rect, false);
+                        blackBackground = CaptureRectangleNative(desktop, rect, captureCursor: false, allowDxgi: false);
                         window.SetBackground(Color.White, rect);
                         FlushCaptureBackground();
-                        whiteBackground2 = CaptureRectangleGDI(desktop, rect, false);
+                        whiteBackground2 = CaptureRectangleNative(desktop, rect, captureCursor: false, allowDxgi: false);
                     }
 
                     Bitmap transparentImage;

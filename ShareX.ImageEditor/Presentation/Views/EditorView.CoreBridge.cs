@@ -71,7 +71,7 @@ namespace ShareX.ImageEditor.Presentation.Views
 
             if (spotlights.Count > 0)
             {
-                EnsureCpuWorkspaceImage();
+                EnsureWorkspaceReadyForEdit();
             }
 
             int canvasWidth = Math.Max(1, (int)Math.Ceiling(_editorCore.CanvasSize.Width));
@@ -126,7 +126,7 @@ namespace ShareX.ImageEditor.Presentation.Views
 
         public SkiaSharp.SKBitmap? GetSnapshot()
         {
-            EnsureCpuWorkspaceImage();
+            EnsureWorkspaceReadyForEdit();
             if (_editorCore.SourceImage == null) return null;
 
             var previewFrame = this.FindControl<Border>("PreviewFrame");

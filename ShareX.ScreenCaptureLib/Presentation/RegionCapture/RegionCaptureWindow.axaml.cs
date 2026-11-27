@@ -295,18 +295,23 @@ public partial class RegionCaptureWindow : Window
 
     protected override void OnClosing(WindowClosingEventArgs e)
     {
-        if (!_allowNativeClose && _gpuSurfaceSource is { HasActiveGpuBindings: true })
+        if (!_allowNativeClose)
         {
-            e.Cancel = true;
-            if (!_closing)
+            DxgiAngleSurfaceSource? gpuSource = _gpuSurfaceSource;
+            gpuSource?.BeginRetirement();
+            if (gpuSource is { HasActiveGpuBindings: true })
             {
-                CancelCapture();
+                e.Cancel = true;
+                if (!_closing)
+                {
+                    CancelCapture();
+                }
+                else
+                {
+                    BeginRetireAndClose();
+                }
+                return;
             }
-            else
-            {
-                BeginRetireAndClose();
-            }
-            return;
         }
 
         base.OnClosing(e);
@@ -316,6 +321,7 @@ public partial class RegionCaptureWindow : Window
     {
         if (_disposed) return;
         _closing = true;
+        _pendingResult?.Image.Dispose();
         _pendingResult = null;
         _retryRequested = false;
         _preserveRequestResourcesForRetry = false;
@@ -403,11 +409,11 @@ public partial class RegionCaptureWindow : Window
             DxgiAngleSurfaceSource? gpuSource = Interlocked.Exchange(ref _gpuSurfaceSource, null);
             if (gpuSource != null)
             {
+                gpuSource.Dispose();
                 if (gpuSource.HasEverBoundPreviewTiles)
                 {
                     _requiresReplacementGpuPreviewForRetry = true;
                 }
-                gpuSource.Dispose();
             }
             if (!_preserveRequestResourcesForRetry)
             {
@@ -432,16 +438,18 @@ public partial class RegionCaptureWindow : Window
                 _request?.Diagnostics?.PublishOnce();
             }
 
+            AvaloniaRegionCaptureResult? result = _pendingResult;
+            _pendingResult = null;
+
             if (closeException != null)
             {
+                result?.Image.Dispose();
                 _completionSource.TrySetException(closeException);
             }
-            else
+            else if (!_completionSource.TrySetResult(result))
             {
-                _completionSource.TrySetResult(_pendingResult);
+                result?.Image.Dispose();
             }
-
-            _pendingResult = null;
         }
     }
 
@@ -471,7 +479,7 @@ public partial class RegionCaptureWindow : Window
 
     private void TryAcquireCursorClip()
     {
-        if (!_clipCursorEnabled || _windowDeactivated || !IsGeometryInputAllowed || !OperatingSystem.IsWindows())
+        if (!_clipCursorEnabled || _windowDeactivated || !IsActive || !IsGeometryInputAllowed || !OperatingSystem.IsWindows())
         {
             return;
         }
@@ -3164,7 +3172,12 @@ public partial class RegionCaptureWindow : Window
     {
         if (_disposed) return;
 
-        if (_gpuSurfaceSource is not { HasActiveGpuBindings: true })
+        // Mark retiring BEFORE checking HasActiveGpuBindings so a concurrent Frame-1 Render() cannot
+        // begin binding ANGLE textures after we commit to the synchronous Close() path.
+        DxgiAngleSurfaceSource? gpuSource = _gpuSurfaceSource;
+        gpuSource?.BeginRetirement();
+
+        if (gpuSource is not { HasActiveGpuBindings: true })
         {
             _allowNativeClose = true;
             Close();
@@ -3193,11 +3206,11 @@ public partial class RegionCaptureWindow : Window
             DxgiAngleSurfaceSource? gpuSource = Interlocked.Exchange(ref _gpuSurfaceSource, null);
             if (gpuSource != null)
             {
+                gpuSource.Dispose();
                 if (gpuSource.HasEverBoundPreviewTiles)
                 {
                     _requiresReplacementGpuPreviewForRetry = true;
                 }
-                gpuSource.Dispose();
             }
             if (!_preserveRequestResourcesForRetry)
             {

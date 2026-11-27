@@ -238,13 +238,22 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
             _ = RequestCopyToClipboardAsync();
         }
 
-        public Func<Task<bool>>? WorkspaceCopyImageAsync { get; set; }
+        private Func<Task<bool>>? _workspaceCopyImageAsync;
+        public Func<Task<bool>>? WorkspaceCopyImageAsync
+        {
+            get => _workspaceCopyImageAsync;
+            set
+            {
+                _workspaceCopyImageAsync = value;
+                CopyCommand.NotifyCanExecuteChanged();
+            }
+        }
 
         public Task RequestCopyToClipboardAsync() => TryCopyToClipboardAsync();
 
         private async Task<bool> TryCopyToClipboardAsync()
         {
-            if (WorkspaceCopyImageAsync is { } copy) return await copy();
+            if (_workspaceCopyImageAsync is { } copy) return await copy();
 
             await InvokeRequestedHandlersAsync(_copyRequested);
             return true;
@@ -289,7 +298,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
             remove { _copyRequested -= value; CopyCommand.NotifyCanExecuteChanged(); }
         }
         public bool HasHostCopyHandler { get; set; }
-        public bool CanCopy() => _copyRequested != null && HasPreviewImage;
+        public bool CanCopy() => (_copyRequested != null || _workspaceCopyImageAsync != null) && HasPreviewImage;
 
         private Func<Task<string?>>? _saveRequested;
         public event Func<Task<string?>>? SaveRequested

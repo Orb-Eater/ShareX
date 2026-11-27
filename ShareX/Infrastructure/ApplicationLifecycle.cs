@@ -88,6 +88,9 @@ internal static class ApplicationLifecycle
         }
 
         DebugHelper.WriteLine("ShareX closing.");
+        StartupWarmupCoordinator.Cancel();
+        IdleMemoryCoordinator.Shutdown();
+        ShareX.ScreenCaptureLib.Presentation.RegionCapture.RegionCaptureIntegration.Shutdown();
         ApplicationState.WatchFolderManager?.Dispose();
         ApplicationState.WatchFolderManager = null;
         SettingManager.HistoryClose();

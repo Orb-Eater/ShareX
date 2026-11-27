@@ -97,6 +97,7 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
     private List<TileBinding>? _bindings;
     private List<DxgiPreviewResource>? _replacementPreviewResources;
     private List<DxgiPreviewResource>? _pendingReplacementResources;
+    private List<Task>? _pendingCrossContextTeardowns;
     private bool _reimportInFlight;
     private bool _reimportFailed;
     private GRContext? _boundGrContext;
@@ -180,17 +181,30 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
                 _retired = true;
                 return true;
             }
+        }
 
-            ISkiaSharpApiLeaseFeature? feature = context.TryGetFeature<ISkiaSharpApiLeaseFeature>();
-            if (feature == null)
-            {
-                return false;
-            }
+        ISkiaSharpApiLeaseFeature? feature = context.TryGetFeature<ISkiaSharpApiLeaseFeature>();
+        if (feature == null)
+        {
+            return false;
+        }
 
-            using ISkiaSharpApiLease lease = feature.Lease();
-            if (lease.GrContext == null)
+        // Acquire the Skia/ANGLE lease before _sync to match Render()'s lock ordering.
+        using ISkiaSharpApiLease lease = feature.Lease();
+        if (lease.GrContext == null)
+        {
+            return false;
+        }
+
+        lock (_sync)
+        {
+            _retiring = true;
+            if (_bindings == null || _bindings.Count == 0)
             {
-                return false;
+                DisposePendingReplacementResourcesLocked();
+                DisposeFallbacksLocked();
+                _retired = true;
+                return true;
             }
 
             if (TryTeardownBindingsOnCurrentLeaseLocked(lease, _bindings, _boundGrContext, _boundEglDisplay,
@@ -214,28 +228,97 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         }
     }
 
+    private readonly record struct DetachedBindings(
+        List<TileBinding> Bindings,
+        GRContext? OwnerGrContext,
+        EglDisplay? OwnerDisplay,
+        EglContext? OwnerContext,
+        IntPtr OwnerContextHandle,
+        DisplayInteropCache? DisplayCache,
+        List<DxgiPreviewResource>? ReplacementResources);
+
+    private readonly record struct DeferredCrossContextTeardown(
+        DetachedBindings Bindings,
+        TaskCompletionSource Completion);
+
+    private DetachedBindings? DetachActiveBindingsLocked()
+    {
+        if (_bindings == null || _bindings.Count == 0)
+        {
+            _bindings = null;
+            _replacementPreviewResources = null;
+            _boundGrContext = null;
+            _boundEglDisplay = null;
+            _boundEglContext = null;
+            _boundEglContextHandle = IntPtr.Zero;
+            _boundDisplayCache = null;
+            return null;
+        }
+
+        DetachedBindings detached = new(
+            _bindings,
+            _boundGrContext,
+            _boundEglDisplay,
+            _boundEglContext,
+            _boundEglContextHandle,
+            _boundDisplayCache,
+            _replacementPreviewResources);
+
+        _bindings = null;
+        _replacementPreviewResources = null;
+        _boundGrContext = null;
+        _boundEglDisplay = null;
+        _boundEglContext = null;
+        _boundEglContextHandle = IntPtr.Zero;
+        _boundDisplayCache = null;
+        return detached;
+    }
+
     public void Dispose()
     {
+        DetachedBindings? detached;
+        List<DxgiPreviewResource>? pendingReplacements;
+        Task[]? pendingTeardowns;
+        SKImage? fallbackImage;
+        SKBitmap? fallbackBitmap;
+        Bitmap? nonSkiaFallback;
+
+        // Detach all owned state under _sync and release _sync BEFORE calling ownerContext.EnsureCurrent()
+        // (which acquires EglDisplay's lock). Render() / RetireOnRenderThread() run under EglDisplay's lock
+        // and then acquire _sync; releasing _sync first prevents an AB-BA deadlock with the render thread.
         lock (_sync)
         {
             _retiring = true;
-            DisposePendingReplacementResourcesLocked();
-            if (_bindings != null && _bindings.Count > 0)
-            {
-                TeardownBindingsOnOwnerOrLostContextLocked(_bindings, _boundGrContext, _boundEglDisplay,
-                    _boundEglContext, _boundDisplayCache, _replacementPreviewResources);
-                _bindings = null;
-                _replacementPreviewResources = null;
-                _boundGrContext = null;
-                _boundEglDisplay = null;
-                _boundEglContext = null;
-                _boundEglContextHandle = IntPtr.Zero;
-                _boundDisplayCache = null;
-            }
-
-            DisposeFallbacksLocked();
             _retired = true;
+            detached = DetachActiveBindingsLocked();
+            pendingReplacements = _pendingReplacementResources;
+            _pendingReplacementResources = null;
+            pendingTeardowns = _pendingCrossContextTeardowns is { Count: > 0 }
+                ? _pendingCrossContextTeardowns.ToArray()
+                : null;
+            fallbackImage = _softwareFallbackImage;
+            _softwareFallbackImage = null;
+            fallbackBitmap = _softwareFallbackBitmap;
+            _softwareFallbackBitmap = null;
+            nonSkiaFallback = _nonSkiaFallbackBitmap;
+            _nonSkiaFallbackBitmap = null;
         }
+
+        DisposePreviewResources(pendingReplacements);
+        if (detached is { } active)
+        {
+            TeardownBindingsOnOwnerOrLostContext(active.Bindings, active.OwnerGrContext, active.OwnerDisplay,
+                active.OwnerContext, active.DisplayCache, active.ReplacementResources);
+        }
+
+        if (pendingTeardowns != null)
+        {
+            try { Task.WhenAll(pendingTeardowns).Wait(1000); } catch { }
+        }
+
+        fallbackImage?.Dispose();
+        fallbackBitmap?.Dispose();
+        nonSkiaFallback?.Dispose();
     }
 
     public void Render(ImmediateDrawingContext context, BitmapInterpolationMode interpolationMode,
@@ -250,79 +333,127 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
             return;
         }
 
-        using ISkiaSharpApiLease lease = feature.Lease();
+        DeferredCrossContextTeardown? deferredCrossContextTeardown = null;
 
-        lock (_sync)
+        try
         {
-            if (_retiring || _retired) return;
-
-            SKSamplingOptions sampling = interpolationMode == BitmapInterpolationMode.HighQuality
-                ? new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear)
-                : interpolationMode.ToSKSamplingOptions();
-
-            using SKPaint paint = new()
+            using ISkiaSharpApiLease lease = feature.Lease();
+            lock (_sync)
             {
-                Color = new SKColor(255, 255, 255, (byte)(255 * lease.CurrentOpacity)),
-                BlendMode = blendingMode.ToSKBlendMode(),
-                IsAntialias = edgeMode != EdgeMode.Aliased
-            };
+                if (_retiring || _retired) return;
 
-            if (lease.GrContext != null && !lease.GrContext.IsAbandoned && OperatingSystem.IsWindows())
-            {
-                if (_bindings != null && !IsCurrentLeaseCompatibleWithOwnerLocked(lease))
+                SKSamplingOptions sampling = interpolationMode == BitmapInterpolationMode.HighQuality
+                    ? new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear)
+                    : interpolationMode.ToSKSamplingOptions();
+
+                using SKPaint paint = new()
                 {
-                    StartAsyncContextReplacementLocked();
-                }
-                else if (_bindings == null && _pendingReplacementResources != null)
+                    Color = new SKColor(255, 255, 255, (byte)(255 * lease.CurrentOpacity)),
+                    BlendMode = blendingMode.ToSKBlendMode(),
+                    IsAntialias = edgeMode != EdgeMode.Aliased
+                };
+
+                if (lease.GrContext != null && !lease.GrContext.IsAbandoned && OperatingSystem.IsWindows())
                 {
-                    List<DxgiPreviewResource> readyReplacement = _pendingReplacementResources;
-                    _pendingReplacementResources = null;
-                    bool recordInitialImport = !_initialImportRecorded && _diagnostics != null;
-                    long importStart = recordInitialImport ? Stopwatch.GetTimestamp() : 0;
-                    List<TileBinding>? rebound = TryBindTilesOnAngleLocked(lease, _snapshot, readyReplacement);
-                    if (recordInitialImport)
+                    if (_bindings != null && !IsCurrentLeaseCompatibleWithOwnerLocked(lease))
                     {
+                        deferredCrossContextTeardown = StartAsyncContextReplacementLocked(lease);
+                    }
+                    else if (_bindings == null && _pendingReplacementResources != null)
+                    {
+                        List<DxgiPreviewResource> readyReplacement = _pendingReplacementResources;
+                        _pendingReplacementResources = null;
+                        bool recordInitialImport = !_initialImportRecorded && _diagnostics != null;
+                        long importStart = recordInitialImport ? Stopwatch.GetTimestamp() : 0;
+                        List<TileBinding>? rebound = TryBindTilesOnAngleLocked(lease, _snapshot, readyReplacement);
+                        if (recordInitialImport)
+                        {
+                            _initialImportRecorded = true;
+                            _diagnostics!.RecordAngleImport(importStart, Stopwatch.GetTimestamp(), rebound != null);
+                        }
+                        if (rebound != null)
+                        {
+                            _bindings = rebound;
+                            _replacementPreviewResources = readyReplacement;
+                            Interlocked.Increment(ref _contextReplacementReimportCount);
+                        }
+                        else
+                        {
+                            DisposePreviewResources(readyReplacement);
+                            _reimportFailed = true;
+                        }
+                    }
+                    else if (!_bindingAttempted)
+                    {
+                        _bindingAttempted = true;
                         _initialImportRecorded = true;
-                        _diagnostics!.RecordAngleImport(importStart, Stopwatch.GetTimestamp(), rebound != null);
+                        long importStart = _diagnostics != null ? Stopwatch.GetTimestamp() : 0;
+                        _bindings = TryBindTilesOnAngleLocked(lease, _snapshot, replacementResources: null);
+                        if (_diagnostics != null)
+                        {
+                            _diagnostics.RecordAngleImport(importStart, Stopwatch.GetTimestamp(), _bindings != null);
+                        }
                     }
-                    if (rebound != null)
+
+                    if (_bindings != null)
                     {
-                        _bindings = rebound;
-                        _replacementPreviewResources = readyReplacement;
-                        Interlocked.Increment(ref _contextReplacementReimportCount);
-                    }
-                    else
-                    {
-                        DisposePreviewResources(readyReplacement);
-                        _reimportFailed = true;
-                    }
-                }
-                else if (!_bindingAttempted)
-                {
-                    _bindingAttempted = true;
-                    _initialImportRecorded = true;
-                    long importStart = _diagnostics != null ? Stopwatch.GetTimestamp() : 0;
-                    _bindings = TryBindTilesOnAngleLocked(lease, _snapshot, replacementResources: null);
-                    if (_diagnostics != null)
-                    {
-                        _diagnostics.RecordAngleImport(importStart, Stopwatch.GetTimestamp(), _bindings != null);
+                        DrawBoundTilesLocked(lease, sampling, paint, blendingMode);
+                        _lastRenderBackend = "ANGLE-D3D11";
+                        if (!_firstRenderRecorded && _diagnostics != null)
+                        {
+                            _firstRenderRecorded = true;
+                            _diagnostics.RecordFirstRender(renderStart, Stopwatch.GetTimestamp(), _lastRenderBackend);
+                        }
+                        return;
                     }
                 }
 
-                if (_bindings != null)
-                {
-                    DrawBoundTilesLocked(lease, sampling, paint, blendingMode);
-                    _lastRenderBackend = "ANGLE-D3D11";
-                    if (!_firstRenderRecorded && _diagnostics != null)
-                    {
-                        _firstRenderRecorded = true;
-                        _diagnostics.RecordFirstRender(renderStart, Stopwatch.GetTimestamp(), _lastRenderBackend);
-                    }
-                    return;
-                }
+                RenderSkiaCpuFallbackLocked(lease, sampling, paint, renderStart);
             }
+        }
+        finally
+        {
+            if (deferredCrossContextTeardown is { } crossContext)
+            {
+                ScheduleDeferredCrossContextTeardown(crossContext);
+            }
+        }
+    }
 
-            RenderSkiaCpuFallbackLocked(lease, sampling, paint, renderStart);
+    private void ScheduleDeferredCrossContextTeardown(DeferredCrossContextTeardown deferred)
+    {
+        try
+        {
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    DetachedBindings active = deferred.Bindings;
+                    TeardownBindingsOnOwnerOrLostContext(
+                        active.Bindings,
+                        active.OwnerGrContext,
+                        active.OwnerDisplay,
+                        active.OwnerContext,
+                        active.DisplayCache,
+                        active.ReplacementResources);
+                }
+                finally
+                {
+                    lock (_sync)
+                    {
+                        _pendingCrossContextTeardowns?.Remove(deferred.Completion.Task);
+                    }
+                    deferred.Completion.TrySetResult();
+                }
+            });
+        }
+        catch
+        {
+            lock (_sync)
+            {
+                _pendingCrossContextTeardowns?.Remove(deferred.Completion.Task);
+            }
+            deferred.Completion.TrySetResult();
         }
     }
 
@@ -415,24 +546,39 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         }
     }
 
-    private void StartAsyncContextReplacementLocked()
+    private DeferredCrossContextTeardown? StartAsyncContextReplacementLocked(ISkiaSharpApiLease lease)
     {
-        if (_bindings != null)
+        DeferredCrossContextTeardown? deferred = null;
+        if (DetachActiveBindingsLocked() is { } old)
         {
-            TeardownBindingsOnOwnerOrLostContextLocked(_bindings, _boundGrContext, _boundEglDisplay,
-                _boundEglContext, _boundDisplayCache, _replacementPreviewResources);
-            _bindings = null;
-            _replacementPreviewResources = null;
-            _boundGrContext = null;
-            _boundEglDisplay = null;
-            _boundEglContext = null;
-            _boundEglContextHandle = IntPtr.Zero;
-            _boundDisplayCache = null;
+            bool ownerLost = old.OwnerGrContext == null || old.OwnerGrContext.IsAbandoned ||
+                old.OwnerDisplay == null || old.OwnerDisplay.IsLost ||
+                old.OwnerContext == null || old.OwnerContext.IsLost ||
+                old.DisplayCache == null;
+
+            if (ownerLost)
+            {
+                AbandonBindingsLocked(old.Bindings);
+                ReleaseNativeOwners(old.Bindings, old.ReplacementResources);
+            }
+            else if (TryTeardownBindingsOnSameEglContext(lease, old))
+            {
+                ReleaseNativeOwners(old.Bindings, old.ReplacementResources);
+            }
+            else
+            {
+                // A distinct live EglContext (even a shared one) must not have old.OwnerGrContext flushed
+                // while another context is current, nor be made current while holding _sync and an active
+                // ISkiaSharpApiLease; track and defer its teardown until both _sync and the lease are released.
+                TaskCompletionSource completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                (_pendingCrossContextTeardowns ??= []).Add(completion.Task);
+                deferred = new DeferredCrossContextTeardown(old, completion);
+            }
         }
 
         if (_reimportInFlight || _reimportFailed || _retiring || _retired)
         {
-            return;
+            return deferred;
         }
 
         // EGL 1.5 §3.6.2 leaves previously bound pbuffer contents undefined after release. Populate fresh preview
@@ -475,6 +621,92 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
 
             try { invalidate?.Invoke(); } catch { }
         });
+
+        return deferred;
+    }
+
+    private static bool TryTeardownBindingsOnSameEglContext(ISkiaSharpApiLease lease, DetachedBindings old)
+    {
+        bool sameExactContext = false;
+        try
+        {
+            using ISkiaSharpPlatformGraphicsApiLease? probe = lease.TryLeasePlatformGraphicsApi();
+            if (probe?.Context is EglContext egl && !egl.IsLost && !egl.Display.IsLost &&
+                ReferenceEquals(egl.Display, old.OwnerDisplay) &&
+                egl.Context != IntPtr.Zero && egl.Context == old.OwnerContextHandle)
+            {
+                sameExactContext = true;
+            }
+        }
+        catch
+        {
+            return false;
+        }
+
+        if (!sameExactContext)
+        {
+            return false;
+        }
+
+        try
+        {
+            if (old.OwnerGrContext != null && !old.OwnerGrContext.IsAbandoned)
+            {
+                try
+                {
+                    old.OwnerGrContext.ResetContext();
+                    old.OwnerGrContext.Flush(submit: true, synchronous: true);
+                }
+                catch { }
+            }
+
+            foreach (TileBinding b in old.Bindings)
+            {
+                b.Image?.Dispose();
+                b.Image = null;
+                b.BackendTexture?.Dispose();
+                b.BackendTexture = null;
+            }
+
+            bool destroyed = false;
+            try
+            {
+                using ISkiaSharpPlatformGraphicsApiLease? api = lease.TryLeasePlatformGraphicsApi();
+                if (api?.Context is EglContext egl && !egl.IsLost && !egl.Display.IsLost &&
+                    ReferenceEquals(egl.Display, old.OwnerDisplay) &&
+                    egl.Context == old.OwnerContextHandle &&
+                    old.DisplayCache != null)
+                {
+                    egl.GlInterface.Finish();
+                    DestroyEglAndGlObjects(egl, old.DisplayCache, old.Bindings);
+                    destroyed = true;
+                }
+            }
+            catch
+            {
+            }
+
+            if (!destroyed)
+            {
+                AbandonBindingsLocked(old.Bindings);
+            }
+        }
+        finally
+        {
+            if (old.OwnerGrContext != null && !old.OwnerGrContext.IsAbandoned)
+            {
+                try { old.OwnerGrContext.ResetContext(GRGlBackendState.TextureBinding); } catch { }
+            }
+
+            if (lease.GrContext != null && !lease.GrContext.IsAbandoned &&
+                !ReferenceEquals(lease.GrContext, old.OwnerGrContext))
+            {
+                // Flushing old.OwnerGrContext on the shared EGL context may have modified arbitrary GL state.
+                try { lease.GrContext.ResetContext(); } catch { }
+            }
+        }
+
+        return true;
     }
 
     private void DisposePendingReplacementResourcesLocked()
@@ -807,10 +1039,11 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         {
         }
 
-        // Platform API lease is now closed before any EnsureCurrent() fallback on the owner context.
-        if (!destroyedOnCurrentLease && ownerContext != null && displayCache != null)
+        // Never call ownerContext.EnsureCurrent() while holding _sync and an active ISkiaSharpApiLease;
+        // if the current lease could not destroy the partial bindings, abandon them safely.
+        if (!destroyedOnCurrentLease)
         {
-            DestroyOrAbandonOnOwnerContext(lease.GrContext, ownerContext, displayCache, bindings);
+            AbandonBindingsLocked(bindings);
         }
 
         try { lease.GrContext?.ResetContext(GRGlBackendState.TextureBinding); } catch { }
@@ -899,7 +1132,7 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         return true;
     }
 
-    private static void TeardownBindingsOnOwnerOrLostContextLocked(
+    private static void TeardownBindingsOnOwnerOrLostContext(
         List<TileBinding> bindings,
         GRContext? ownerGrContext,
         EglDisplay? ownerDisplay,

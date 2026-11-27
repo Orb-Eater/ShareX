@@ -306,12 +306,13 @@ namespace ShareX
         private void ThreadDoWork()
         {
             CreateTaskReferenceHelper();
+            bool previewHandedOff = false;
 
             try
             {
                 StopRequested = !DoThreadJob();
 
-                OnImageReady();
+                previewHandedOff = OnImageReady();
 
                 if (!StopRequested)
                 {
@@ -327,6 +328,11 @@ namespace ShareX
             }
             finally
             {
+                if (!previewHandedOff)
+                {
+                    SavedPreview = default;
+                }
+
                 KeepImage = Image != null && Info.TaskSettings.GeneralSettings.ShowToastNotificationAfterTaskCompleted;
 
                 Dispose();
@@ -1159,9 +1165,10 @@ namespace ShareX
             }
         }
 
-        private void OnImageReady()
+        private bool OnImageReady()
         {
-            if (ImageReady != null)
+            var handler = ImageReady;
+            if (handler != null)
             {
                 Bitmap image = null;
 
@@ -1174,11 +1181,15 @@ namespace ShareX
                 {
                     using (image)
                     {
-                        try { ImageReady(this, image); }
+                        try { handler(this, image); }
                         finally { SavedPreview = default; }
                     }
                 });
+                return true;
             }
+
+            SavedPreview = default;
+            return false;
         }
 
         private void OnUploadStarted()
@@ -1225,6 +1236,7 @@ namespace ShareX
                 Info.Status = Strings.UploadTask_OnUploadCompleted_Done;
             }
 
+            SavedPreview = default;
             TaskCompleted?.Invoke(this);
 
             Dispose();

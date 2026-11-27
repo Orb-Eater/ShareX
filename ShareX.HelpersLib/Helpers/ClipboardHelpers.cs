@@ -70,10 +70,44 @@ namespace ShareX.HelpersLib
 
         public static bool CopyImage(Image img, string fileName, out ArraySegment<byte> png)
         {
+            if (img == null) { png = default; return false; }
             try
             {
-                png = DesktopServices.Run(() => CopyImageAsync(img, fileName));
-                return png.Count != 0;
+                if (!OperatingSystem.IsWindows())
+                {
+                    png = DesktopServices.Run(() => CopyImageAsync(img, fileName));
+                    return png.Count != 0;
+                }
+
+                // Never pump a nested DispatcherFrame while background threads read raw pixels from img:
+                // UI-thread callers can be re-entered and dispose img mid-encode, and background worker threads
+                // can encode directly without hopping onto or pumping the UI dispatcher.
+                AvaloniaBootstrapper.EnsureInitialized();
+                if (Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
+                {
+                    var owner = DesktopServices.GetServiceWindow();
+                    IntPtr window = owner.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+                    WindowsClipboard.Intent intent = WindowsClipboard.Register(window);
+                    using PreparedClipboardImage image = PrepareImageHandles(img, fileName);
+                    bool copied = owner.TryGetPlatformHandle()?.Handle == window && WindowsClipboard.Commit(window, intent, image);
+                    png = copied ? image.Png : default;
+                    return copied;
+                }
+                else
+                {
+                    (Avalonia.Controls.Window owner, IntPtr window, WindowsClipboard.Intent intent) =
+                        Avalonia.Threading.Dispatcher.UIThread.Invoke(() =>
+                        {
+                            var serviceWindow = DesktopServices.GetServiceWindow();
+                            IntPtr handle = serviceWindow.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+                            return (serviceWindow, handle, WindowsClipboard.Register(handle));
+                        });
+                    using PreparedClipboardImage image = PrepareImageHandles(img, fileName);
+                    bool copied = Avalonia.Threading.Dispatcher.UIThread.Invoke(() =>
+                        owner.TryGetPlatformHandle()?.Handle == window && WindowsClipboard.Commit(window, intent, image));
+                    png = copied ? image.Png : default;
+                    return copied;
+                }
             }
             catch (Exception e) { DebugHelper.WriteException(e, "Clipboard copy image failed."); png = default; return false; }
         }
@@ -93,7 +127,7 @@ namespace ShareX.HelpersLib
                 }
 
                 Avalonia.Threading.Dispatcher.UIThread.VerifyAccess();
-                var owner = DesktopServices.GetWindow();
+                var owner = DesktopServices.GetServiceWindow();
                 IntPtr window = owner.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
                 WindowsClipboard.Intent intent = WindowsClipboard.Register(window);
                 using PreparedClipboardImage image = await Task.Run(() => PrepareImageHandles(img, fileName));

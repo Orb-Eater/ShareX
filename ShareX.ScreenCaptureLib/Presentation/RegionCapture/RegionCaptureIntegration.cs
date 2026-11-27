@@ -59,15 +59,31 @@ public static class RegionCaptureIntegration
 
     private static void BeginInFlightCapture()
     {
-        Interlocked.Increment(ref _inFlightCaptureCount);
-        CaptureStarted?.Invoke();
+        if (Interlocked.Increment(ref _inFlightCaptureCount) == 1)
+        {
+            try
+            {
+                CaptureStarted?.Invoke();
+            }
+            catch (Exception ex)
+            {
+                DebugHelper.WriteException(ex, "CaptureStarted subscriber failed.");
+            }
+        }
     }
 
     private static void EndInFlightCapture()
     {
         if (Interlocked.Decrement(ref _inFlightCaptureCount) == 0)
         {
-            CaptureEnded?.Invoke();
+            try
+            {
+                CaptureEnded?.Invoke();
+            }
+            catch (Exception ex)
+            {
+                DebugHelper.WriteException(ex, "CaptureEnded subscriber failed.");
+            }
         }
     }
 
@@ -194,9 +210,11 @@ public static class RegionCaptureIntegration
             return null;
         }
 
-        BeginInFlightCapture();
+        bool inFlightStarted = false;
         try
         {
+            BeginInFlightCapture();
+            inFlightStarted = true;
             RegionCaptureSessionDiagnostics? diagnostics = RegionCaptureDiagnostics.StartIfEnabled();
             diagnostics?.RecordAcquisitionStart();
 
@@ -224,7 +242,7 @@ public static class RegionCaptureIntegration
         }
         finally
         {
-            EndInFlightCapture();
+            if (inFlightStarted) EndInFlightCapture();
         }
     }
 
@@ -480,11 +498,13 @@ public static class RegionCaptureIntegration
         TaskCompletionSource<AvaloniaRegionCaptureResult?> completion =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        BeginInFlightCapture();
-        request.Diagnostics?.RecordDispatchPosted();
-
+        bool inFlightStarted = false;
         try
         {
+            BeginInFlightCapture();
+            inFlightStarted = true;
+            request.Diagnostics?.RecordDispatchPosted();
+
             Dispatcher.UIThread.Post(async () =>
         {
             const int MaxAttempts = 2; // Initial attempt + at most one freshly anchored retry on post-show geometry mismatch.
@@ -515,10 +535,11 @@ public static class RegionCaptureIntegration
                     }
 
                     bool canRetry = attempt == 0;
-                    if (attempt == 0)
+                    if (attempt > 0)
                     {
-                        request.Diagnostics?.RecordWindowCtorStart();
+                        request.Diagnostics?.ResetForRetry();
                     }
+                    request.Diagnostics?.RecordWindowCtorStart();
 
                     window = new RegionCaptureWindow(request, canRetryGeometryMismatch: canRetry, retryGpuReplacements);
                     retryGpuReplacements = null;
@@ -636,7 +657,7 @@ public static class RegionCaptureIntegration
         }
         catch
         {
-            EndInFlightCapture();
+            if (inFlightStarted) EndInFlightCapture();
             request.DisposeOwnedResources();
             throw;
         }
@@ -705,17 +726,31 @@ public static class RegionCaptureIntegration
     public static Task<Rectangle?> SelectTransparentRegionAsync(Rectangle screenBounds, bool lockCursorToWindow)
     {
         NotifyUserCaptureStarted();
+        if (Volatile.Read(ref _shutdown) != 0)
+        {
+            return Task.FromResult<Rectangle?>(null);
+        }
+
         AvaloniaBootstrapper.EnsureInitialized();
 
         TaskCompletionSource<Rectangle?> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        BeginInFlightCapture();
+        bool inFlightStarted = false;
 
         try
         {
+            BeginInFlightCapture();
+            inFlightStarted = true;
+
             Dispatcher.UIThread.Post(async () =>
             {
                 try
                 {
+                    if (Volatile.Read(ref _shutdown) != 0)
+                    {
+                        completion.TrySetResult(null);
+                        return;
+                    }
+
                     RegionCaptureTransparentWindow window = new(screenBounds, lockCursorToWindow);
                     Rectangle? selection = await window.SelectAsync();
 
@@ -738,7 +773,7 @@ public static class RegionCaptureIntegration
         }
         catch
         {
-            EndInFlightCapture();
+            if (inFlightStarted) EndInFlightCapture();
             throw;
         }
 

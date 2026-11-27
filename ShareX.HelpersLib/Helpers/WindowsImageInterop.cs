@@ -88,10 +88,16 @@ public static class WindowsImageInterop
     // Keep the handles together if GDI refuses to destroy a capture DC during cleanup.
     private sealed class PendingCaptureCleanup(IntPtr dc, IntPtr selectedBitmap)
     {
+        private const int MaxFinalizerRetries = 8;
+        private int _retries;
+
         ~PendingCaptureCleanup()
         {
             if (dc != IntPtr.Zero && NativeMethods.DeleteDC(dc)) dc = IntPtr.Zero;
-            if (dc != IntPtr.Zero || (selectedBitmap != IntPtr.Zero && !NativeMethods.DeleteObject(selectedBitmap)))
+            if (dc == IntPtr.Zero && selectedBitmap != IntPtr.Zero && NativeMethods.DeleteObject(selectedBitmap))
+                selectedBitmap = IntPtr.Zero;
+            if ((dc != IntPtr.Zero || selectedBitmap != IntPtr.Zero) &&
+                !Environment.HasShutdownStarted && ++_retries < MaxFinalizerRetries)
                 GC.ReRegisterForFinalize(this);
         }
     }
@@ -130,7 +136,9 @@ public static class WindowsImageInterop
                     rectangle.X, rectangle.Y, NativeRasterOperation.SourceCopy | NativeRasterOperation.CaptureBlt))
                     throw new Win32Exception();
                 drawCursor?.Invoke(dc);
-                if (!GdiFlush()) throw new InvalidOperationException("Unable to flush GDI capture operations.");
+                // GdiFlush always flushes the thread batch; a false return reflects an earlier batched error
+                // (for example an ignored cursor draw failure), not a flush failure.
+                GdiFlush();
                 if (NativeMethods.SelectObject(dc, previous) != bitmap) throw new Win32Exception();
                 bitmapDetached = true;
             }

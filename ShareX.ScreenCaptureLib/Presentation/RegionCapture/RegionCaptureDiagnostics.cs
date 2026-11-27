@@ -135,6 +135,34 @@ internal sealed class RegionCaptureSessionDiagnostics(long requestStartTimestamp
         RenderBackend = renderBackend;
     }
 
+    /// <summary>
+    /// Clears per-attempt window, ANGLE, and render metrics before a geometry-mismatch retry while keeping
+    /// the original request, acquisition, dispatch, and UI-thread start timestamps intact.
+    /// </summary>
+    public void ResetForRetry()
+    {
+        WindowCtorStartTimestamp = 0;
+        XamlLoadEndTimestamp = 0;
+        InitializeWorkspaceEndTimestamp = 0;
+        ConfigureBoundsStartTimestamp = 0;
+        DpiAnchorSetTimestamp = 0;
+        FixedScaleAppliedTimestamp = 0;
+        ConfigureBoundsEndTimestamp = 0;
+        PrepareWorkspaceStartTimestamp = 0;
+        PrepareWorkspaceEndTimestamp = 0;
+        ShowStartTimestamp = 0;
+        OpenedEventTimestamp = 0;
+        ShowReturnTimestamp = 0;
+        AngleImportStartTimestamp = 0;
+        AngleImportEndTimestamp = 0;
+        AngleImportSucceeded = false;
+        FirstRenderStartTimestamp = 0;
+        FirstRenderEndTimestamp = 0;
+        RenderBackend = "None";
+        CompositorRenderedTimestamp = 0;
+        WindowHandle = IntPtr.Zero;
+    }
+
     public void RecordCompositorRendered(long timestamp = 0)
     {
         CompositorRenderedTimestamp = timestamp != 0 ? timestamp : Stopwatch.GetTimestamp();

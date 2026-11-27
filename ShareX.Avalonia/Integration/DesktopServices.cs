@@ -36,6 +36,8 @@ namespace ShareX.AvaloniaUI.Integration;
 public static class DesktopServices
 {
     private static Window? _serviceWindow;
+    private static IClassicDesktopStyleApplicationLifetime? _exitHookedLifetime;
+    private static bool _exiting;
 
     // Call on the UI thread. A hidden top level supplies clipboard, screens and pickers
     // while ShareX is running only in the notification area.
@@ -49,12 +51,34 @@ public static class DesktopServices
                 desktop.Windows.FirstOrDefault(x => x.IsVisible);
             if (window != null) return window;
         }
-        if (_serviceWindow == null)
+        return GetServiceWindow();
+    }
+
+    // Persistent hidden top-level window that remains alive until application exit, suitable as a stable
+    // Win32 clipboard owner across off-UI format preparation.
+    public static Window GetServiceWindow()
+    {
+        Dispatcher.UIThread.VerifyAccess();
+        IClassicDesktopStyleApplicationLifetime? lifetime =
+            Application.Current?.ApplicationLifetime as IClassicDesktopStyleApplicationLifetime;
+        if (lifetime != null && !ReferenceEquals(_exitHookedLifetime, lifetime))
         {
-            _serviceWindow = new Window { ShowInTaskbar = false, Title = "ShareX" };
-            if (Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime lifetime)
-                lifetime.Exit += (_, _) => { _serviceWindow?.Close(); _serviceWindow = null; };
+            _exiting = false;
+            _exitHookedLifetime = lifetime;
+            lifetime.Exit += (_, _) =>
+            {
+                _exiting = true;
+                _serviceWindow?.Close();
+                _serviceWindow = null;
+            };
         }
+
+        if (_exiting)
+        {
+            throw new InvalidOperationException("Application is exiting.");
+        }
+
+        _serviceWindow ??= new Window { ShowInTaskbar = false, Title = "ShareX" };
         return _serviceWindow;
     }
 

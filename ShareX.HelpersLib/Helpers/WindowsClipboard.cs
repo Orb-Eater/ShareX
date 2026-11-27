@@ -40,7 +40,7 @@ internal static class WindowsClipboard
     private const int OpenRetryCount = 10;
     private const int OpenRetryDelay = 50;
 
-    internal readonly record struct Intent(long Version, IntPtr Owner, uint Sequence);
+    internal readonly record struct Intent(long Version, uint Sequence);
     private static long requestVersion;
 
     // Both calls run on the clipboard window's dispatcher. Opening for the sample preserves the contents.
@@ -53,7 +53,7 @@ internal static class WindowsClipboard
         {
             uint sequence = NativeMethods.GetClipboardSequenceNumber();
             if (sequence == 0) throw new InvalidOperationException("Clipboard sequence is unavailable.");
-            return new(version, NativeMethods.GetClipboardOwner(), sequence);
+            return new(version, sequence);
         }
         finally { NativeMethods.CloseClipboard(); }
     }
@@ -66,8 +66,9 @@ internal static class WindowsClipboard
         Open(window);
         try
         {
-            if (requestVersion != intent.Version || NativeMethods.GetClipboardOwner() != intent.Owner ||
-                NativeMethods.GetClipboardSequenceNumber() != intent.Sequence) return false;
+            // Check only request version and OS clipboard sequence number: when a prior clipboard owner window
+            // closes, Windows resets GetClipboardOwner() to NULL without modifying clipboard contents or sequence.
+            if (requestVersion != intent.Version || NativeMethods.GetClipboardSequenceNumber() != intent.Sequence) return false;
             if (!NativeMethods.EmptyClipboard()) throw new Win32Exception();
             SetHandle(CF_DIB, ref image.DibHandle);
             SetHandle(png, ref image.PngHandle);
