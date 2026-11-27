@@ -670,11 +670,6 @@ public static class RegionCaptureIntegration
         return completion.Task;
     }
 
-    /// <summary>
-    /// Builds a region capture window once without showing it, so the first capture after startup does not pay
-    /// for JIT, XAML loading, styles, templates, icons and font enumeration. Must run on the UI thread.
-    /// Uses default options so the user's settings are never touched.
-    /// </summary>
     // One line per capture, so the log shows whether a capture was taken or cancelled and why. The warm-up does
     // not come here. It must never turn a good capture into a failed one, so nothing it does may throw.
     private static void LogCaptureEnd(string reason, AvaloniaRegionCaptureResult? result, long start)
@@ -701,6 +696,11 @@ public static class RegionCaptureIntegration
 
     private static long ElapsedMilliseconds(long start) => (long)System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds;
 
+    /// <summary>
+    /// Builds a region capture window once without showing it, so the first capture after startup does not pay
+    /// for JIT, XAML loading, styles, templates, icons and font enumeration. Must run on the UI thread.
+    /// Uses default options so the user's settings are never touched.
+    /// </summary>
     public static void WarmUp()
     {
         RegionCaptureWindow? window = null;
