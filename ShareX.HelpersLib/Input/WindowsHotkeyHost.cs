@@ -33,12 +33,26 @@ using System.Runtime.ExceptionServices;
 
 namespace ShareX.HelpersLib;
 
-/// <summary>Windows global hotkeys and tray messages on Avalonia's UI thread.</summary>
+/// <summary>
+/// Windows global hotkeys and tray messages on Avalonia's UI thread.
+/// Keyboard hotkeys use RegisterHotKey; mouse side-button hotkeys use <see cref="WindowsMouseHotkeyHook"/>, which posts
+/// the same WM_HOTKEY message to this window, so both kinds take the same path from here on.
+/// </summary>
 public sealed class WindowsHotkeyHost : IHotkeyHost
 {
     private readonly int threadId = Environment.CurrentManagedThreadId;
     private readonly Stopwatch repeatLimitTimer = Stopwatch.StartNew();
     private readonly HashSet<HotkeyInfo> registeredHotkeys = new();
+    // Mouse hotkeys, with the button and modifiers they were registered with (HotkeyInfo.Hotkey can change afterwards).
+    private readonly Dictionary<HotkeyInfo, MouseHotkeyBinding> mouseHotkeys = new();
+    private WindowsMouseHotkeyHook mouseHook;
+    private bool disableHotkeysOnFullscreen;
+    private bool ignoreHotkeys;
+    // When the last mouse hotkey goes, the hook itself is removed at once, but the idle thread is kept this long, so a
+    // hidden press still gets its release hidden and re-registering (Hotkey settings, UpdateHotkeys) does not restart it.
+    private const uint MouseHookStopDelayMs = 1500;
+    private const nuint MouseHookStopTimerId = 0x4D48;
+    private const int WM_TIMER = 0x0113;
     private WindowsNativeWindow window;
     private bool closing;
 
@@ -49,6 +63,27 @@ public sealed class WindowsHotkeyHost : IHotkeyHost
     public IntPtr Handle => GetWindow().Handle;
     public bool IsDisposed { get; private set; }
     public int HotkeyRepeatLimit { get; set; } = 1000;
+
+    public bool DisableHotkeysOnFullscreen
+    {
+        get => disableHotkeysOnFullscreen;
+        set
+        {
+            disableHotkeysOnFullscreen = value;
+            // A mouse hotkey would be ignored in a fullscreen app anyway, so the hook neither arms for it nor hides the click there.
+            mouseHook?.SetFullscreenRule(value);
+        }
+    }
+
+    public bool IgnoreHotkeys
+    {
+        get => ignoreHotkeys;
+        set
+        {
+            ignoreHotkeys = value;
+            mouseHook?.SetIgnorePresses(value);
+        }
+    }
 
     public WindowsHotkeyHost()
     {
@@ -94,7 +129,17 @@ public sealed class WindowsHotkeyHost : IHotkeyHost
                 return;
             }
         }
-        if (!NativeMethods.RegisterHotKey(handle, hotkeyInfo.ID, (uint)hotkeyInfo.ModifiersEnum, (uint)hotkeyInfo.KeyCode))
+        if (MouseHotkeyMatcher.IsMouseButton(hotkeyInfo.KeyCode))
+        {
+            if (!RegisterMouseHotkey(hotkeyInfo))
+            {
+                NativeMethods.GlobalDeleteAtom(hotkeyInfo.ID);
+                hotkeyInfo.ID = 0;
+                hotkeyInfo.Status = HotkeyStatus.Failed;
+                return;
+            }
+        }
+        else if (!NativeMethods.RegisterHotKey(handle, hotkeyInfo.ID, (uint)hotkeyInfo.ModifiersEnum, (uint)hotkeyInfo.KeyCode))
         {
             NativeMethods.GlobalDeleteAtom(hotkeyInfo.ID);
             DebugHelper.WriteLine("Unable to register hotkey: " + hotkeyInfo);
@@ -111,6 +156,15 @@ public sealed class WindowsHotkeyHost : IHotkeyHost
         VerifyAccess();
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         if (hotkeyInfo == null) return false;
+        if (mouseHotkeys.Remove(hotkeyInfo))
+        {
+            UpdateMouseHook();
+            NativeMethods.GlobalDeleteAtom(hotkeyInfo.ID);
+            registeredHotkeys.Remove(hotkeyInfo);
+            hotkeyInfo.ID = 0;
+            hotkeyInfo.Status = HotkeyStatus.NotConfigured;
+            return true;
+        }
         if (hotkeyInfo.ID > 0 && NativeMethods.UnregisterHotKey(Handle, hotkeyInfo.ID))
         {
             NativeMethods.GlobalDeleteAtom(hotkeyInfo.ID);
@@ -121,6 +175,54 @@ public sealed class WindowsHotkeyHost : IHotkeyHost
         }
         hotkeyInfo.Status = HotkeyStatus.Failed;
         return false;
+    }
+
+    private bool RegisterMouseHotkey(HotkeyInfo hotkeyInfo)
+    {
+        MouseHotkeyBinding binding = new(hotkeyInfo.ID, hotkeyInfo.KeyCode, hotkeyInfo.ModifiersEnum);
+        // RegisterHotKey refuses a combination that is already taken; do the same so a duplicate shows as failed.
+        if (mouseHotkeys.Values.Any(x => x.Button == binding.Button && x.Modifiers == binding.Modifiers))
+        {
+            DebugHelper.WriteLine("Mouse hotkey already in use: " + hotkeyInfo);
+            return false;
+        }
+        mouseHotkeys[hotkeyInfo] = binding;
+        if (!UpdateMouseHook())
+        {
+            mouseHotkeys.Remove(hotkeyInfo);
+            UpdateMouseHook();
+            return false;
+        }
+        return true;
+    }
+
+    /// <summary>Hands the current mouse hotkeys to the hook thread; stops the thread (no hook, no Raw Input) when there are none.</summary>
+    private bool UpdateMouseHook()
+    {
+        if (mouseHotkeys.Count == 0)
+        {
+            if (mouseHook != null)
+            {
+                mouseHook.SetBindings(MouseHotkeyMatcher.Empty);
+                SetTimer(Handle, MouseHookStopTimerId, MouseHookStopDelayMs, 0);
+            }
+            return true;
+        }
+        if (mouseHook == null)
+        {
+            mouseHook = WindowsMouseHotkeyHook.Start(Handle, disableHotkeysOnFullscreen, ignoreHotkeys);
+            if (mouseHook == null) return false;
+        }
+        mouseHook.SetBindings(new MouseHotkeyMatcher(mouseHotkeys.Values));
+        return true;
+    }
+
+    private void StopMouseHook()
+    {
+        WindowsMouseHotkeyHook hook = mouseHook;
+        mouseHook = null;
+        if (window != null) KillTimer(window.Handle, MouseHookStopTimerId);
+        hook?.Dispose();
     }
 
     private void OnNativeMessage(object sender, NativeWindowMessageEventArgs message)
@@ -135,6 +237,12 @@ public sealed class WindowsHotkeyHost : IHotkeyHost
                     uint data = unchecked((uint)message.LParam.ToInt64());
                     HotkeyPress?.Invoke((ushort)message.WParam.ToInt64(), (InputKey)(data >> 16), (Modifiers)(data & 0xffff));
                 }
+            }
+            else if (message.Message == WM_TIMER && message.WParam == (nint)MouseHookStopTimerId)
+            {
+                message.Handled = true;
+                KillTimer(window.Handle, MouseHookStopTimerId);
+                if (mouseHotkeys.Count == 0) StopMouseHook();
             }
             else if (message.Message == (int)WindowsMessages.CLOSE)
             {
@@ -174,14 +282,16 @@ public sealed class WindowsHotkeyHost : IHotkeyHost
         }
         finally
         {
+            StopMouseHook();
             foreach (HotkeyInfo hotkey in registeredHotkeys.ToArray())
             {
-                NativeMethods.UnregisterHotKey(window.Handle, hotkey.ID);
+                if (!mouseHotkeys.ContainsKey(hotkey)) NativeMethods.UnregisterHotKey(window.Handle, hotkey.ID);
                 NativeMethods.GlobalDeleteAtom(hotkey.ID);
                 hotkey.ID = 0;
                 hotkey.Status = HotkeyStatus.NotConfigured;
             }
             registeredHotkeys.Clear();
+            mouseHotkeys.Clear();
             if (window != null)
             {
                 window.MessageReceived -= OnNativeMessage;
@@ -194,6 +304,11 @@ public sealed class WindowsHotkeyHost : IHotkeyHost
     }
 
     public void Dispose() => Close();
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern nuint SetTimer(nint hwnd, nuint id, uint elapse, nint timerProc);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern int KillTimer(nint hwnd, nuint id);
 
     private void VerifyAccess()
     {

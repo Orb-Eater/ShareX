@@ -2427,6 +2427,11 @@ namespace ShareX.Localization {
                 return ResourceManager.GetString("HotkeySettingsWindow_GlobalHotkeysAreCurrentlyDisabled", resourceCulture);
             }
         }
+        public static string HotkeySettingsWindow_MouseHotkeyWithoutModifier {
+            get {
+                return ResourceManager.GetString("HotkeySettingsWindow_MouseHotkeyWithoutModifier", resourceCulture);
+            }
+        }
         public static string HotkeySettingsWindow_EnableHotkeys {
             get {
                 return ResourceManager.GetString("HotkeySettingsWindow_EnableHotkeys", resourceCulture);

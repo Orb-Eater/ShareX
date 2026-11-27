@@ -69,6 +69,10 @@ namespace ShareX.HelpersLib
 
         public bool IsValidHotkey => KeyCode != InputKey.None && !IsOnlyModifiers;
 
+        /// <summary>A mouse side button (back or forward) instead of a keyboard key.</summary>
+        [JsonIgnore]
+        public bool IsMouseButton => MouseHotkeyMatcher.IsMouseButton(KeyCode);
+
         public HotkeyInfo()
         {
             Status = HotkeyStatus.NotConfigured;
@@ -111,6 +115,14 @@ namespace ShareX.HelpersLib
             if (IsOnlyModifiers)
             {
                 text += "...";
+            }
+            else if (KeyCode == InputKey.XButton1)
+            {
+                text += Localization.Strings.HotkeyInfo_MouseBack;
+            }
+            else if (KeyCode == InputKey.XButton2)
+            {
+                text += Localization.Strings.HotkeyInfo_MouseForward;
             }
             else if (KeyCode == InputKey.Back)
             {

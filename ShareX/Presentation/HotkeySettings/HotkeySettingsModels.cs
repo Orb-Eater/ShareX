@@ -107,6 +107,9 @@ public sealed class HotkeySettingsItem : INotifyPropertyChanged
         _ => Strings.HotkeySettingsWindow_NotConfigured
     };
 
+    /// <summary>A registered mouse-button hotkey with no modifier, which keeps the mouse hook on all the time.</summary>
+    public bool WatchesMouseAlways { get; set; }
+
     public bool IsCustomized
     {
         get => _isCustomized;

@@ -1443,6 +1443,9 @@ Please select a different hotkey or quit the conflicting application and reopen 
   <data name="HotkeySettingsWindow_GlobalHotkeysAreCurrentlyDisabled" xml:space="preserve">
     <value>Global hotkeys are currently disabled.</value>
   </data>
+  <data name="HotkeySettingsWindow_MouseHotkeyWithoutModifier" xml:space="preserve">
+    <value>A mouse button hotkey without Ctrl, Shift, Alt or Win makes ShareX watch the mouse all the time.</value>
+  </data>
   <data name="HotkeySettingsWindow_Hotkey" xml:space="preserve">
     <value>HOTKEY</value>
   </data>

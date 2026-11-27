@@ -322,6 +322,12 @@ namespace ShareX.HelpersLib.Localization {
         public static string HotkeyInfo_Backspace {
             get { return ResourceManager.GetString("HotkeyInfo_Backspace", resourceCulture); }
         }
+        public static string HotkeyInfo_MouseBack {
+            get { return ResourceManager.GetString("HotkeyInfo_MouseBack", resourceCulture); }
+        }
+        public static string HotkeyInfo_MouseForward {
+            get { return ResourceManager.GetString("HotkeyInfo_MouseForward", resourceCulture); }
+        }
         public static string HotkeyInfo_Enter {
             get { return ResourceManager.GetString("HotkeyInfo_Enter", resourceCulture); }
         }

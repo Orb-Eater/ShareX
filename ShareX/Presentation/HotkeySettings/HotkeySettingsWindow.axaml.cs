@@ -51,6 +51,8 @@ public partial class HotkeySettingsWindow : Window
         // Tunnel handlers see the key first, so combinations with those keys can be captured.
         AddHandler(KeyDownEvent, OnHotkeyKeyDown, RoutingStrategies.Tunnel);
         AddHandler(KeyUpEvent, OnHotkeyKeyUp, RoutingStrategies.Tunnel);
+        // Mouse side buttons can be hotkeys too; left, right and middle clicks keep working as clicks.
+        AddHandler(PointerPressedEvent, OnHotkeyPointerPressed, RoutingStrategies.Tunnel);
         KeyDown += OnWindowKeyDown;
     }
 
@@ -247,6 +249,37 @@ public partial class HotkeySettingsWindow : Window
             e.Handled = true;
             OnHotkeyKeyDown(sender, e);
         }
+    }
+
+    private void OnHotkeyPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (_viewModel?.CapturingItem is not HotkeySettingsItem item)
+        {
+            return;
+        }
+
+        string keyName = e.GetCurrentPoint(this).Properties.PointerUpdateKind switch
+        {
+            PointerUpdateKind.XButton1Pressed => "XButton1", // parsed into InputKey.XButton1 (Mouse Back)
+            PointerUpdateKind.XButton2Pressed => "XButton2", // InputKey.XButton2 (Mouse Forward)
+            _ => string.Empty
+        };
+
+        if (keyName.Length == 0)
+        {
+            return;
+        }
+
+        e.Handled = true;
+
+        HotkeyGesture gesture = new(
+            keyName,
+            e.KeyModifiers.HasFlag(KeyModifiers.Control),
+            e.KeyModifiers.HasFlag(KeyModifiers.Shift),
+            e.KeyModifiers.HasFlag(KeyModifiers.Alt),
+            e.KeyModifiers.HasFlag(KeyModifiers.Meta));
+
+        _viewModel.ApplyGesture(item, gesture);
     }
 
     private void OnHotkeyLostFocus(object? sender, RoutedEventArgs e)

@@ -194,12 +194,15 @@ internal sealed class HotkeySettingsAvaloniaService : IHotkeySettingsService
                 HotkeyStatus.Failed => HotkeyRegistrationState.Failed,
                 _ => HotkeyRegistrationState.NotConfigured
             },
-            !settings.TaskSettings.IsUsingDefaultSettings));
+            !settings.TaskSettings.IsUsingDefaultSettings,
+            settings.HotkeyInfo.Status == HotkeyStatus.Registered && settings.HotkeyInfo.IsMouseButton
+                && settings.HotkeyInfo.ModifiersEnum == Modifiers.None));
 
         item.SelectedTask = _taskOptions.FirstOrDefault(x => x.Value == snapshot.TaskValue);
         item.HotkeyText = snapshot.HotkeyText;
         item.RegistrationState = snapshot.State;
         item.IsCustomized = snapshot.IsCustomized;
+        item.WatchesMouseAlways = snapshot.WatchesMouseAlways;
     }
 
     public void Reset()
@@ -312,5 +315,6 @@ internal sealed class HotkeySettingsAvaloniaService : IHotkeySettingsService
         int TaskValue,
         string HotkeyText,
         HotkeyRegistrationState State,
-        bool IsCustomized);
+        bool IsCustomized,
+        bool WatchesMouseAlways);
 }
