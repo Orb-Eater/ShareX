@@ -37,6 +37,11 @@ public interface IHotkeyHost : IDisposable
     IntPtr Handle { get; }
     bool IsDisposed { get; }
     int HotkeyRepeatLimit { get; set; }
+    /// <summary>
+    /// The "disable hotkeys on fullscreen" setting. Hotkey presses are still checked against it on the UI thread;
+    /// the host may also use it to leave input alone while a fullscreen app is in front.
+    /// </summary>
+    bool DisableHotkeysOnFullscreen { get; set; }
     void RegisterHotkey(HotkeyInfo hotkeyInfo);
     bool UnregisterHotkey(HotkeyInfo hotkeyInfo);
     void Initialize();

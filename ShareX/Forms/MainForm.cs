@@ -57,6 +57,7 @@ internal sealed class MainForm
     internal void ApplyHotkeySettings()
     {
         _hotkeyHost.HotkeyRepeatLimit = ApplicationState.Settings.HotkeyRepeatLimit;
+        _hotkeyHost.DisableHotkeysOnFullscreen = ApplicationState.Settings.DisableHotkeysOnFullscreen;
     }
 
     internal void UpdateTrayIcon()

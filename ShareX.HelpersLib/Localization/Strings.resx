@@ -573,6 +573,12 @@ Do you still want to run it?</value>
   <data name="HotkeyInfo_Backspace" xml:space="preserve">
     <value>Backspace</value>
   </data>
+  <data name="HotkeyInfo_MouseBack" xml:space="preserve">
+    <value>Mouse Back</value>
+  </data>
+  <data name="HotkeyInfo_MouseForward" xml:space="preserve">
+    <value>Mouse Forward</value>
+  </data>
   <data name="HotkeyInfo_Caps_lock" xml:space="preserve">
     <value>Caps Lock</value>
   </data>
