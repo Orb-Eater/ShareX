@@ -407,7 +407,7 @@ internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
     /// <summary>
     /// Windows removes a low-level hook without notice if one call takes longer than LowLevelHooksTimeout (a stall of this
     /// thread, e.g. a long GC pause). Install a fresh hook first, then remove the old one: no gap, and both run the same
-    /// code on this thread with the same state. If the old one cannot be removed, Windows had already dropped it.
+    /// code on this thread with the same state. If the old one cannot be removed, Windows had probably dropped it already (it gives no sure sign).
     /// </summary>
     private void RefreshHook()
     {
@@ -441,7 +441,8 @@ internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
 
     private void OnGuardTimer()
     {
-        if (rawInputActive) core.OnGuardTick(Environment.TickCount);
+        // Also without Raw Input: the held-key resync is harmless there, and a release that never came must still be forgotten.
+        core.OnGuardTick(Environment.TickCount);
 
         if (core.CallbackErrors != loggedCallbackErrors)
         {
