@@ -1,4 +1,4 @@
-﻿#region License Information (GPL v3)
+#region License Information (GPL v3)
 
 /*
     ShareX - A program that allows you to take screenshots and share any file type
@@ -136,6 +136,19 @@ namespace ShareX.ScreenCaptureLib
 
         public int StitchedFrameCount { get; private set; }
         public int CurrentHeight => pendingFrame == null ? 0 : committedHeight + (frameHeight - pendingStartY);
+
+        // Drops every frame and learned viewport so the next AddFrame starts a new capture.
+        public void Reset()
+        {
+            Dispose();
+            committedHeight = 0;
+            pendingStartY = 0;
+            lastGoodDy = 0;
+            hasEstablishedViewport = false;
+            hasLeftStaticSidebar = false;
+            hasRightStaticSidebar = false;
+            StitchedFrameCount = 0;
+        }
 
         public void Dispose()
         {
@@ -1210,8 +1223,103 @@ namespace ShareX.ScreenCaptureLib
                 }
             }
 
-            // Second candidate source: the edge-position profile, which a fixed background or a mostly blank page
-            // cannot fool (see EvaluateEdgeCost). Stage 2 below checks every candidate the same way.
+            if (fallbackDy >= 1 && fallbackDy <= maxDy)
+            {
+                candidates[candidateCount++] = fallbackDy;
+            }
+
+            // Stage 2: Exact BGRA pixel verification of top candidates and their ±2 neighbors.
+            // Pass 0 checks the colour-profile candidates. Pass 1 runs only when they gave no clearly good match: it adds
+            // candidates from the edge-position profile, which a fixed background or a mostly blank page cannot fool
+            // (see EvaluateEdgeCost), and checks them the same way.
+            HashSet<int> tested = new();
+            CandidateMetrics bestValid = default;
+            bool hasValid = false;
+            CandidateMetrics bestAny = default;
+            double bestAnyScore = double.NegativeInfinity;
+            int verified = 0;
+
+            for (int pass = 0; pass < 2; pass++)
+            {
+                if (pass == 1)
+                {
+                    if (hasValid && bestValid.OverallMatch >= 0.98 && bestValid.TexturedMatch >= 0.95 && bestValid.GoodRowRatio >= 0.95)
+                    {
+                        break;
+                    }
+
+                    candidateCount = AddEdgeCandidates(prevEdge, currEdge, prevEdgeTex, currEdgeTex, roiH, maxDy, suppressRadius,
+                        maxEdgeCandidates, candidates, candidateCount);
+                }
+
+                for (int i = verified; i < candidateCount; i++)
+                {
+                    int baseDy = candidates[i];
+                    for (int delta = -2; delta <= 2; delta++)
+                    {
+                        int dy = baseDy + delta;
+                        if (dy < 1 || dy > maxDy || !tested.Add(dy))
+                        {
+                            continue;
+                        }
+
+                        CandidateMetrics metrics = EvaluateShift(prev, curr, xLeft, xRight, yTop, yBottom, dy);
+                        double score = ComputeCandidateScore(metrics);
+
+                        if (score > bestAnyScore)
+                        {
+                            bestAnyScore = score;
+                            bestAny = metrics;
+                        }
+
+                        if (IsValidShift(metrics, dy0, minOverlap, hasAnyTexture))
+                        {
+                            if (!hasValid || IsBetterValidCandidate(metrics, bestValid, fallbackDy))
+                            {
+                                bestValid = metrics;
+                                hasValid = true;
+                            }
+                        }
+                    }
+                }
+
+                verified = candidateCount;
+            }
+
+            if (hasValid)
+            {
+                return new ShiftMatch(StitchOutcome.Matched, bestValid, dy0, "Matched");
+            }
+
+            if (dy0.OverallMatch >= 0.992 && dy0.TexturedMatch >= 0.985)
+            {
+                return new ShiftMatch(StitchOutcome.NoMovement, default, dy0, "NoMovement");
+            }
+
+            // Safe blank-gap continuation fallback: only when an earlier frame succeeded, the guessed shift fits inside the viewport,
+            // and the overlap at fallbackDy is genuinely uniform/matching (>= 95%) rather than an unrelated screen or Alt-Tab.
+            if (fallbackDy >= 1 && fallbackDy <= maxDy)
+            {
+                CandidateMetrics fb = EvaluateShift(prev, curr, xLeft, xRight, yTop, yBottom, fallbackDy);
+                if (fb.OverlapHeight >= minOverlap && fb.OverallMatch >= 0.95 && fb.TexturedPixels == 0)
+                {
+                    return new ShiftMatch(StitchOutcome.Guessed, fb, dy0, "BlankGapFallback");
+                }
+            }
+
+            string failReason = bestAny.Dy == 0
+                ? "NoCandidates"
+                : hasAnyTexture && bestAny.TexturedPixels == 0
+                    ? "BlankOnlyOverlap"
+                    : "LowMatchConfidence";
+
+            return new ShiftMatch(StitchOutcome.Failed, bestAny, dy0, failReason);
+        }
+
+        // Adds up to maxEdgeCandidates distinct low-cost shifts from the edge-position profile (each valley refined at kStep=1).
+        private static int AddEdgeCandidates(byte[] prevEdge, byte[] currEdge, bool[] prevEdgeTex, bool[] currEdgeTex, int roiH, int maxDy,
+            int suppressRadius, int maxEdgeCandidates, int[] candidates, int candidateCount)
+        {
             double[] edgeCosts = new double[maxDy + 1];
             for (int dy = 1; dy <= maxDy; dy++)
             {
@@ -1256,77 +1364,7 @@ namespace ShareX.ScreenCaptureLib
                 candidates[candidateCount++] = refinedDy;
             }
 
-            if (fallbackDy >= 1 && fallbackDy <= maxDy)
-            {
-                candidates[candidateCount++] = fallbackDy;
-            }
-
-            // Stage 2: Exact BGRA pixel verification of top candidates and their ±2 neighbors.
-            HashSet<int> tested = new();
-            CandidateMetrics bestValid = default;
-            bool hasValid = false;
-            CandidateMetrics bestAny = default;
-            double bestAnyScore = double.NegativeInfinity;
-
-            for (int i = 0; i < candidateCount; i++)
-            {
-                int baseDy = candidates[i];
-                for (int delta = -2; delta <= 2; delta++)
-                {
-                    int dy = baseDy + delta;
-                    if (dy < 1 || dy > maxDy || !tested.Add(dy))
-                    {
-                        continue;
-                    }
-
-                    CandidateMetrics metrics = EvaluateShift(prev, curr, xLeft, xRight, yTop, yBottom, dy);
-                    double score = ComputeCandidateScore(metrics);
-
-                    if (score > bestAnyScore)
-                    {
-                        bestAnyScore = score;
-                        bestAny = metrics;
-                    }
-
-                    if (IsValidShift(metrics, dy0, minOverlap, hasAnyTexture))
-                    {
-                        if (!hasValid || IsBetterValidCandidate(metrics, bestValid, fallbackDy))
-                        {
-                            bestValid = metrics;
-                            hasValid = true;
-                        }
-                    }
-                }
-            }
-
-            if (hasValid)
-            {
-                return new ShiftMatch(StitchOutcome.Matched, bestValid, dy0, "Matched");
-            }
-
-            if (dy0.OverallMatch >= 0.992 && dy0.TexturedMatch >= 0.985)
-            {
-                return new ShiftMatch(StitchOutcome.NoMovement, default, dy0, "NoMovement");
-            }
-
-            // Safe blank-gap continuation fallback: only when an earlier frame succeeded, the guessed shift fits inside the viewport,
-            // and the overlap at fallbackDy is genuinely uniform/matching (>= 95%) rather than an unrelated screen or Alt-Tab.
-            if (fallbackDy >= 1 && fallbackDy <= maxDy)
-            {
-                CandidateMetrics fb = EvaluateShift(prev, curr, xLeft, xRight, yTop, yBottom, fallbackDy);
-                if (fb.OverlapHeight >= minOverlap && fb.OverallMatch >= 0.95 && fb.TexturedPixels == 0)
-                {
-                    return new ShiftMatch(StitchOutcome.Guessed, fb, dy0, "BlankGapFallback");
-                }
-            }
-
-            string failReason = bestAny.Dy == 0
-                ? "NoCandidates"
-                : hasAnyTexture && bestAny.TexturedPixels == 0
-                    ? "BlankOnlyOverlap"
-                    : "LowMatchConfidence";
-
-            return new ShiftMatch(StitchOutcome.Failed, bestAny, dy0, failReason);
+            return candidateCount;
         }
 
         private static double EvaluateCoarseCost(
@@ -1597,7 +1635,11 @@ namespace ShareX.ScreenCaptureLib
                 byte* cRow = curr.RowPtr(yTop + k);
                 int prevOff = xLeft * 4;
 
-                EstimateRowDrift(pRow, cRow, xLeft, xRight, xStep, drift);
+                // At dy = 0 a fixed background is identical in both frames, so drift could only hide real change.
+                if (dy > 0)
+                {
+                    EstimateRowDrift(pRow, cRow, xLeft, xRight, xStep, drift);
+                }
 
                 for (int x = xLeft; x < xRight; x += xStep)
                 {
@@ -1630,15 +1672,15 @@ namespace ShareX.ScreenCaptureLib
 
             // For a real shift, leave out mismatching rows at the overlap's two ends. Those rows sit at the viewport's top
             // and bottom edges, where pages put fixed see-through things over the scrolling content (a glass title bar,
-            // a fade-out mask, a floating "scroll to end" button); with a small overlap they can be half of it. Each end
-            // drops up to its last bad row within 40 % of the overlap (at most 140 px), and only if a core of at least
-            // 40 px is left. A wrong shift mismatches all through, so its core still fails. dy = 0 (did anything move?)
-            // always looks at every row.
+            // a fade-out mask, a floating "scroll to end" button); with a small overlap they can be a large part of it.
+            // Each end drops up to its last bad row within 25 % of the overlap (at most 100 px), and only while at least
+            // half the overlap stays: a small perfect core (two look-alike list rows lined up) must not beat the real
+            // shift. dy = 0 (did anything move?) always looks at every row.
             int lead = 0;
             int trail = 0;
             if (dy > 0)
             {
-                int edgeRows = (int)(Math.Min(overlap * 0.4, 140) / yStep);
+                int edgeRows = (int)(Math.Min(overlap * 0.25, 100) / yStep);
                 for (int i = 0; i < edgeRows && i < rows; i++)
                 {
                     if (!IsGoodRow(rowSamples[i], rowMatched[i])) lead = i + 1;
@@ -1649,7 +1691,7 @@ namespace ShareX.ScreenCaptureLib
                     if (!IsGoodRow(rowSamples[rows - 1 - i], rowMatched[rows - 1 - i])) trail = i + 1;
                 }
 
-                if ((rows - lead - trail) * yStep < Math.Min(overlap, 40))
+                if ((rows - lead - trail) * yStep < Math.Max(Math.Min(overlap, 40), overlap / 2))
                 {
                     lead = 0;
                     trail = 0;
@@ -1793,7 +1835,9 @@ namespace ShareX.ScreenCaptureLib
             int[] drift = new int[DriftSegmentCount(xLeft, checkRight, xStep) * 3];
 
             // Scan the bottom overlap zone [searchFloor, maxCutY) to detect any floating bottom overlay (e.g. a "scroll to bottom" button hovering above the composer).
-            int highestOverlayRow = -1;
+            int highestDriftOverlayRow = -1;
+            int highestRawOverlayRow = -1;
+            bool anyRawCleanRow = false;
             int cleanestCutY = maxCutY;
             double cleanestScore = double.NegativeInfinity;
 
@@ -1808,9 +1852,12 @@ namespace ShareX.ScreenCaptureLib
                 byte* pRow = prev.RowPtr(y);
                 byte* cRow = curr.RowPtr(cy);
                 int matched = 0;
+                int rawMatched = 0;
                 int total = 0;
                 int curMismatchRun = 0;
                 int maxMismatchRun = 0;
+                int curRawMismatchRun = 0;
+                int maxRawMismatchRun = 0;
                 long diffSum = 0;
 
                 EstimateRowDrift(pRow, cRow, xLeft, checkRight, xStep, drift);
@@ -1823,6 +1870,16 @@ namespace ShareX.ScreenCaptureLib
                     int dg = DriftExcess(pRow[off + 1] - cRow[off + 1], drift[seg + 1]);
                     int dr = DriftExcess(pRow[off + 2] - cRow[off + 2], drift[seg + 2]);
                     int maxD = Math.Max(db, Math.Max(dg, dr));
+
+                    if (MaxRgbDiff(pRow + off, cRow + off) <= MatchDiffTol)
+                    {
+                        rawMatched++;
+                        curRawMismatchRun = 0;
+                    }
+                    else if (++curRawMismatchRun > maxRawMismatchRun)
+                    {
+                        maxRawMismatchRun = curRawMismatchRun;
+                    }
 
                     if (maxD <= MatchDiffTol)
                     {
@@ -1850,10 +1907,21 @@ namespace ShareX.ScreenCaptureLib
                 double ratio = (double)matched / total;
                 double meanDiff = diffSum / (total * 3.0);
                 bool hasLocalizedOverlay = ratio < 0.985 || (maxMismatchRun >= 3 && maxMismatchRun * xStep >= 16);
+                double rawRatio = (double)rawMatched / total;
+                bool hasRawOverlay = rawRatio < 0.985 || (maxRawMismatchRun >= 3 && maxRawMismatchRun * xStep >= 16);
 
                 if (hasLocalizedOverlay)
                 {
-                    highestOverlayRow = y;
+                    highestDriftOverlayRow = y;
+                }
+
+                if (hasRawOverlay)
+                {
+                    highestRawOverlayRow = y;
+                }
+                else
+                {
+                    anyRawCleanRow = true;
                 }
 
                 double score = ratio - meanDiff / 255.0;
@@ -1863,6 +1931,10 @@ namespace ShareX.ScreenCaptureLib
                     cleanestCutY = y + 1;
                 }
             }
+
+            // Judge overlays on plain pixel differences, which also catch a full-width fade mask. Only when no row is clean
+            // that way (a fixed background tints them all) use the drift-tolerant result instead.
+            int highestOverlayRow = anyRawCleanRow ? highestRawOverlayRow : highestDriftOverlayRow;
 
             if (highestOverlayRow < 0)
             {
