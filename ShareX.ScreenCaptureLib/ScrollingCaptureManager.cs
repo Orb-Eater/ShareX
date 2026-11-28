@@ -1,4 +1,4 @@
-﻿#region License Information (GPL v3)
+#region License Information (GPL v3)
 
 /*
     ShareX - A program that allows you to take screenshots and share any file type
@@ -24,11 +24,11 @@
 #endregion License Information (GPL v3)
 
 using ShareX.HelpersLib;
-using SkiaSharp;
 using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 using Bitmap = SkiaSharp.SKBitmap;
 
@@ -40,14 +40,20 @@ namespace ShareX.ScreenCaptureLib
         public Bitmap Result { get; private set; }
         public bool IsCapturing { get; private set; }
 
-        private Bitmap lastScreenshot;
-        private Bitmap previousScreenshot;
-        private bool stopRequested;
+        private volatile bool stopRequested;
+        private volatile CancellationTokenSource captureCts;
         private ScrollingCaptureStatus status;
-        private int bestMatchCount, bestMatchIndex, bestIgnoreBottomOffset;
         private WindowInfo selectedWindow;
         private Rectangle selectedRectangle;
         private readonly RegionCaptureOptions regionCaptureOptions;
+
+        private const uint GA_ROOT = 2;
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr WindowFromPoint(POINT point);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
 
         public ScrollingCaptureManager(ScrollingCaptureOptions options, RegionCaptureOptions regionCaptureOptions = null)
         {
@@ -57,23 +63,12 @@ namespace ShareX.ScreenCaptureLib
 
         public void Dispose()
         {
+            StopCapture();
             Reset();
         }
 
         private void Reset(bool keepResult = false)
         {
-            if (lastScreenshot != null)
-            {
-                lastScreenshot.Dispose();
-                lastScreenshot = null;
-            }
-
-            if (previousScreenshot != null)
-            {
-                previousScreenshot.Dispose();
-                previousScreenshot = null;
-            }
-
             if (!keepResult && Result != null)
             {
                 Result.Dispose();
@@ -88,120 +83,270 @@ namespace ShareX.ScreenCaptureLib
                 IsCapturing = true;
                 stopRequested = false;
                 status = ScrollingCaptureStatus.Failed;
-                bestMatchCount = 0;
-                bestMatchIndex = 0;
-                bestIgnoreBottomOffset = 0;
                 Reset();
 
-                ScrollingCaptureRegionWindow regionWindow = null;
+                Stopwatch totalTimer = Stopwatch.StartNew();
+                string targetProcess = SafeProcessName(selectedWindow);
+                string stopReason = "Unknown";
+                int capturedFrames = 0;
 
-                if (Options.ShowRegion)
-                {
-                    regionWindow = new ScrollingCaptureRegionWindow(selectedRectangle);
-                    regionWindow.Show();
-                }
+                ScrollingCaptureRegionWindow regionWindow = null;
+                using ScrollingCaptureStitcher stitcher = new();
+                using CancellationTokenSource cts = new();
+                captureCts = cts;
 
                 try
                 {
-                    selectedWindow.Activate();
+                    DebugHelper.WriteLine(
+                        $"ScrollingCapture: Start. Target={targetProcess}, Rect={selectedRectangle.X},{selectedRectangle.Y} {selectedRectangle.Width}x{selectedRectangle.Height}, " +
+                        $"Method={Options.ScrollMethod}, Amount={Options.ScrollAmount}, StartDelay={Options.StartDelay}ms, ScrollDelay={Options.ScrollDelay}ms, " +
+                        $"AutoScrollTop={Options.AutoScrollTop}, AutoIgnoreBottomEdge={Options.AutoIgnoreBottomEdge}, ShowRegion={Options.ShowRegion}");
 
-                    await Task.Delay(Options.StartDelay);
-
-                    if (Options.AutoScrollTop)
+                    if (Options.ShowRegion)
                     {
-                        InputHelpers.SendKeyPress(VirtualKeyCode.HOME);
-                        NativeMethods.SendMessage(selectedWindow.Handle, (int)WindowsMessages.VSCROLL, (int)ScrollBarCommands.SB_TOP, 0);
-
-                        await Task.Delay(Options.ScrollDelay);
+                        regionWindow = new ScrollingCaptureRegionWindow(selectedRectangle);
+                        regionWindow.Show();
                     }
 
-                    Screenshot screenshot = new Screenshot()
+                    bool activated = selectedWindow.IsHandleCreated && NativeMethods.SetForegroundWindow(selectedWindow.Handle);
+
+                    await DelayCancelableAsync(Options.StartDelay, cts.Token);
+
+                    if (stopRequested)
                     {
-                        CaptureCursor = false
-                    };
-
-                    while (!stopRequested)
+                        stopReason = "StoppedByUser";
+                    }
+                    else
                     {
-                        lastScreenshot = screenshot.CaptureRectangle(selectedRectangle);
-
-                        if (CompareLastTwoImages())
+                        if (OperatingSystem.IsWindows())
                         {
-                            break;
-                        }
-
-                        switch (Options.ScrollMethod)
-                        {
-                            case ScrollMethod.MouseWheel:
-                                InputHelpers.SendMouseWheel(-120 * Options.ScrollAmount);
-                                break;
-                            case ScrollMethod.DownArrow:
-                                for (int i = 0; i < Options.ScrollAmount; i++)
-                                {
-                                    InputHelpers.SendKeyPress(VirtualKeyCode.DOWN);
-                                }
-                                break;
-                            case ScrollMethod.PageDown:
-                                InputHelpers.SendKeyPress(VirtualKeyCode.NEXT);
-                                break;
-                            case ScrollMethod.ScrollMessage:
-                                for (int i = 0; i < Options.ScrollAmount; i++)
-                                {
-                                    NativeMethods.SendMessage(selectedWindow.Handle, (int)WindowsMessages.VSCROLL, (int)ScrollBarCommands.SB_LINEDOWN, 0);
-                                }
-                                break;
-                        }
-
-                        Stopwatch timer = Stopwatch.StartNew();
-
-                        if (lastScreenshot != null)
-                        {
-                            Bitmap newResult = await CombineImagesAsync(Result, lastScreenshot);
-
-                            if (newResult != null)
+                            IntPtr fgHandle = NativeMethods.GetForegroundWindow();
+                            if (!activated || fgHandle != selectedWindow.Handle)
                             {
-                                Result?.Dispose();
-                                Result = newResult;
+                                string fgProcess = SafeProcessName(fgHandle != IntPtr.Zero ? new WindowInfo(fgHandle) : null);
+                                DebugHelper.WriteLine($"ScrollingCapture: Foreground check: SetForegroundWindow={activated}, Foreground={fgProcess}, Target={targetProcess}.");
+                            }
+
+                            if (Options.ScrollMethod == ScrollMethod.MouseWheel)
+                            {
+                                EnsureCursorInsideRegion(selectedRectangle);
+                            }
+                        }
+
+                        if (Options.AutoScrollTop)
+                        {
+                            InputHelpers.SendKeyPress(VirtualKeyCode.HOME);
+                            NativeMethods.SendMessage(selectedWindow.Handle, (int)WindowsMessages.VSCROLL, (int)ScrollBarCommands.SB_TOP, 0);
+
+                            await DelayCancelableAsync(Options.ScrollDelay, cts.Token);
+                        }
+
+                        Screenshot screenshot = new Screenshot()
+                        {
+                            CaptureCursor = false
+                        };
+
+                        bool retriedFirstScroll = false;
+                        bool loggedFirstRoi = false;
+
+                        while (!stopRequested)
+                        {
+                            using Bitmap frame = screenshot.CaptureRectangle(selectedRectangle);
+
+                            if (frame == null)
+                            {
+                                stopReason = "CaptureReturnedNull";
+                                DebugHelper.WriteLine($"ScrollingCapture: Frame {capturedFrames + 1} capture returned null for rect {selectedRectangle.Width}x{selectedRectangle.Height}.");
+                                status = stitcher.StitchedFrameCount == 0
+                                    ? ScrollingCaptureStatus.Failed
+                                    : ScrollingCaptureStatus.PartiallySuccessful;
+                                break;
+                            }
+
+                            capturedFrames++;
+
+                            Stopwatch stitchTimer = Stopwatch.StartNew();
+                            StitchResult stitch = await Task.Run(() => stitcher.AddFrame(frame, Options.AutoIgnoreBottomEdge));
+                            stitchTimer.Stop();
+
+                            if (stitch.Outcome == StitchOutcome.FirstFrame)
+                            {
+                                status = ScrollingCaptureStatus.Successful;
+                            }
+                            else if (stitch.Outcome == StitchOutcome.NoMovement)
+                            {
+                                if (stitcher.StitchedFrameCount == 1 && !retriedFirstScroll)
+                                {
+                                    retriedFirstScroll = true;
+                                    int settleDelay = Math.Clamp(Options.ScrollDelay, 150, 350);
+                                    DebugHelper.WriteLine($"ScrollingCapture: No movement after first scroll ({stitch.FormatSummary()}); waiting {settleDelay}ms to re-check.");
+                                    await DelayCancelableAsync(settleDelay, cts.Token);
+                                    continue;
+                                }
+
+                                stopReason = stitcher.StitchedFrameCount == 1 ? "NoMovementAfterFirstScroll" : "ReachedBottom";
+                                DebugHelper.WriteLine($"ScrollingCapture: Stopped ({stopReason}) on frame {capturedFrames} ({stitch.FormatSummary()}).");
+                                break;
+                            }
+                            else if (stitch.Outcome == StitchOutcome.Matched || stitch.Outcome == StitchOutcome.Guessed)
+                            {
+                                if (!loggedFirstRoi)
+                                {
+                                    loggedFirstRoi = true;
+                                    DebugHelper.WriteLine($"ScrollingCapture: Frame {capturedFrames} stitched in {stitchTimer.ElapsedMilliseconds}ms ({stitch.FormatSummary()}).");
+                                }
+                                else if (stitch.Outcome == StitchOutcome.Guessed)
+                                {
+                                    DebugHelper.WriteLine($"ScrollingCapture: Frame {capturedFrames} used blank-gap fallback in {stitchTimer.ElapsedMilliseconds}ms ({stitch.FormatSummary()}).");
+                                }
+
+                                if (stitch.Outcome == StitchOutcome.Guessed)
+                                {
+                                    status = ScrollingCaptureStatus.PartiallySuccessful;
+                                }
+                                else if (status != ScrollingCaptureStatus.PartiallySuccessful)
+                                {
+                                    status = ScrollingCaptureStatus.Successful;
+                                }
+                            }
+                            else if (stitch.Outcome == StitchOutcome.MaxSizeReached)
+                            {
+                                status = ScrollingCaptureStatus.PartiallySuccessful;
+                                stopReason = stitch.Reason;
+                                DebugHelper.WriteLine($"ScrollingCapture: Stopped on frame {capturedFrames} ({stitch.FormatSummary()}).");
+                                break;
                             }
                             else
                             {
+                                status = ScrollingCaptureStatus.Failed;
+                                stopReason = stitch.Reason;
+                                DebugHelper.WriteLine($"ScrollingCapture: Stitch failed on frame {capturedFrames} in {stitchTimer.ElapsedMilliseconds}ms ({stitch.FormatSummary()}).");
                                 break;
                             }
-                        }
 
-                        if (stopRequested)
-                        {
-                            break;
-                        }
-
-                        if (lastScreenshot != null)
-                        {
-                            if (previousScreenshot != null)
+                            if (stopRequested)
                             {
-                                previousScreenshot.Dispose();
+                                stopReason = "StoppedByUser";
+                                break;
                             }
 
-                            previousScreenshot = lastScreenshot;
-                            lastScreenshot = null;
+                            SendScrollInput();
+
+                            if (Options.ScrollDelay > 0)
+                            {
+                                await DelayCancelableAsync(Options.ScrollDelay, cts.Token);
+                            }
                         }
 
-                        int delay = Options.ScrollDelay - (int)timer.ElapsedMilliseconds;
-
-                        if (delay > 0)
+                        if (stopRequested && stopReason == "Unknown")
                         {
-                            await Task.Delay(delay);
+                            stopReason = "StoppedByUser";
+                        }
+
+                        if (stitcher.StitchedFrameCount > 0)
+                        {
+                            Result = await Task.Run(() => stitcher.BuildResult());
                         }
                     }
                 }
+                catch (Exception ex)
+                {
+                    stopReason = $"Exception({ex.GetType().Name})";
+                    throw;
+                }
                 finally
                 {
+                    captureCts = null;
                     regionWindow?.Close();
 
-                    Reset(true);
                     IsCapturing = false;
+                    totalTimer.Stop();
+
+                    string sizeText = Result != null ? $"{Result.Width}x{Result.Height}" : "none";
+                    DebugHelper.WriteLine(
+                        $"ScrollingCapture: Finished. Status={status}, Frames={capturedFrames}, StitchedFrames={stitcher.StitchedFrameCount}, " +
+                        $"Result={sizeText}, Elapsed={totalTimer.ElapsedMilliseconds}ms, Reason={stopReason}");
                 }
             }
 
             return status;
+        }
+
+        private static async Task DelayCancelableAsync(int delayMs, CancellationToken token)
+        {
+            if (delayMs <= 0)
+            {
+                return;
+            }
+
+            try
+            {
+                await Task.Delay(delayMs, token);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }
+
+        private void SendScrollInput()
+        {
+            switch (Options.ScrollMethod)
+            {
+                case ScrollMethod.MouseWheel:
+                    InputHelpers.SendMouseWheel(-120 * Options.ScrollAmount);
+                    break;
+                case ScrollMethod.DownArrow:
+                    for (int i = 0; i < Options.ScrollAmount; i++)
+                    {
+                        InputHelpers.SendKeyPress(VirtualKeyCode.DOWN);
+                    }
+                    break;
+                case ScrollMethod.PageDown:
+                    InputHelpers.SendKeyPress(VirtualKeyCode.NEXT);
+                    break;
+                case ScrollMethod.ScrollMessage:
+                    for (int i = 0; i < Options.ScrollAmount; i++)
+                    {
+                        NativeMethods.SendMessage(selectedWindow.Handle, (int)WindowsMessages.VSCROLL, (int)ScrollBarCommands.SB_LINEDOWN, 0);
+                    }
+                    break;
+            }
+        }
+
+        private static void EnsureCursorInsideRegion(Rectangle rect)
+        {
+            if (!NativeMethods.GetCursorPos(out POINT cursor))
+            {
+                return;
+            }
+
+            int insetX = Math.Min(8, Math.Max(1, rect.Width / 4));
+            int insetY = Math.Min(8, Math.Max(1, rect.Height / 4));
+            bool insideInterior = cursor.X >= rect.Left + insetX
+                && cursor.X < rect.Right - insetX
+                && cursor.Y >= rect.Top + insetY
+                && cursor.Y < rect.Bottom - insetY;
+
+            if (!insideInterior)
+            {
+                int centerX = rect.Left + rect.Width / 2;
+                int centerY = rect.Top + rect.Height / 2;
+                NativeMethods.SetCursorPos(centerX, centerY);
+                DebugHelper.WriteLine($"ScrollingCapture: Repositioned cursor into capture region center ({centerX},{centerY}) for MouseWheel scrolling.");
+            }
+        }
+
+        private static string SafeProcessName(WindowInfo window)
+        {
+            try
+            {
+                string name = window?.ProcessName;
+                return string.IsNullOrEmpty(name) ? "unknown" : name;
+            }
+            catch
+            {
+                return "unknown";
+            }
         }
 
         public void StopCapture()
@@ -209,6 +354,13 @@ namespace ShareX.ScreenCaptureLib
             if (IsCapturing)
             {
                 stopRequested = true;
+                try
+                {
+                    captureCts?.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
             }
         }
 
@@ -223,177 +375,79 @@ namespace ShareX.ScreenCaptureLib
             var selection = await RegionCaptureTasks.GetRectangleRegionAsync(selectionOptions);
             if (selection == null)
             {
+                DebugHelper.WriteLine("ScrollingCapture: Selection cancelled.");
                 return false;
             }
 
             selectedRectangle = selection.Value.Rectangle;
             selectedWindow = selection.Value.WindowInfo;
-            return selectedWindow != null;
-        }
 
-        private bool IsScrollReachedBottom(IntPtr handle)
-        {
-            SCROLLINFO scrollInfo = new SCROLLINFO();
-            scrollInfo.cbSize = (uint)Marshal.SizeOf(scrollInfo);
-            scrollInfo.fMask = (uint)(ScrollInfoMask.SIF_RANGE | ScrollInfoMask.SIF_PAGE | ScrollInfoMask.SIF_TRACKPOS);
-
-            if (NativeMethods.GetScrollInfo(handle, (int)SBOrientation.SB_VERT, ref scrollInfo))
+            if (selectedWindow == null && OperatingSystem.IsWindows() && !selectedRectangle.IsEmpty)
             {
-                return scrollInfo.nMax == scrollInfo.nTrackPos + scrollInfo.nPage - 1;
-            }
-
-            return CompareLastTwoImages();
-        }
-
-        private bool CompareLastTwoImages()
-        {
-            if (lastScreenshot != null && previousScreenshot != null)
-            {
-                return SkiaImageHelpers.CompareImages(lastScreenshot, previousScreenshot);
-            }
-
-            return false;
-        }
-
-        private async Task<Bitmap> CombineImagesAsync(Bitmap result, Bitmap currentImage)
-        {
-            return await Task.Run(() => CombineImages(result, currentImage));
-        }
-
-        private static unsafe int CompareRows(IntPtr first, IntPtr second, int count)
-            => new ReadOnlySpan<byte>(first.ToPointer(), count).SequenceEqual(new ReadOnlySpan<byte>(second.ToPointer(), count)) ? 0 : 1;
-
-        private unsafe Bitmap CombineImages(Bitmap result, Bitmap currentImage)
-        {
-            if (result == null)
-            {
-                status = ScrollingCaptureStatus.Successful;
-
-                return currentImage.Copy();
-            }
-
-            // Rows of both images are addressed with the result's stride below. Each capture is clipped to the current screen, so
-            // a display that changes size mid-capture gives a frame that cannot be stitched on, and comparing it would read past
-            // its pixel buffer. It is treated like a frame with no match: the capture ends with what it has.
-            if (currentImage.Width != result.Width || currentImage.Height > result.Height)
-            {
-                status = ScrollingCaptureStatus.Failed;
-
-                return null;
-            }
-
-            int matchCount = 0;
-            int matchIndex = 0;
-            int matchLimit = currentImage.Height / 2;
-
-            int ignoreSideOffset = Math.Max(50, currentImage.Width / 20);
-            ignoreSideOffset = Math.Min(ignoreSideOffset, currentImage.Width / 3);
-
-            Rectangle rect = new Rectangle(ignoreSideOffset, result.Height - currentImage.Height, currentImage.Width - ignoreSideOffset * 2, currentImage.Height);
-
-            using SkiaPixelBuffer bdResult = new(result, true, PixelAccess.ReadOnly);
-            using SkiaPixelBuffer bdCurrentImage = new(currentImage, true, PixelAccess.ReadOnly);
-            int stride = result.Width * 4;
-            int pixelSize = stride / result.Width;
-            IntPtr resultScan0 = (IntPtr)bdResult.Pointer + pixelSize * ignoreSideOffset;
-            IntPtr currentImageScan0 = (IntPtr)bdCurrentImage.Pointer + pixelSize * ignoreSideOffset;
-            int compareLength = pixelSize * rect.Width;
-
-            int ignoreBottomOffsetMax = currentImage.Height / 3;
-            int ignoreBottomOffset = Math.Max(50, currentImage.Height / 10);
-
-            if (Options.AutoIgnoreBottomEdge)
-            {
-                IntPtr resultScan0Last = resultScan0 + (result.Height - 1) * stride;
-                IntPtr currentImageScan0Last = currentImageScan0 + (currentImage.Height - 1) * stride;
-
-                for (int i = 0; i <= ignoreBottomOffsetMax; i++)
+                selectedWindow = TryResolveWindowFromRectangle(selectedRectangle);
+                if (selectedWindow != null)
                 {
-                    if (CompareRows(resultScan0Last - i * stride, currentImageScan0Last - i * stride, compareLength) != 0)
-                    {
-                        ignoreBottomOffset += i;
-                        break;
-                    }
-                }
-
-                ignoreBottomOffset = Math.Max(ignoreBottomOffset, bestIgnoreBottomOffset);
-            }
-
-            ignoreBottomOffset = Math.Min(ignoreBottomOffset, ignoreBottomOffsetMax);
-
-            int rectBottom = rect.Bottom - ignoreBottomOffset - 1;
-
-            for (int currentImageY = currentImage.Height - 1; currentImageY >= 0 && matchCount < matchLimit; currentImageY--)
-            {
-                int currentMatchCount = 0;
-
-                for (int y = 0; currentImageY - y >= 0 && currentMatchCount < matchLimit; y++)
-                {
-                    if (CompareRows(resultScan0 + ((rectBottom - y) * stride), currentImageScan0 + ((currentImageY - y) * stride), compareLength) == 0)
-                    {
-                        currentMatchCount++;
-                    }
-                    else
-                    {
-                        break;
-                    }
-                }
-
-                if (currentMatchCount > matchCount)
-                {
-                    matchCount = currentMatchCount;
-                    matchIndex = currentImageY;
+                    DebugHelper.WriteLine($"ScrollingCapture: Resolved target window via point fallback (Target={SafeProcessName(selectedWindow)}).");
                 }
             }
 
-            bool bestGuess = false;
-
-            if (matchCount == 0 && bestMatchCount > 0)
+            if (selectedWindow == null)
             {
-                matchCount = bestMatchCount;
-                matchIndex = bestMatchIndex;
-                ignoreBottomOffset = bestIgnoreBottomOffset;
-                bestGuess = true;
+                DebugHelper.WriteLine(
+                    $"ScrollingCapture: Selection failed to resolve a target window for rect {selectedRectangle.X},{selectedRectangle.Y} {selectedRectangle.Width}x{selectedRectangle.Height}.");
+                return false;
             }
 
-            if (matchCount > 0)
-            {
-                int matchHeight = currentImage.Height - matchIndex - 1;
+            return true;
+        }
 
-                if (matchHeight > 0)
+        private static WindowInfo TryResolveWindowFromRectangle(Rectangle rect)
+        {
+            int cx = rect.Left + rect.Width / 2;
+            int cy = rect.Top + rect.Height / 2;
+            int qx = Math.Max(1, rect.Width / 4);
+            int qy = Math.Max(1, rect.Height / 4);
+
+            POINT[] probes =
+            {
+                new(cx, cy),
+                new(rect.Left + qx, rect.Top + qy),
+                new(rect.Right - qx, rect.Top + qy),
+                new(rect.Left + qx, rect.Bottom - qy),
+                new(rect.Right - qx, rect.Bottom - qy)
+            };
+
+            foreach (POINT pt in probes)
+            {
+                IntPtr hwnd = WindowFromPoint(pt);
+                if (hwnd == IntPtr.Zero)
                 {
-                    if (matchCount > bestMatchCount)
-                    {
-                        bestMatchCount = matchCount;
-                        bestMatchIndex = matchIndex;
-                        bestIgnoreBottomOffset = ignoreBottomOffset;
-                    }
-
-                    Bitmap newResult = SkiaImageHelpers.CreateBitmap(result.Width, result.Height - ignoreBottomOffset + matchHeight);
-
-                    using (SKCanvas g = new(newResult))
-                    using (SKPaint paint = new() { BlendMode = SKBlendMode.Src })
-                    {
-                        g.DrawBitmap(result, SKRect.Create(0, 0, result.Width, result.Height - ignoreBottomOffset),
-                            SKRect.Create(0, 0, result.Width, result.Height - ignoreBottomOffset), paint);
-                        g.DrawBitmap(currentImage, SKRect.Create(0, matchIndex + 1, currentImage.Width, matchHeight),
-                            SKRect.Create(0, result.Height - ignoreBottomOffset, currentImage.Width, matchHeight), paint);
-                    }
-
-                    if (bestGuess)
-                    {
-                        status = ScrollingCaptureStatus.PartiallySuccessful;
-                    }
-                    else if (status != ScrollingCaptureStatus.PartiallySuccessful)
-                    {
-                        status = ScrollingCaptureStatus.Successful;
-                    }
-
-                    return newResult;
+                    continue;
                 }
-            }
 
-            status = ScrollingCaptureStatus.Failed;
+                IntPtr root = GetAncestor(hwnd, GA_ROOT);
+                if (root != IntPtr.Zero)
+                {
+                    hwnd = root;
+                }
+
+                WindowInfo candidate = new(hwnd);
+                if (candidate.ProcessId == Environment.ProcessId)
+                {
+                    continue;
+                }
+
+                string className = candidate.ClassName;
+                if (string.Equals(className, "Progman", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(className, "WorkerW", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(className, "Shell_TrayWnd", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(className, "Shell_SecondaryTrayWnd", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                return candidate;
+            }
 
             return null;
         }

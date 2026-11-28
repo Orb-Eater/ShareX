@@ -29,15 +29,14 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Media;
+using ShareX.AvaloniaUI.Imaging;
 using ShareX.AvaloniaUI.Theming;
 using ShareX.HelpersLib;
 using ShareX.Icons;
 using System;
-using System.IO;
 using System.Threading.Tasks;
 using AvaloniaBitmap = Avalonia.Media.Imaging.Bitmap;
 using DrawingBitmap = SkiaSharp.SKBitmap;
-using ImageFormat = SkiaSharp.SKEncodedImageFormat;
 
 namespace ShareX.ScreenCaptureLib;
 
@@ -85,6 +84,7 @@ public partial class ScrollingCaptureWindow : Window
     {
         if (_service.IsCapturing)
         {
+            DebugHelper.WriteLine("ScrollingCapture: Stopping capture via hotkey or Capture button.");
             StatusText.Text = Localization.Strings.ScrollingCaptureWindow_Stopping_capture;
             _service.StopCapture();
             return;
@@ -106,6 +106,7 @@ public partial class ScrollingCaptureWindow : Window
     {
         if (_service.IsCapturing)
         {
+            DebugHelper.WriteLine("ScrollingCapture: Stopping capture because ScrollingCaptureWindow was activated.");
             StatusText.Text = Localization.Strings.ScrollingCaptureWindow_Stopping_capture;
             _service.StopCapture();
         }
@@ -115,6 +116,7 @@ public partial class ScrollingCaptureWindow : Window
     {
         if (_service.IsCapturing)
         {
+            DebugHelper.WriteLine("ScrollingCapture: Stopping capture because ScrollingCaptureWindow is closing.");
             _closeRequested = true;
             _service.StopCapture();
             e.Cancel = true;
@@ -231,6 +233,8 @@ public partial class ScrollingCaptureWindow : Window
         }
     }
 
+    private const int MaxPreviewDimension = 16384;
+
     private void LoadImage(DrawingBitmap? bitmap)
     {
         if (bitmap == null)
@@ -238,19 +242,27 @@ public partial class ScrollingCaptureWindow : Window
             return;
         }
 
-        using MemoryStream stream = new();
-        bitmap.Save(stream, ImageFormat.Png);
-        stream.Position = 0;
-
-        AvaloniaBitmap preview = new(stream);
-        _previewBitmap?.Dispose();
-        _previewBitmap = preview;
-        PreviewImage.Source = preview;
-        PreviewScrollViewer.Offset = default;
-        EmptyState.IsVisible = false;
         ResultSizeText.Text = $"{bitmap.Width}x{bitmap.Height}";
         UploadButton.IsEnabled = true;
         CopyButton.IsEnabled = true;
+
+        try
+        {
+            // Keep full-resolution _service.Result for Upload/Save/Copy, while capping only the GPU preview texture at 16384px.
+            AvaloniaBitmap preview = bitmap.Width > MaxPreviewDimension || bitmap.Height > MaxPreviewDimension
+                ? BitmapConversionHelpers.CreatePreview(bitmap, new PixelSize(MaxPreviewDimension, MaxPreviewDimension), smooth: false)
+                : BitmapConversionHelpers.ToAvaloniBitmap(bitmap);
+
+            _previewBitmap?.Dispose();
+            _previewBitmap = preview;
+            PreviewImage.Source = preview;
+            PreviewScrollViewer.Offset = default;
+            EmptyState.IsVisible = false;
+        }
+        catch (Exception ex)
+        {
+            DebugHelper.WriteException(ex, "ScrollingCapture: Failed to render preview image.");
+        }
     }
 
     private void ResetPreview()

@@ -40,10 +40,14 @@ public partial class ScrollingCaptureRegionWindow : Window
 {
     private const int BorderPixels = 1;
     private const int RegionDiff = 4;
+    private const uint WM_NCHITTEST = 0x0084;
+    private static readonly IntPtr HTTRANSPARENT = new(-1);
+    private const uint OverlayExStyleFlags = (uint)(WindowStyles.WS_EX_TRANSPARENT | WindowStyles.WS_EX_TOOLWINDOW | WindowStyles.WS_EX_NOACTIVATE);
 
     private readonly int _frameWidth;
     private readonly int _frameHeight;
     private readonly PixelPoint _initialPosition;
+    private readonly PixelPoint _centerPosition;
     private double _windowScaling = 1;
 
     public ScrollingCaptureRegionWindow()
@@ -58,12 +62,47 @@ public partial class ScrollingCaptureRegionWindow : Window
         _initialPosition = new PixelPoint(
             regionRectangle.X - BorderPixels,
             regionRectangle.Y - BorderPixels);
+        _centerPosition = new PixelPoint(
+            regionRectangle.X + regionRectangle.Width / 2,
+            regionRectangle.Y + regionRectangle.Height / 2);
+
+        if (OperatingSystem.IsWindows())
+        {
+            Win32Properties.AddWindowStylesCallback(this, OnWindowStyles);
+            Win32Properties.AddWndProcHookCallback(this, OnWndProc);
+        }
 
         InitializeComponent();
         Position = _initialPosition;
         ConfigureGeometry(1);
 
         Opened += OnOpened;
+        Closed += OnClosed;
+    }
+
+    private static (uint style, uint exStyle) OnWindowStyles(uint style, uint exStyle)
+    {
+        return (style, exStyle | OverlayExStyleFlags);
+    }
+
+    private static IntPtr OnWndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (msg == WM_NCHITTEST)
+        {
+            handled = true;
+            return HTTRANSPARENT;
+        }
+
+        return IntPtr.Zero;
+    }
+
+    private void OnClosed(object? sender, EventArgs e)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Win32Properties.RemoveWindowStylesCallback(this, OnWindowStyles);
+            Win32Properties.RemoveWndProcHookCallback(this, OnWndProc);
+        }
     }
 
     private void InitializeComponent()
@@ -89,7 +128,10 @@ public partial class ScrollingCaptureRegionWindow : Window
 
     private double GetScreenScaling()
     {
-        return Screens.ScreenFromPoint(_initialPosition)?.Scaling ?? Screens.Primary?.Scaling ?? 1;
+        return Screens.ScreenFromPoint(_centerPosition)?.Scaling
+            ?? Screens.ScreenFromPoint(_initialPosition)?.Scaling
+            ?? Screens.Primary?.Scaling
+            ?? 1;
     }
 
     private void ApplyClickThroughToolWindowStyle()
@@ -101,7 +143,7 @@ public partial class ScrollingCaptureRegionWindow : Window
         }
 
         WindowInfo info = new(handle);
-        info.ExStyle |= WindowStyles.WS_EX_TRANSPARENT | WindowStyles.WS_EX_TOOLWINDOW;
+        info.ExStyle |= WindowStyles.WS_EX_TRANSPARENT | WindowStyles.WS_EX_TOOLWINDOW | WindowStyles.WS_EX_NOACTIVATE;
     }
 
     private void ApplyNativeFrameRegion()
