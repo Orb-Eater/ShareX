@@ -541,9 +541,7 @@ public static partial class SkiaImageHelpers
 
     private static void WriteOnce(Stream stream, SKData data)
     {
-        ReadOnlySpan<byte> bytes = data.AsSpan();
-        if (stream is MemoryStream ms && ms.Length == 0 && ms.Capacity < bytes.Length) ms.Capacity = bytes.Length;
-        stream.Write(bytes);
+        stream.Write(data.AsSpan());
     }
 
     public static void SaveBMP(SKBitmap bitmap, Stream stream, BMPBitDepth depth = BMPBitDepth.Bit24)
