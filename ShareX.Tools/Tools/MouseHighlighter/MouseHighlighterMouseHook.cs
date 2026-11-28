@@ -73,6 +73,7 @@ internal sealed class MouseHighlighterMouseHook : IDisposable
             PeekMessage(out _, IntPtr.Zero, 0, 0, 0);
             _handle = SetWindowsHookEx(NativeConstants.WH_MOUSE_LL, _callback, NativeMethods.GetModuleHandle(null), 0);
             if (_handle == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+            LowLevelMouseHooks.NoteInstalled();
             initialized.SetResult();
 
             while (Volatile.Read(ref _stopRequested) == 0)
@@ -95,6 +96,7 @@ internal sealed class MouseHighlighterMouseHook : IDisposable
             {
                 NativeMethods.UnhookWindowsHookEx(_handle);
                 _handle = IntPtr.Zero;
+                LowLevelMouseHooks.NoteRemoved();
             }
             GC.KeepAlive(_callback);
         }
