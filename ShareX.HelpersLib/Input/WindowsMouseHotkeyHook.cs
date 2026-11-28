@@ -391,7 +391,9 @@ internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
         {
             // The guard timer keeps running while the hook is wanted, so the next tick tries again.
             Log("SetWindowsHookEx failed, error " + Marshal.GetLastPInvokeError());
+            return;
         }
+        LowLevelMouseHooks.NoteInstalled();
     }
 
     private void RemoveHook()
@@ -401,6 +403,7 @@ internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
             // Fails harmlessly if Windows already dropped the hook.
             UnhookWindowsHookEx(hook);
             hook = 0;
+            LowLevelMouseHooks.NoteRemoved();
         }
     }
 
@@ -414,6 +417,7 @@ internal sealed unsafe class WindowsMouseHotkeyHook : IDisposable
         nint fresh = SetWindowsHookEx(WH_MOUSE_LL, (nint)(delegate* unmanaged<int, nint, nint, nint>)&HookProc, GetModuleHandle(null), 0);
         lastRefreshTick = Environment.TickCount64;
         if (fresh == 0) return; // keep the old one; try again next time
+        // One hook replaces another: LowLevelMouseHooks' count stays the same.
         nint old = hook;
         hook = fresh;
         if (!UnhookWindowsHookEx(old))
