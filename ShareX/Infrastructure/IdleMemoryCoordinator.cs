@@ -59,10 +59,13 @@ internal static class IdleMemoryCoordinator
     private const int DefaultQuietMilliseconds = 8000;
 
     /// <summary>
-    /// Allocated since the last heap tidy before another one is worth its pause (a few milliseconds on ShareX's
-    /// idle heap). One region capture with copy and save allocates about 2-30 MB of large buffers.
+    /// Allocated since the last heap tidy before another one is worth its pause (4-5 ms measured on a small heap;
+    /// each tidy logs its own). One region capture with copy and save allocates about 2-30 MB of large buffers.
     /// </summary>
     internal const long DefaultTidyAllocationThresholdBytes = 32L * 1024 * 1024;
+
+    // Shift, Ctrl, Alt, left and right Windows key.
+    private static readonly int[] ModifierVirtualKeys = [0x10, 0x11, 0x12, 0x5B, 0x5C];
 
     private const int JanitorOffscreenMinCoord = -32000;
     private const int JanitorOffscreenMaxCoord = 32000;
@@ -310,12 +313,12 @@ internal static class IdleMemoryCoordinator
                 DxgiDesktopCapturer.TrimIdle();
             }
 
-            // Captures leave big finished buffers on the large-object heap (the PNG made for the clipboard and the
-            // file grows by doubling, so each capture drops several 0.1-16 MB arrays), and the GC frees those only
-            // in a full collection. With ShareX idle in the tray nothing starts one, so they piled up for hours (a
-            // copy running 17 h held 580 MB of them plus 280 MB of gaps). One compacting full collection here frees
-            // them and hands the room back to Windows.
-            if (!EnableAggressiveGc && ShouldTidyHeap())
+            // Captures leave big finished buffers on the large-object heap (a PNG encoded into a growing stream drops
+            // several 0.1-16 MB arrays), and the GC frees those only in a full collection. With ShareX idle in the
+            // tray nothing starts one, so they piled up for hours (a copy running 17 h held 580 MB of them plus
+            // 280 MB of gaps). One compacting full collection here frees them and closes the gaps, so the heap stops
+            // growing with use; the GC may keep part of the freed room committed for reuse.
+            if (!EnableAggressiveGc && ShouldTidyHeap() && !MouseHookMayBeInstalled())
             {
                 if (!CanReleaseOnUi(ticket, token))
                 {
@@ -377,13 +380,49 @@ internal static class IdleMemoryCoordinator
     private static bool ShouldTidyHeap() =>
         GC.GetTotalAllocatedBytes(precise: false) - Volatile.Read(ref _allocatedAtLastTidy) >= TidyAllocationThresholdBytes;
 
+    // A blocking collection pauses every managed thread, ShareX's low-level mouse hooks too (mouse hotkeys while a
+    // modifier is held, the mouse highlighter), and while such a hook is installed Windows holds every mouse event on
+    // the PC until it answers. So the tidy waits while one may be on: a modifier key held, a fullscreen app (a game) in
+    // front, or the mouse highlighter running. The next idle pass tries again.
+    private static bool MouseHookMayBeInstalled()
+    {
+        if (ShareX.Tools.MouseHighlighterManager.IsManuallyActive || ShareX.Tools.MouseHighlighterManager.IsRecordingActive)
+        {
+            return true;
+        }
+
+        if (!OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+
+        foreach (int key in ModifierVirtualKeys)
+        {
+            if ((GetAsyncKeyState(key) & 0x8000) != 0)
+            {
+                return true;
+            }
+        }
+
+        return CaptureHelpers.IsActiveWindowFullscreen();
+    }
+
     private static void TidyHeap()
     {
+        long before = GC.GetTotalMemory(forceFullCollection: false);
         GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
         Volatile.Write(ref _allocatedAtLastTidy, GC.GetTotalAllocatedBytes(precise: false));
         Interlocked.Increment(ref _heapTidyCount);
+
+        GCMemoryInfo info = GC.GetGCMemoryInfo(GCKind.FullBlocking);
+        double pauseMs = info.PauseDurations.Length > 0 ? info.PauseDurations[0].TotalMilliseconds : -1;
+        DebugHelper.WriteLine($"Idle heap tidy: pause {pauseMs:F1} ms, heap {before / 1048576.0:F1} -> " +
+            $"{GC.GetTotalMemory(forceFullCollection: false) / 1048576.0:F1} MB, GC committed {info.TotalCommittedBytes / 1048576.0:F1} MB.");
     }
+
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int virtualKey);
 
     internal static bool CanReleaseOnUi(long ticket, CancellationToken token)
     {
