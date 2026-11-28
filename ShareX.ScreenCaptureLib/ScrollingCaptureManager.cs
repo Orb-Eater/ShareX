@@ -91,6 +91,7 @@ namespace ShareX.ScreenCaptureLib
                 int capturedFrames = 0;
 
                 ScrollingCaptureRegionWindow regionWindow = null;
+                (POINT From, POINT To)? movedCursor = null;
                 using ScrollingCaptureStitcher stitcher = new();
                 using CancellationTokenSource cts = new();
                 captureCts = cts;
@@ -129,7 +130,7 @@ namespace ShareX.ScreenCaptureLib
 
                             if (Options.ScrollMethod == ScrollMethod.MouseWheel)
                             {
-                                EnsureCursorInsideRegion(selectedRectangle);
+                                movedCursor = EnsureCursorInsideRegion(selectedRectangle);
                             }
                         }
 
@@ -148,6 +149,118 @@ namespace ShareX.ScreenCaptureLib
 
                         bool retriedFirstScroll = false;
                         bool loggedFirstRoi = false;
+                        bool justBackedUpWheel = false;
+                        ScrollMethod scrollMethod = Options.ScrollMethod;
+                        int wheelAmount = Math.Max(1, Options.ScrollAmount);
+
+                        // Browsers ignore scroll messages, keys go to whatever has focus (often a text box), and Page Down
+                        // scrolls almost a full screen, leaving an overlap a page's own title bar can cover completely.
+                        // So when the chosen method gives no usable first scroll, switch to the mouse wheel once, which
+                        // scrolls whatever is under the cursor by a stitchable amount.
+                        bool CanSwitchToMouseWheel() => OperatingSystem.IsWindows() && scrollMethod != ScrollMethod.MouseWheel
+                            && stitcher.StitchedFrameCount == 1 && !stopRequested;
+
+                        async Task SwitchToMouseWheelAsync(string why, bool scrollBack)
+                        {
+                            DebugHelper.WriteLine($"ScrollingCapture: {scrollMethod} gave no usable first scroll ({why}); " +
+                                (scrollBack ? "scrolling back and " : "") + "switching to MouseWheel.");
+
+                            // Move the cursor first so any hover effect settles during the wait instead of mid-capture.
+                            bool cursorMovedNow = false;
+                            if (movedCursor == null)
+                            {
+                                movedCursor = EnsureCursorInsideRegion(selectedRectangle);
+                                cursorMovedNow = movedCursor != null;
+                            }
+
+                            if (scrollBack)
+                            {
+                                SendScrollInput(scrollMethod, reverse: true);
+                                await DelayCancelableAsync(Math.Max(Options.ScrollDelay, 150), cts.Token);
+                            }
+                            else if (cursorMovedNow)
+                            {
+                                await DelayCancelableAsync(Math.Clamp(Options.ScrollDelay, 100, 200), cts.Token);
+                            }
+
+                            scrollMethod = ScrollMethod.MouseWheel;
+                            wheelAmount = Math.Clamp(Options.ScrollAmount, 1, 3);
+                            retriedFirstScroll = false;
+                            justBackedUpWheel = false;
+
+                            if (stopRequested)
+                            {
+                                return; // keep the first frame as the result
+                            }
+
+                            if (!scrollBack)
+                            {
+                                if (cursorMovedNow)
+                                {
+                                    // Re-capture a settled reference frame so hover UI triggered by moving the cursor matches frame 2.
+                                    stitcher.Reset();
+                                }
+                                else
+                                {
+                                    // The page never moved, so frame 1 is still exact; start scrolling with the wheel directly.
+                                    SendScrollInput(scrollMethod, reverse: false, wheelAmount);
+                                    if (Options.ScrollDelay > 0)
+                                    {
+                                        await DelayCancelableAsync(Options.ScrollDelay, cts.Token);
+                                    }
+                                }
+
+                                return;
+                            }
+
+                            // Check where the scroll-back actually landed against frame 1: exact return or undershoot keeps
+                            // frame 1 intact (no lost content); overshoot resets and starts fresh from the current view.
+                            using Bitmap afterBack = screenshot.CaptureRectangle(selectedRectangle);
+                            if (afterBack == null)
+                            {
+                                stopReason = "CaptureReturnedNull";
+                                DebugHelper.WriteLine($"ScrollingCapture: Post-scroll-back capture returned null for rect {selectedRectangle.Width}x{selectedRectangle.Height}.");
+                                status = stitcher.StitchedFrameCount == 0
+                                    ? ScrollingCaptureStatus.Failed
+                                    : ScrollingCaptureStatus.PartiallySuccessful;
+                                stopRequested = true;
+                                return;
+                            }
+
+                            capturedFrames++;
+                            StitchResult backStitch = await Task.Run(() => stitcher.AddFrame(afterBack, Options.AutoIgnoreBottomEdge));
+
+                            if (backStitch.Outcome == StitchOutcome.Matched || backStitch.Outcome == StitchOutcome.Guessed)
+                            {
+                                DebugHelper.WriteLine($"ScrollingCapture: Scroll-back landed below frame 1; kept frame 1 and stitched ({backStitch.FormatSummary()}).");
+                                if (backStitch.Outcome == StitchOutcome.Guessed)
+                                {
+                                    status = ScrollingCaptureStatus.PartiallySuccessful;
+                                }
+                                else if (status != ScrollingCaptureStatus.PartiallySuccessful)
+                                {
+                                    status = ScrollingCaptureStatus.Successful;
+                                }
+                            }
+                            else if (backStitch.Outcome != StitchOutcome.NoMovement)
+                            {
+                                DebugHelper.WriteLine($"ScrollingCapture: Scroll-back did not land at or below frame 1 ({backStitch.FormatSummary()}); starting fresh from current view.");
+                                stitcher.Reset();
+                                await Task.Run(() => stitcher.AddFrame(afterBack, Options.AutoIgnoreBottomEdge));
+                                status = ScrollingCaptureStatus.Successful;
+                            }
+
+                            if (stopRequested)
+                            {
+                                return;
+                            }
+
+                            SendScrollInput(scrollMethod, reverse: false, wheelAmount);
+                            if (Options.ScrollDelay > 0)
+                            {
+                                await DelayCancelableAsync(Options.ScrollDelay, cts.Token);
+                            }
+                        }
 
                         while (!stopRequested)
                         {
@@ -175,12 +288,34 @@ namespace ShareX.ScreenCaptureLib
                             }
                             else if (stitch.Outcome == StitchOutcome.NoMovement)
                             {
+                                if (justBackedUpWheel)
+                                {
+                                    // Backing up landed back on the previous frame (e.g. clamped at the top of the page);
+                                    // send one forward scroll at the smaller step instead of stopping early.
+                                    justBackedUpWheel = false;
+                                    if (stopRequested)
+                                    {
+                                        stopReason = "StoppedByUser";
+                                        break;
+                                    }
+
+                                    SendScrollInput(scrollMethod, reverse: false, wheelAmount);
+                                    await DelayCancelableAsync(Math.Max(Options.ScrollDelay, 150), cts.Token);
+                                    continue;
+                                }
+
                                 if (stitcher.StitchedFrameCount == 1 && !retriedFirstScroll)
                                 {
                                     retriedFirstScroll = true;
                                     int settleDelay = Math.Clamp(Options.ScrollDelay, 150, 350);
                                     DebugHelper.WriteLine($"ScrollingCapture: No movement after first scroll ({stitch.FormatSummary()}); waiting {settleDelay}ms to re-check.");
                                     await DelayCancelableAsync(settleDelay, cts.Token);
+                                    continue;
+                                }
+
+                                if (CanSwitchToMouseWheel())
+                                {
+                                    await SwitchToMouseWheelAsync("no movement", scrollBack: false);
                                     continue;
                                 }
 
@@ -218,6 +353,29 @@ namespace ShareX.ScreenCaptureLib
                             }
                             else
                             {
+                                if (stitch.Outcome == StitchOutcome.Failed && CanSwitchToMouseWheel())
+                                {
+                                    await SwitchToMouseWheelAsync($"stitch failed on frame {capturedFrames}: {stitch.FormatSummary()}", scrollBack: true);
+                                    continue;
+                                }
+
+                                // If a large mouse-wheel step left too little usable overlap (e.g. Amount=6 under a tall
+                                // translucent header), halve the step and back up by the difference so the overlap grows.
+                                if (stitch.Outcome == StitchOutcome.Failed && OperatingSystem.IsWindows()
+                                    && scrollMethod == ScrollMethod.MouseWheel && wheelAmount > 1 && !stopRequested)
+                                {
+                                    int nextAmount = Math.Max(1, wheelAmount / 2);
+                                    int backNotches = wheelAmount - nextAmount;
+                                    DebugHelper.WriteLine(
+                                        $"ScrollingCapture: Stitch failed at MouseWheel amount={wheelAmount} on frame {capturedFrames} in {stitchTimer.ElapsedMilliseconds}ms " +
+                                        $"({stitch.FormatSummary()}); scrolling back {backNotches} and retrying with amount={nextAmount}.");
+                                    wheelAmount = nextAmount;
+                                    justBackedUpWheel = true;
+                                    SendScrollInput(ScrollMethod.MouseWheel, reverse: true, backNotches);
+                                    await DelayCancelableAsync(Math.Max(Options.ScrollDelay, 150), cts.Token);
+                                    continue;
+                                }
+
                                 status = ScrollingCaptureStatus.Failed;
                                 stopReason = stitch.Reason;
                                 DebugHelper.WriteLine($"ScrollingCapture: Stitch failed on frame {capturedFrames} in {stitchTimer.ElapsedMilliseconds}ms ({stitch.FormatSummary()}).");
@@ -230,7 +388,8 @@ namespace ShareX.ScreenCaptureLib
                                 break;
                             }
 
-                            SendScrollInput();
+                            justBackedUpWheel = false;
+                            SendScrollInput(scrollMethod, reverse: false, scrollMethod == ScrollMethod.MouseWheel ? wheelAmount : null);
 
                             if (Options.ScrollDelay > 0)
                             {
@@ -247,6 +406,11 @@ namespace ShareX.ScreenCaptureLib
                         {
                             Result = await Task.Run(() => stitcher.BuildResult());
                         }
+
+                        if (Result == null)
+                        {
+                            status = ScrollingCaptureStatus.Failed;
+                        }
                     }
                 }
                 catch (Exception ex)
@@ -258,6 +422,7 @@ namespace ShareX.ScreenCaptureLib
                 {
                     captureCts = null;
                     regionWindow?.Close();
+                    RestoreCursor(movedCursor);
 
                     IsCapturing = false;
                     totalTimer.Stop();
@@ -288,36 +453,40 @@ namespace ShareX.ScreenCaptureLib
             }
         }
 
-        private void SendScrollInput()
+        private void SendScrollInput(ScrollMethod method, bool reverse = false, int? amountOverride = null)
         {
-            switch (Options.ScrollMethod)
+            int amount = Math.Max(1, amountOverride ?? Options.ScrollAmount);
+            switch (method)
             {
                 case ScrollMethod.MouseWheel:
-                    InputHelpers.SendMouseWheel(-120 * Options.ScrollAmount);
+                    InputHelpers.SendMouseWheel((reverse ? 120 : -120) * amount);
                     break;
                 case ScrollMethod.DownArrow:
-                    for (int i = 0; i < Options.ScrollAmount; i++)
+                    for (int i = 0; i < amount; i++)
                     {
-                        InputHelpers.SendKeyPress(VirtualKeyCode.DOWN);
+                        InputHelpers.SendKeyPress(reverse ? VirtualKeyCode.UP : VirtualKeyCode.DOWN);
                     }
                     break;
                 case ScrollMethod.PageDown:
-                    InputHelpers.SendKeyPress(VirtualKeyCode.NEXT);
+                    InputHelpers.SendKeyPress(reverse ? VirtualKeyCode.PRIOR : VirtualKeyCode.NEXT);
                     break;
                 case ScrollMethod.ScrollMessage:
-                    for (int i = 0; i < Options.ScrollAmount; i++)
+                    for (int i = 0; i < amount; i++)
                     {
-                        NativeMethods.SendMessage(selectedWindow.Handle, (int)WindowsMessages.VSCROLL, (int)ScrollBarCommands.SB_LINEDOWN, 0);
+                        NativeMethods.SendMessage(selectedWindow.Handle, (int)WindowsMessages.VSCROLL,
+                            (int)(reverse ? ScrollBarCommands.SB_LINEUP : ScrollBarCommands.SB_LINEDOWN), 0);
                     }
                     break;
             }
         }
 
-        private static void EnsureCursorInsideRegion(Rectangle rect)
+        // Moves the cursor to the region's centre when it is not inside, so wheel input scrolls the captured window.
+        // Returns where it was and where it went, or null when it was already inside.
+        private static (POINT From, POINT To)? EnsureCursorInsideRegion(Rectangle rect)
         {
             if (!NativeMethods.GetCursorPos(out POINT cursor))
             {
-                return;
+                return null;
             }
 
             int insetX = Math.Min(8, Math.Max(1, rect.Width / 4));
@@ -327,12 +496,24 @@ namespace ShareX.ScreenCaptureLib
                 && cursor.Y >= rect.Top + insetY
                 && cursor.Y < rect.Bottom - insetY;
 
-            if (!insideInterior)
+            if (insideInterior)
             {
-                int centerX = rect.Left + rect.Width / 2;
-                int centerY = rect.Top + rect.Height / 2;
-                NativeMethods.SetCursorPos(centerX, centerY);
-                DebugHelper.WriteLine($"ScrollingCapture: Repositioned cursor into capture region center ({centerX},{centerY}) for MouseWheel scrolling.");
+                return null;
+            }
+
+            int centerX = rect.Left + rect.Width / 2;
+            int centerY = rect.Top + rect.Height / 2;
+            NativeMethods.SetCursorPos(centerX, centerY);
+            DebugHelper.WriteLine($"ScrollingCapture: Repositioned cursor into capture region center ({centerX},{centerY}) for MouseWheel scrolling.");
+            return (cursor, new POINT(centerX, centerY));
+        }
+
+        // Puts the cursor back after the capture, unless the user has moved it since.
+        private static void RestoreCursor((POINT From, POINT To)? moved)
+        {
+            if (moved is { } m && NativeMethods.GetCursorPos(out POINT now) && now.X == m.To.X && now.Y == m.To.Y)
+            {
+                NativeMethods.SetCursorPos(m.From.X, m.From.Y);
             }
         }
 
