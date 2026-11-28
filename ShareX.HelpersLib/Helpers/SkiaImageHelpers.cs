@@ -524,7 +524,24 @@ public static partial class SkiaImageHelpers
         using SKImage image = SKImage.FromBitmap(bitmap);
         using SKData data = image.Encode(format, Math.Clamp(quality, 0, 100));
         if (data == null) throw new InvalidDataException($"Image encoding failed: {format}.");
-        data.SaveTo(stream);
+        WriteOnce(stream, data);
+    }
+
+    // Skia's encoders, and SKData.SaveTo, write a few KB at a time. An unsized MemoryStream then grows by doubling, so
+    // a picture of some MB leaves a chain of dead 0.25-8 MiB arrays until the next full collection. Encode into Skia's
+    // own memory instead and copy the result once, into a MemoryStream sized to fit.
+    private static bool EncodeOnce(Stream stream, Func<SKWStream, bool> encode)
+    {
+        using SKDynamicMemoryWStream native = new();
+        if (!encode(native)) return false;
+        using SKData data = native.DetachAsData();
+        WriteOnce(stream, data);
+        return true;
+    }
+
+    private static void WriteOnce(Stream stream, SKData data)
+    {
+        stream.Write(data.AsSpan());
     }
 
     public static void SaveBMP(SKBitmap bitmap, Stream stream, BMPBitDepth depth = BMPBitDepth.Bit24)
@@ -624,7 +641,7 @@ public static partial class SkiaImageHelpers
         SKJpegEncoderDownsample subsampling = SKJpegEncoderDownsample.Downsample420)
     {
         using SKPixmap pixels = bitmap.PeekPixels();
-        if (!pixels.Encode(stream, GetJPEGEncoderOptions(quality, subsampling)))
+        if (!EncodeOnce(stream, output => pixels.Encode(output, GetJPEGEncoderOptions(quality, subsampling))))
             throw new InvalidDataException("Image encoding failed: Jpeg.");
     }
 
@@ -643,7 +660,7 @@ public static partial class SkiaImageHelpers
     public static void SaveWebP(SKBitmap bitmap, Stream stream, SKWebpEncoderOptions options)
     {
         using SKPixmap pixels = bitmap.PeekPixels();
-        if (!pixels.Encode(stream, options))
+        if (!EncodeOnce(stream, output => pixels.Encode(output, options)))
             throw new InvalidDataException("Image encoding failed: Webp.");
     }
     public static MemoryStream SavePNG(SKBitmap bitmap, PNGBitDepth depth)
@@ -713,9 +730,13 @@ public static partial class SkiaImageHelpers
         }
 
         PngSkiaDispatchCount++;
-        // Stage bounded saves so even an unseekable destination is untouched on rejection.
-        using MemoryStream staged = sizeLimit == long.MaxValue ? null : new MemoryStream();
-        using SizeLimitedWStream output = new(staged ?? stream, sizeLimit);
+        // Unbounded saves encode into Skia's own memory and are copied once (see EncodeOnce). Stage bounded saves so
+        // even an unseekable destination is untouched on rejection.
+        bool bounded = sizeLimit != long.MaxValue;
+        using MemoryStream staged = bounded ? new MemoryStream() : null;
+        using SizeLimitedWStream limited = bounded ? new(staged, sizeLimit) : null;
+        using SKDynamicMemoryWStream native = bounded ? null : new();
+        SKWStream output = bounded ? limited : native;
         bool encoded;
         bool opaqueOutput = withinBounds && (depth == PNGBitDepth.Bit24 || depth == PNGBitDepth.Automatic &&
             (bitmap.AlphaType == SKAlphaType.Opaque || !(transparent ?? IsImageTransparent(bitmap))));
@@ -750,8 +771,13 @@ public static partial class SkiaImageHelpers
             encoded = pixels.Encode(output, options);
         }
 
-        if (!encoded && !output.SizeLimitExceeded) throw new InvalidDataException("Image encoding failed: Png.");
-        if (encoded) staged?.WriteTo(stream);
+        if (!encoded && !(limited?.SizeLimitExceeded ?? false)) throw new InvalidDataException("Image encoding failed: Png.");
+        if (encoded && bounded) staged.WriteTo(stream);
+        else if (encoded)
+        {
+            using SKData data = native.DetachAsData();
+            WriteOnce(stream, data);
+        }
         return encoded;
     }
 
