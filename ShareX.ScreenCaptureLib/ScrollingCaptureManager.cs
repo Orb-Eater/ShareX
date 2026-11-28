@@ -148,6 +148,32 @@ namespace ShareX.ScreenCaptureLib
 
                         bool retriedFirstScroll = false;
                         bool loggedFirstRoi = false;
+                        ScrollMethod scrollMethod = Options.ScrollMethod;
+
+                        // Browsers ignore scroll messages, keys go to whatever has focus (often a text box), and Page Down
+                        // scrolls almost a full screen, leaving an overlap a page's own title bar can cover completely.
+                        // So when the chosen method gives no usable first scroll, switch to the mouse wheel once, which
+                        // scrolls whatever is under the cursor by a stitchable amount.
+                        bool CanSwitchToMouseWheel() => OperatingSystem.IsWindows() && scrollMethod != ScrollMethod.MouseWheel
+                            && stitcher.StitchedFrameCount == 1 && !stopRequested;
+
+                        async Task SwitchToMouseWheelAsync(string why, bool scrollBack)
+                        {
+                            DebugHelper.WriteLine($"ScrollingCapture: {scrollMethod} gave no usable first scroll ({why}); " +
+                                (scrollBack ? "scrolling back and " : "") + "switching to MouseWheel.");
+
+                            if (scrollBack)
+                            {
+                                SendScrollInput(scrollMethod, reverse: true);
+                                await DelayCancelableAsync(Math.Max(Options.ScrollDelay, 150), cts.Token);
+                            }
+
+                            scrollMethod = ScrollMethod.MouseWheel;
+                            retriedFirstScroll = false;
+                            EnsureCursorInsideRegion(selectedRectangle);
+                            SendScrollInput(scrollMethod);
+                            await DelayCancelableAsync(Math.Max(Options.ScrollDelay, 150), cts.Token);
+                        }
 
                         while (!stopRequested)
                         {
@@ -181,6 +207,12 @@ namespace ShareX.ScreenCaptureLib
                                     int settleDelay = Math.Clamp(Options.ScrollDelay, 150, 350);
                                     DebugHelper.WriteLine($"ScrollingCapture: No movement after first scroll ({stitch.FormatSummary()}); waiting {settleDelay}ms to re-check.");
                                     await DelayCancelableAsync(settleDelay, cts.Token);
+                                    continue;
+                                }
+
+                                if (CanSwitchToMouseWheel())
+                                {
+                                    await SwitchToMouseWheelAsync("no movement", scrollBack: false);
                                     continue;
                                 }
 
@@ -218,6 +250,12 @@ namespace ShareX.ScreenCaptureLib
                             }
                             else
                             {
+                                if (CanSwitchToMouseWheel())
+                                {
+                                    await SwitchToMouseWheelAsync($"stitch failed on frame {capturedFrames}: {stitch.FormatSummary()}", scrollBack: true);
+                                    continue;
+                                }
+
                                 status = ScrollingCaptureStatus.Failed;
                                 stopReason = stitch.Reason;
                                 DebugHelper.WriteLine($"ScrollingCapture: Stitch failed on frame {capturedFrames} in {stitchTimer.ElapsedMilliseconds}ms ({stitch.FormatSummary()}).");
@@ -230,7 +268,7 @@ namespace ShareX.ScreenCaptureLib
                                 break;
                             }
 
-                            SendScrollInput();
+                            SendScrollInput(scrollMethod);
 
                             if (Options.ScrollDelay > 0)
                             {
@@ -288,26 +326,27 @@ namespace ShareX.ScreenCaptureLib
             }
         }
 
-        private void SendScrollInput()
+        private void SendScrollInput(ScrollMethod method, bool reverse = false)
         {
-            switch (Options.ScrollMethod)
+            switch (method)
             {
                 case ScrollMethod.MouseWheel:
-                    InputHelpers.SendMouseWheel(-120 * Options.ScrollAmount);
+                    InputHelpers.SendMouseWheel((reverse ? 120 : -120) * Options.ScrollAmount);
                     break;
                 case ScrollMethod.DownArrow:
                     for (int i = 0; i < Options.ScrollAmount; i++)
                     {
-                        InputHelpers.SendKeyPress(VirtualKeyCode.DOWN);
+                        InputHelpers.SendKeyPress(reverse ? VirtualKeyCode.UP : VirtualKeyCode.DOWN);
                     }
                     break;
                 case ScrollMethod.PageDown:
-                    InputHelpers.SendKeyPress(VirtualKeyCode.NEXT);
+                    InputHelpers.SendKeyPress(reverse ? VirtualKeyCode.PRIOR : VirtualKeyCode.NEXT);
                     break;
                 case ScrollMethod.ScrollMessage:
                     for (int i = 0; i < Options.ScrollAmount; i++)
                     {
-                        NativeMethods.SendMessage(selectedWindow.Handle, (int)WindowsMessages.VSCROLL, (int)ScrollBarCommands.SB_LINEDOWN, 0);
+                        NativeMethods.SendMessage(selectedWindow.Handle, (int)WindowsMessages.VSCROLL,
+                            (int)(reverse ? ScrollBarCommands.SB_LINEUP : ScrollBarCommands.SB_LINEDOWN), 0);
                     }
                     break;
             }
