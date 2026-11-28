@@ -1670,32 +1670,21 @@ namespace ShareX.ScreenCaptureLib
                 }
             }
 
-            // For a real shift, leave out mismatching rows at the overlap's two ends. Those rows sit at the viewport's top
-            // and bottom edges, where pages put fixed see-through things over the scrolling content (a glass title bar,
-            // a fade-out mask, a floating "scroll to end" button); with a small overlap they can be a large part of it.
-            // Each end drops up to its last bad row within 25 % of the overlap (at most 100 px), and only while at least
-            // half the overlap stays: a small perfect core (two look-alike list rows lined up) must not beat the real
-            // shift. dy = 0 (did anything move?) always looks at every row.
+            // For a real shift, leave out fixed bands at the overlap's two ends. Those rows sit at the viewport's top and
+            // bottom edges, where pages put fixed see-through things over the scrolling content (a glass title bar, a
+            // fade-out mask, a floating "scroll to end" button), so they never match. The bands depend only on the
+            // viewport and the overlap, never on which rows matched, so every candidate is judged on the same rows and
+            // a wrong shift (look-alike list rows one row apart) gains nothing from them. Each band is up to 96 px
+            // (a tenth of the viewport), shrunk so at least a third of the overlap is still compared; overlaps under
+            // 160 px are too thin to spare any rows. dy = 0 (did anything move?) always looks at every row.
             int lead = 0;
             int trail = 0;
-            if (dy > 0)
+            if (dy > 0 && overlap >= 160)
             {
-                int edgeRows = (int)(Math.Min(overlap * 0.25, 100) / yStep);
-                for (int i = 0; i < edgeRows && i < rows; i++)
-                {
-                    if (!IsGoodRow(rowSamples[i], rowMatched[i])) lead = i + 1;
-                }
-
-                for (int i = 0; i < edgeRows && i < rows; i++)
-                {
-                    if (!IsGoodRow(rowSamples[rows - 1 - i], rowMatched[rows - 1 - i])) trail = i + 1;
-                }
-
-                if ((rows - lead - trail) * yStep < Math.Max(Math.Min(overlap, 40), overlap / 2))
-                {
-                    lead = 0;
-                    trail = 0;
-                }
+                int band = Math.Min(96, roiH / 10);
+                band = Math.Min(band, (overlap - overlap / 3) / 2);
+                lead = Math.Min(rows, band / yStep);
+                trail = Math.Min(rows - lead, band / yStep);
             }
 
             long totalPixels = 0;
