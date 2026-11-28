@@ -41,7 +41,6 @@ using ShareX.ScreenCaptureLib.Presentation.RegionCapture;
 using SkiaSharp;
 using System;
 using System.Collections.Generic;
-using System.Runtime;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -91,8 +90,10 @@ internal static class IdleMemoryCoordinator
     private static int _releaseSkippedCount;
     private static int _heapTidyCount;
     // Allocation total and full-collection count when a full collection was last seen (ours or the runtime's).
-    private static long _allocatedAtLastFullGc;
-    private static int _fullGcCountSeen;
+    // Counting starts when ShareX first uses this class (at start-up): starting from zero made the first idle pass
+    // only take the count and skip its tidy, because start-up itself runs full collections.
+    private static long _allocatedAtLastFullGc = GC.GetTotalAllocatedBytes(precise: false);
+    private static int _fullGcCountSeen = GC.CollectionCount(GC.MaxGeneration);
 
     internal static int QuietDelayMilliseconds { get; set; } = DefaultQuietMilliseconds;
     internal static long TidyAllocationThresholdBytes { get; set; } = DefaultTidyAllocationThresholdBytes;
@@ -320,8 +321,7 @@ internal static class IdleMemoryCoordinator
             // Captures leave big finished buffers on the large-object heap (a PNG encoded into a growing stream drops
             // several 0.1-16 MB arrays), and the GC frees those only in a full collection. When the runtime stops
             // running those on its own they pile up (a copy running 17 h held 580 MB of them plus 280 MB of gaps).
-            // Then one compacting full collection here frees them and closes the gaps, so the heap stops growing
-            // with use; the GC may keep part of the freed room committed for reuse.
+            // Then one full collection here frees them, closes the gaps and gives the freed memory back to Windows.
             if (!EnableAggressiveGc && ShouldTidyHeap() && !MouseHookMayBeInstalled())
             {
                 if (!CanReleaseOnUi(ticket, token))
@@ -432,8 +432,10 @@ internal static class IdleMemoryCoordinator
     private static void TidyHeap()
     {
         long before = GC.GetTotalMemory(forceFullCollection: false);
-        GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
-        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+        // Aggressive compacts every generation, the large-object heap included, and decommits the freed room. A forced
+        // compacting collection freed the heap but kept the room committed (probe: heap 1042 -> 363 MB, committed
+        // stayed at 1010 MB), so the process's memory did not go down.
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
         NoteFullCollection(GC.CollectionCount(GC.MaxGeneration));
         Interlocked.Increment(ref _heapTidyCount);
 
