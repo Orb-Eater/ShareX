@@ -218,6 +218,12 @@ namespace ShareX.ScreenCaptureLib
                             using Bitmap afterBack = screenshot.CaptureRectangle(selectedRectangle);
                             if (afterBack == null)
                             {
+                                stopReason = "CaptureReturnedNull";
+                                DebugHelper.WriteLine($"ScrollingCapture: Post-scroll-back capture returned null for rect {selectedRectangle.Width}x{selectedRectangle.Height}.");
+                                status = stitcher.StitchedFrameCount == 0
+                                    ? ScrollingCaptureStatus.Failed
+                                    : ScrollingCaptureStatus.PartiallySuccessful;
+                                stopRequested = true;
                                 return;
                             }
 
@@ -287,6 +293,12 @@ namespace ShareX.ScreenCaptureLib
                                     // Backing up landed back on the previous frame (e.g. clamped at the top of the page);
                                     // send one forward scroll at the smaller step instead of stopping early.
                                     justBackedUpWheel = false;
+                                    if (stopRequested)
+                                    {
+                                        stopReason = "StoppedByUser";
+                                        break;
+                                    }
+
                                     SendScrollInput(scrollMethod, reverse: false, wheelAmount);
                                     await DelayCancelableAsync(Math.Max(Options.ScrollDelay, 150), cts.Token);
                                     continue;
