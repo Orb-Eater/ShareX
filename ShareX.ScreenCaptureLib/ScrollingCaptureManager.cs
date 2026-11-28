@@ -91,6 +91,7 @@ namespace ShareX.ScreenCaptureLib
                 int capturedFrames = 0;
 
                 ScrollingCaptureRegionWindow regionWindow = null;
+                (POINT From, POINT To)? movedCursor = null;
                 using ScrollingCaptureStitcher stitcher = new();
                 using CancellationTokenSource cts = new();
                 captureCts = cts;
@@ -129,7 +130,7 @@ namespace ShareX.ScreenCaptureLib
 
                             if (Options.ScrollMethod == ScrollMethod.MouseWheel)
                             {
-                                EnsureCursorInsideRegion(selectedRectangle);
+                                movedCursor = EnsureCursorInsideRegion(selectedRectangle);
                             }
                         }
 
@@ -170,9 +171,16 @@ namespace ShareX.ScreenCaptureLib
 
                             scrollMethod = ScrollMethod.MouseWheel;
                             retriedFirstScroll = false;
-                            EnsureCursorInsideRegion(selectedRectangle);
-                            SendScrollInput(scrollMethod);
-                            await DelayCancelableAsync(Math.Max(Options.ScrollDelay, 150), cts.Token);
+
+                            if (stopRequested)
+                            {
+                                return; // keep the first frame as the result
+                            }
+
+                            // Start over from wherever the page is now, so a scroll back that lands a little off cannot
+                            // leave a gap or look like scrolling up.
+                            stitcher.Reset();
+                            movedCursor ??= EnsureCursorInsideRegion(selectedRectangle);
                         }
 
                         while (!stopRequested)
@@ -296,6 +304,7 @@ namespace ShareX.ScreenCaptureLib
                 {
                     captureCts = null;
                     regionWindow?.Close();
+                    RestoreCursor(movedCursor);
 
                     IsCapturing = false;
                     totalTimer.Stop();
@@ -352,11 +361,13 @@ namespace ShareX.ScreenCaptureLib
             }
         }
 
-        private static void EnsureCursorInsideRegion(Rectangle rect)
+        // Moves the cursor to the region's centre when it is not inside, so wheel input scrolls the captured window.
+        // Returns where it was and where it went, or null when it was already inside.
+        private static (POINT From, POINT To)? EnsureCursorInsideRegion(Rectangle rect)
         {
             if (!NativeMethods.GetCursorPos(out POINT cursor))
             {
-                return;
+                return null;
             }
 
             int insetX = Math.Min(8, Math.Max(1, rect.Width / 4));
@@ -366,12 +377,24 @@ namespace ShareX.ScreenCaptureLib
                 && cursor.Y >= rect.Top + insetY
                 && cursor.Y < rect.Bottom - insetY;
 
-            if (!insideInterior)
+            if (insideInterior)
             {
-                int centerX = rect.Left + rect.Width / 2;
-                int centerY = rect.Top + rect.Height / 2;
-                NativeMethods.SetCursorPos(centerX, centerY);
-                DebugHelper.WriteLine($"ScrollingCapture: Repositioned cursor into capture region center ({centerX},{centerY}) for MouseWheel scrolling.");
+                return null;
+            }
+
+            int centerX = rect.Left + rect.Width / 2;
+            int centerY = rect.Top + rect.Height / 2;
+            NativeMethods.SetCursorPos(centerX, centerY);
+            DebugHelper.WriteLine($"ScrollingCapture: Repositioned cursor into capture region center ({centerX},{centerY}) for MouseWheel scrolling.");
+            return (cursor, new POINT(centerX, centerY));
+        }
+
+        // Puts the cursor back after the capture, unless the user has moved it since.
+        private static void RestoreCursor((POINT From, POINT To)? moved)
+        {
+            if (moved is { } m && NativeMethods.GetCursorPos(out POINT now) && now.X == m.To.X && now.Y == m.To.Y)
+            {
+                NativeMethods.SetCursorPos(m.From.X, m.From.Y);
             }
         }
 
