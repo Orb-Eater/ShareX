@@ -60,13 +60,10 @@ internal static class IdleMemoryCoordinator
     /// <summary>
     /// Allocated without any full collection by the runtime itself before the heap tidy runs. One region capture with
     /// copy and save allocates about 2-30 MB. While the runtime keeps collecting the old generation on its own (the
-    /// usual case), the tidy never runs: a tidy then gained little and made the next captures ~10 ms slower (it left
-    /// the GC with small budgets, so a full collection landed during the next burst).
+    /// usual case), the tidy rarely runs (in no normal-use test): a tidy then gained little and made the next captures
+    /// ~10 ms slower (it left the GC with small budgets, so a full collection landed during the next burst).
     /// </summary>
     internal const long DefaultTidyAllocationThresholdBytes = 64L * 1024 * 1024;
-
-    // Shift, Ctrl, Alt, left and right Windows key.
-    private static readonly int[] ModifierVirtualKeys = [0x10, 0x11, 0x12, 0x5B, 0x5C];
 
     private const int JanitorOffscreenMinCoord = -32000;
     private const int JanitorOffscreenMaxCoord = 32000;
@@ -322,7 +319,7 @@ internal static class IdleMemoryCoordinator
             // several 0.1-16 MB arrays), and the GC frees those only in a full collection. When the runtime stops
             // running those on its own they pile up (a copy running 17 h held 580 MB of them plus 280 MB of gaps).
             // Then one full collection here frees them, closes the gaps and gives the freed memory back to Windows.
-            if (!EnableAggressiveGc && ShouldTidyHeap() && !MouseHookMayBeInstalled())
+            if (!EnableAggressiveGc && ShouldTidyHeap() && !MustWaitWithTidy())
             {
                 if (!CanReleaseOnUi(ticket, token))
                 {
@@ -402,38 +399,22 @@ internal static class IdleMemoryCoordinator
         Volatile.Write(ref _allocatedAtLastFullGc, GC.GetTotalAllocatedBytes(precise: false));
     }
 
-    // A blocking collection pauses every managed thread, ShareX's low-level mouse hooks too (mouse hotkeys while a
-    // modifier is held, the mouse highlighter), and while such a hook is installed Windows holds every mouse event on
-    // the PC until it answers. So the tidy waits while one may be on: a modifier key held, a fullscreen app (a game) in
-    // front, or the mouse highlighter running. The next idle pass tries again.
-    private static bool MouseHookMayBeInstalled()
+    // A blocking collection pauses every managed thread, ShareX's low-level mouse hooks too (mouse hotkeys, the mouse
+    // highlighter), and while one is installed Windows holds every mouse event on the PC until it answers. So the tidy
+    // waits while one is installed, or while a fullscreen app (a game) is in front. The next idle pass tries again.
+    private static bool MustWaitWithTidy()
     {
-        if (ShareX.Tools.MouseHighlighterManager.IsManuallyActive || ShareX.Tools.MouseHighlighterManager.IsRecordingActive)
-        {
-            return true;
-        }
-
-        if (!OperatingSystem.IsWindows())
-        {
-            return false;
-        }
-
-        foreach (int key in ModifierVirtualKeys)
-        {
-            if ((GetAsyncKeyState(key) & 0x8000) != 0)
-            {
-                return true;
-            }
-        }
-
-        return CaptureHelpers.IsActiveWindowFullscreen();
+        return LowLevelMouseHooks.AnyInstalled || (OperatingSystem.IsWindows() && CaptureHelpers.IsActiveWindowFullscreen());
     }
 
     private static void TidyHeap()
     {
+        // Checked again on this thread, just before the pause, in case a hook was installed meanwhile.
+        if (LowLevelMouseHooks.AnyInstalled) return;
+
         long before = GC.GetTotalMemory(forceFullCollection: false);
         // Aggressive compacts every generation, the large-object heap included, and decommits the freed room. A forced
-        // compacting collection freed the heap but kept the room committed (probe: heap 1042 -> 363 MB, committed
+        // compacting collection freed the heap but kept the room committed (probe: heap 1049 -> 363 MB, committed
         // stayed at 1010 MB), so the process's memory did not go down.
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
         NoteFullCollection(GC.CollectionCount(GC.MaxGeneration));
@@ -444,9 +425,6 @@ internal static class IdleMemoryCoordinator
         DebugHelper.WriteLine($"Idle heap tidy: pause {pauseMs:F1} ms, heap {before / 1048576.0:F1} -> " +
             $"{GC.GetTotalMemory(forceFullCollection: false) / 1048576.0:F1} MB, GC committed {info.TotalCommittedBytes / 1048576.0:F1} MB.");
     }
-
-    [DllImport("user32.dll")]
-    private static extern short GetAsyncKeyState(int virtualKey);
 
     internal static bool CanReleaseOnUi(long ticket, CancellationToken token)
     {
