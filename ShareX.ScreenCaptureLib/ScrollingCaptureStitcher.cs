@@ -141,12 +141,23 @@ namespace ShareX.ScreenCaptureLib
         public void Reset()
         {
             Dispose();
+            frameWidth = 0;
+            frameHeight = 0;
             committedHeight = 0;
             pendingStartY = 0;
             lastGoodDy = 0;
             hasEstablishedViewport = false;
+            estActiveLeft = 0;
+            estActiveRight = 0;
+            estPaneLeft = 0;
+            estPaneRight = 0;
+            estVpTop = 0;
+            estVpBottom = 0;
             hasLeftStaticSidebar = false;
             hasRightStaticSidebar = false;
+            unionPaneLeft = 0;
+            unionPaneRight = 0;
+            finalFooterTop = 0;
             StitchedFrameCount = 0;
         }
 
@@ -1243,7 +1254,7 @@ namespace ShareX.ScreenCaptureLib
             {
                 if (pass == 1)
                 {
-                    if (hasValid && bestValid.OverallMatch >= 0.98 && bestValid.TexturedMatch >= 0.95 && bestValid.GoodRowRatio >= 0.95)
+                    if (hasValid && bestValid.OverallMatch >= 0.94 && bestValid.TexturedMatch >= 0.88 && bestValid.GoodRowRatio >= 0.88)
                     {
                         break;
                     }
@@ -1620,72 +1631,17 @@ namespace ShareX.ScreenCaptureLib
 
             int xStep = Math.Max(1, roiW / 256);
             int yStep = Math.Max(1, overlap / 320);
-            int rows = (overlap + yStep - 1) / yStep;
-            int[] drift = new int[DriftSegmentCount(xLeft, xRight, xStep) * 3];
-            int[] rowSamples = new int[rows];
-            int[] rowMatched = new int[rows];
-            int[] rowTextured = new int[rows];
-            int[] rowTexturedMatched = new int[rows];
-            long[] rowDiff = new long[rows];
+            int maxRowSamples = (roiW + xStep - 1) / xStep;
+            int segments = Math.Max(1, (maxRowSamples + DriftSegmentSamples - 1) / DriftSegmentSamples);
+            // At dy = 0 a fixed background is identical in both frames, so drift could only hide real change.
+            bool allowDrift = dy > 0 && segments >= 3;
 
-            for (int i = 0; i < rows; i++)
-            {
-                int k = i * yStep;
-                byte* pRow = prev.RowPtr(yTop + dy + k);
-                byte* cRow = curr.RowPtr(yTop + k);
-                int prevOff = xLeft * 4;
-
-                // At dy = 0 a fixed background is identical in both frames, so drift could only hide real change.
-                if (dy > 0)
-                {
-                    EstimateRowDrift(pRow, cRow, xLeft, xRight, xStep, drift);
-                }
-
-                for (int x = xLeft; x < xRight; x += xStep)
-                {
-                    int off = x * 4;
-                    int seg = ((x - xLeft) / xStep / DriftSegmentSamples) * 3;
-                    int db = DriftExcess(pRow[off] - cRow[off], drift[seg]);
-                    int dg = DriftExcess(pRow[off + 1] - cRow[off + 1], drift[seg + 1]);
-                    int dr = DriftExcess(pRow[off + 2] - cRow[off + 2], drift[seg + 2]);
-                    int maxD = Math.Max(db, Math.Max(dg, dr));
-
-                    bool prevEdge = x > xLeft && MaxRgbDiff(pRow + off, pRow + prevOff) > StaticEdgeTol;
-                    bool currEdge = x > xLeft && MaxRgbDiff(cRow + off, cRow + prevOff) > StaticEdgeTol;
-
-                    // Drift only explains a smooth tint. An edge that is in one frame and not the other is different
-                    // content (say a card's border against blank page), so that pixel must match without the drift.
-                    bool isMatch = maxD <= MatchDiffTol && (prevEdge == currEdge || MaxRgbDiff(pRow + off, cRow + off) <= MatchDiffTol);
-                    rowSamples[i]++;
-                    if (isMatch) rowMatched[i]++;
-                    rowDiff[i] += Math.Min(db + dg + dr, 192);
-
-                    if (prevEdge || currEdge)
-                    {
-                        rowTextured[i]++;
-                        if (isMatch) rowTexturedMatched[i]++;
-                    }
-
-                    prevOff = off;
-                }
-            }
-
-            // For a real shift, leave out fixed bands at the overlap's two ends. Those rows sit at the viewport's top and
-            // bottom edges, where pages put fixed see-through things over the scrolling content (a glass title bar, a
-            // fade-out mask, a floating "scroll to end" button), so they never match. The bands depend only on the
-            // viewport and the overlap, never on which rows matched, so every candidate is judged on the same rows and
-            // a wrong shift (look-alike list rows one row apart) gains nothing from them. Each band is up to 96 px
-            // (a tenth of the viewport), shrunk so at least a third of the overlap is still compared; overlaps under
-            // 160 px are too thin to spare any rows. dy = 0 (did anything move?) always looks at every row.
-            int lead = 0;
-            int trail = 0;
-            if (dy > 0 && overlap >= 160)
-            {
-                int band = Math.Min(96, roiH / 10);
-                band = Math.Min(band, (overlap - overlap / 3) / 2);
-                lead = Math.Min(rows, band / yStep);
-                trail = Math.Min(rows - lead, band / yStep);
-            }
+            int* rawDrift = stackalloc int[segments <= 32 ? segments * 3 : 1];
+            int* drift = stackalloc int[segments <= 32 ? segments * 3 : 1];
+            byte* edgeFlags = stackalloc byte[maxRowSamples <= 512 ? maxRowSamples : 1];
+            int[] rawDriftHeap = segments > 32 ? new int[segments * 3] : null;
+            int[] driftHeap = segments > 32 ? new int[segments * 3] : null;
+            byte[] edgeFlagsHeap = maxRowSamples > 512 ? new byte[maxRowSamples] : null;
 
             long totalPixels = 0;
             long matchedPixels = 0;
@@ -1695,17 +1651,170 @@ namespace ShareX.ScreenCaptureLib
             int sampledRows = 0;
             int goodRows = 0;
 
-            for (int i = lead; i < rows - trail; i++)
+            fixed (int* pRawDriftHeap = rawDriftHeap)
+            fixed (int* pDriftHeap = driftHeap)
+            fixed (byte* pEdgeFlagsHeap = edgeFlagsHeap)
             {
-                totalPixels += rowSamples[i];
-                matchedPixels += rowMatched[i];
-                texturedPixels += rowTextured[i];
-                matchedTexturedPixels += rowTexturedMatched[i];
-                sumDiff += rowDiff[i];
-                sampledRows++;
-                if (IsGoodRow(rowSamples[i], rowMatched[i]))
+                int* rawDriftPtr = rawDriftHeap != null ? pRawDriftHeap : rawDrift;
+                int* driftPtr = driftHeap != null ? pDriftHeap : drift;
+                byte* edgeFlagsPtr = edgeFlagsHeap != null ? pEdgeFlagsHeap : edgeFlags;
+
+                for (int k = 0; k < overlap; k += yStep)
                 {
-                    goodRows++;
+                    byte* pRow = prev.RowPtr(yTop + dy + k);
+                    byte* cRow = curr.RowPtr(yTop + k);
+                    int prevOff = xLeft * 4;
+                    int rowSamples = 0;
+                    int rowMatched = 0;
+                    int rowTextured = 0;
+                    int rowTexturedMatched = 0;
+                    long rowDiff = 0;
+                    bool anyRawDrift = false;
+
+                    int x = xLeft;
+                    for (int s = 0; s < segments; s++)
+                    {
+                        int sb = 0, sg = 0, sr = 0, sc = 0;
+                        int segEnd = Math.Min(xRight, x + DriftSegmentSamples * xStep);
+
+                        for (; x < segEnd; x += xStep)
+                        {
+                            int off = x * 4;
+                            int sdb = pRow[off] - cRow[off];
+                            int sdg = pRow[off + 1] - cRow[off + 1];
+                            int sdr = pRow[off + 2] - cRow[off + 2];
+                            int ab = sdb < 0 ? -sdb : sdb;
+                            int ag = sdg < 0 ? -sdg : sdg;
+                            int ar = sdr < 0 ? -sdr : sdr;
+                            int rawMaxD = ab >= ag ? (ab >= ar ? ab : ar) : (ag >= ar ? ag : ar);
+
+                            bool prevEdge = x > xLeft && MaxRgbDiff(pRow + off, pRow + prevOff) > StaticEdgeTol;
+                            bool currEdge = x > xLeft && MaxRgbDiff(cRow + off, cRow + prevOff) > StaticEdgeTol;
+
+                            bool isRawMatch = rawMaxD <= MatchDiffTol;
+                            if (isRawMatch) rowMatched++;
+                            int rawSum = ab + ag + ar;
+                            rowDiff += rawSum > 192 ? 192 : rawSum;
+
+                            if (prevEdge || currEdge)
+                            {
+                                rowTextured++;
+                                if (isRawMatch) rowTexturedMatched++;
+                            }
+
+                            if (allowDrift)
+                            {
+                                // 0 = flat both, 1 = edge both, 2 = one-sided edge matching raw, 3 = one-sided edge mismatching raw
+                                edgeFlagsPtr[rowSamples] = (byte)(prevEdge == currEdge ? (prevEdge ? 1 : 0) : (isRawMatch ? 2 : 3));
+                                if (x > xLeft && !prevEdge && !currEdge)
+                                {
+                                    sb += sdb;
+                                    sg += sdg;
+                                    sr += sdr;
+                                    sc++;
+                                }
+                            }
+
+                            rowSamples++;
+                            prevOff = off;
+                        }
+
+                        if (allowDrift)
+                        {
+                            int baseS = s * 3;
+                            if (sc >= 4)
+                            {
+                                int db = Math.Clamp(sb / sc, -MaxBackgroundDrift, MaxBackgroundDrift);
+                                int dg = Math.Clamp(sg / sc, -MaxBackgroundDrift, MaxBackgroundDrift);
+                                int dr = Math.Clamp(sr / sc, -MaxBackgroundDrift, MaxBackgroundDrift);
+                                rawDriftPtr[baseS] = db;
+                                rawDriftPtr[baseS + 1] = dg;
+                                rawDriftPtr[baseS + 2] = dr;
+                                if ((db | dg | dr) != 0) anyRawDrift = true;
+                            }
+                            else
+                            {
+                                rawDriftPtr[baseS] = 0;
+                                rawDriftPtr[baseS + 1] = 0;
+                                rawDriftPtr[baseS + 2] = 0;
+                            }
+                        }
+                    }
+
+                    // Only re-score with background drift on rows that actually differ AND have a smooth neighbour-shared tint shift.
+                    if (allowDrift && rowDiff > 0 && anyRawDrift)
+                    {
+                        bool anyDrift = false;
+                        for (int s = 0; s < segments; s++)
+                        {
+                            int a = Math.Clamp(s - 1, 0, segments - 3);
+                            int a0 = a * 3;
+                            int mb = Median3(rawDriftPtr[a0], rawDriftPtr[a0 + 3], rawDriftPtr[a0 + 6]);
+                            int mg = Median3(rawDriftPtr[a0 + 1], rawDriftPtr[a0 + 4], rawDriftPtr[a0 + 7]);
+                            int mr = Median3(rawDriftPtr[a0 + 2], rawDriftPtr[a0 + 5], rawDriftPtr[a0 + 8]);
+                            int baseS = s * 3;
+                            driftPtr[baseS] = mb;
+                            driftPtr[baseS + 1] = mg;
+                            driftPtr[baseS + 2] = mr;
+                            if ((mb | mg | mr) != 0) anyDrift = true;
+                        }
+
+                        if (anyDrift)
+                        {
+                            rowMatched = 0;
+                            rowTexturedMatched = 0;
+                            rowDiff = 0;
+                            int idx = 0;
+                            int x2 = xLeft;
+
+                            for (int s = 0; s < segments; s++)
+                            {
+                                int baseS = s * 3;
+                                int dB = driftPtr[baseS];
+                                int dG = driftPtr[baseS + 1];
+                                int dR = driftPtr[baseS + 2];
+                                int lowB = dB < 0 ? dB : 0, highB = dB > 0 ? dB : 0;
+                                int lowG = dG < 0 ? dG : 0, highG = dG > 0 ? dG : 0;
+                                int lowR = dR < 0 ? dR : 0, highR = dR > 0 ? dR : 0;
+                                int segEnd = Math.Min(xRight, x2 + DriftSegmentSamples * xStep);
+
+                                for (; x2 < segEnd; x2 += xStep, idx++)
+                                {
+                                    int off = x2 * 4;
+                                    int diffB = pRow[off] - cRow[off];
+                                    int diffG = pRow[off + 1] - cRow[off + 1];
+                                    int diffR = pRow[off + 2] - cRow[off + 2];
+                                    int db = diffB < lowB ? lowB - diffB : (diffB > highB ? diffB - highB : 0);
+                                    int dg = diffG < lowG ? lowG - diffG : (diffG > highG ? diffG - highG : 0);
+                                    int dr = diffR < lowR ? lowR - diffR : (diffR > highR ? diffR - highR : 0);
+                                    int maxD = db >= dg ? (db >= dr ? db : dr) : (dg >= dr ? dg : dr);
+                                    byte ef = edgeFlagsPtr[idx];
+
+                                    // Drift only explains a smooth tint. An edge that is in one frame and not the other is
+                                    // different content (say a card's border against blank page), so it must match raw.
+                                    if (ef != 3 && maxD <= MatchDiffTol)
+                                    {
+                                        rowMatched++;
+                                        if (ef != 0) rowTexturedMatched++;
+                                    }
+
+                                    int dSum = db + dg + dr;
+                                    rowDiff += dSum > 192 ? 192 : dSum;
+                                }
+                            }
+                        }
+                    }
+
+                    totalPixels += rowSamples;
+                    matchedPixels += rowMatched;
+                    texturedPixels += rowTextured;
+                    matchedTexturedPixels += rowTexturedMatched;
+                    sumDiff += rowDiff;
+                    sampledRows++;
+                    if (IsGoodRow(rowSamples, rowMatched))
+                    {
+                        goodRows++;
+                    }
                 }
             }
 
@@ -1736,7 +1845,7 @@ namespace ShareX.ScreenCaptureLib
             return Math.Max(1, (samples + DriftSegmentSamples - 1) / DriftSegmentSamples);
         }
 
-        private static unsafe void EstimateRowDrift(byte* pRow, byte* cRow, int xLeft, int xRight, int xStep, int[] drift)
+        private static unsafe void EstimateRowDrift(byte* pRow, byte* cRow, int xLeft, int xRight, int xStep, Span<int> drift)
         {
             int segments = drift.Length / 3;
             int sample = 0;
@@ -1774,7 +1883,7 @@ namespace ShareX.ScreenCaptureLib
             // three). That stops a narrow thing that moved, such as a scrollbar thumb over its track, passing as drift.
             if (segments >= 3)
             {
-                Span<int> raw = stackalloc int[drift.Length];
+                Span<int> raw = drift.Length <= 96 ? stackalloc int[drift.Length] : new int[drift.Length];
                 drift.CopyTo(raw);
                 for (int s = 0; s < segments; s++)
                 {
@@ -1787,7 +1896,7 @@ namespace ShareX.ScreenCaptureLib
             }
             else
             {
-                Array.Clear(drift);
+                drift.Clear();
             }
         }
 
@@ -1821,7 +1930,8 @@ namespace ShareX.ScreenCaptureLib
             int checkW = checkRight - xLeft;
             int xStep = Math.Max(1, checkW / 256);
             int searchFloor = Math.Max(minCutY, maxCutY - Math.Min(120, maxCutY - minCutY));
-            int[] drift = new int[DriftSegmentCount(xLeft, checkRight, xStep) * 3];
+            int driftLen = DriftSegmentCount(xLeft, checkRight, xStep) * 3;
+            Span<int> drift = driftLen <= 96 ? stackalloc int[driftLen] : new int[driftLen];
 
             // Scan the bottom overlap zone [searchFloor, maxCutY) to detect any floating bottom overlay (e.g. a "scroll to bottom" button hovering above the composer).
             int highestDriftOverlayRow = -1;
@@ -1921,6 +2031,64 @@ namespace ShareX.ScreenCaptureLib
                 }
             }
 
+            // On a plain-background page (where blank lines match raw), if a tall bottom fade or overlay reaches the top
+            // of the 120px seam window, keep scanning upward (up to 240px) until a clean gap clears it. Fixed-background
+            // pages have no raw-clean rows in the window and stay on the drift result so seams never climb into top chrome.
+            if (anyRawCleanRow && highestRawOverlayRow >= 0 && highestRawOverlayRow <= searchFloor + 24 && searchFloor > minCutY)
+            {
+                int extFloor = Math.Max(minCutY, maxCutY - Math.Min(240, maxCutY - minCutY));
+                int cleanStreak = 0;
+
+                for (int y = searchFloor - 1; y >= extFloor; y--)
+                {
+                    int cy = y - dy;
+                    if (y < 0 || y >= prev.Height || cy < 0 || cy >= curr.Height)
+                    {
+                        continue;
+                    }
+
+                    byte* pRow = prev.RowPtr(y);
+                    byte* cRow = curr.RowPtr(cy);
+                    int rawMatched = 0;
+                    int total = 0;
+                    int curRawMismatchRun = 0;
+                    int maxRawMismatchRun = 0;
+
+                    for (int x = xLeft; x < checkRight; x += xStep)
+                    {
+                        int off = x * 4;
+                        if (MaxRgbDiff(pRow + off, cRow + off) <= MatchDiffTol)
+                        {
+                            rawMatched++;
+                            curRawMismatchRun = 0;
+                        }
+                        else if (++curRawMismatchRun > maxRawMismatchRun)
+                        {
+                            maxRawMismatchRun = curRawMismatchRun;
+                        }
+
+                        total++;
+                    }
+
+                    if (total == 0)
+                    {
+                        continue;
+                    }
+
+                    double rawRatio = (double)rawMatched / total;
+                    bool hasRawOverlay = rawRatio < 0.985 || (maxRawMismatchRun >= 3 && maxRawMismatchRun * xStep >= 16);
+                    if (hasRawOverlay)
+                    {
+                        highestRawOverlayRow = y;
+                        cleanStreak = 0;
+                    }
+                    else if (++cleanStreak >= 48)
+                    {
+                        break;
+                    }
+                }
+            }
+
             // Judge overlays on plain pixel differences, which also catch a full-width fade mask. Only when no row is clean
             // that way (a fixed background tints them all) use the drift-tolerant result instead.
             int highestOverlayRow = anyRawCleanRow ? highestRawOverlayRow : highestDriftOverlayRow;
@@ -1935,6 +2103,11 @@ namespace ShareX.ScreenCaptureLib
             if (aboveOverlay >= minCutY)
             {
                 return aboveOverlay;
+            }
+
+            if (anyRawCleanRow && highestRawOverlayRow - 1 >= minCutY)
+            {
+                return highestRawOverlayRow - 1;
             }
 
             return Math.Clamp(cleanestCutY, minCutY, maxCutY);
