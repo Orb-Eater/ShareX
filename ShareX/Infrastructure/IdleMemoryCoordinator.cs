@@ -41,6 +41,7 @@ using ShareX.ScreenCaptureLib.Presentation.RegionCapture;
 using SkiaSharp;
 using System;
 using System.Collections.Generic;
+using System.Runtime;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -50,11 +51,19 @@ namespace ShareX;
 /// <summary>
 /// Quiet-period coordinator that releases ShareX-owned transient caches (Skia resource cache, FastPngWriter
 /// private buffer pool, DXGI desktop duplications/staging textures, and ANGLE D3D11 device trim) after 8 seconds
-/// of inactivity without process-wide working-set eviction or periodic re-eviction.
+/// of inactivity, plus one compacting full collection once enough has been allocated since the last one, without
+/// process-wide working-set eviction or periodic re-eviction.
 /// </summary>
 internal static class IdleMemoryCoordinator
 {
     private const int DefaultQuietMilliseconds = 8000;
+
+    /// <summary>
+    /// Allocated since the last heap tidy before another one is worth its pause (a few milliseconds on ShareX's
+    /// idle heap). One region capture with copy and save allocates about 2-30 MB of large buffers.
+    /// </summary>
+    internal const long DefaultTidyAllocationThresholdBytes = 32L * 1024 * 1024;
+
     private const int JanitorOffscreenMinCoord = -32000;
     private const int JanitorOffscreenMaxCoord = 32000;
 
@@ -75,8 +84,12 @@ internal static class IdleMemoryCoordinator
 
     private static int _releaseCompletedCount;
     private static int _releaseSkippedCount;
+    private static int _heapTidyCount;
+    private static long _allocatedAtLastTidy;
 
     internal static int QuietDelayMilliseconds { get; set; } = DefaultQuietMilliseconds;
+    internal static long TidyAllocationThresholdBytes { get; set; } = DefaultTidyAllocationThresholdBytes;
+    internal static int HeapTidyCount => Volatile.Read(ref _heapTidyCount);
 
     /// <summary>
     /// Disabled in the shipping scoped-cache baseline; toggled only by local M8 runtime-choice benchmarks to
@@ -180,7 +193,10 @@ internal static class IdleMemoryCoordinator
         CancelQuietly(previous);
         Volatile.Write(ref _releaseCompletedCount, 0);
         Volatile.Write(ref _releaseSkippedCount, 0);
+        Volatile.Write(ref _heapTidyCount, 0);
+        Volatile.Write(ref _allocatedAtLastTidy, 0);
         QuietDelayMilliseconds = DefaultQuietMilliseconds;
+        TidyAllocationThresholdBytes = DefaultTidyAllocationThresholdBytes;
         EnableAggressiveGc = false;
     }
 
@@ -294,6 +310,22 @@ internal static class IdleMemoryCoordinator
                 DxgiDesktopCapturer.TrimIdle();
             }
 
+            // Captures leave big finished buffers on the large-object heap (the PNG made for the clipboard and the
+            // file grows by doubling, so each capture drops several 0.1-16 MB arrays), and the GC frees those only
+            // in a full collection. With ShareX idle in the tray nothing starts one, so they piled up for hours (a
+            // copy running 17 h held 580 MB of them plus 280 MB of gaps). One compacting full collection here frees
+            // them and hands the room back to Windows.
+            if (!EnableAggressiveGc && ShouldTidyHeap())
+            {
+                if (!CanReleaseOnUi(ticket, token))
+                {
+                    Interlocked.Increment(ref _releaseSkippedCount);
+                    return;
+                }
+
+                await Task.Run(TidyHeap);
+            }
+
             if (EnableAggressiveGc)
             {
                 if (!CanReleaseOnUi(ticket, token))
@@ -340,6 +372,17 @@ internal static class IdleMemoryCoordinator
                 ReleaseGate.Release();
             }
         }
+    }
+
+    private static bool ShouldTidyHeap() =>
+        GC.GetTotalAllocatedBytes(precise: false) - Volatile.Read(ref _allocatedAtLastTidy) >= TidyAllocationThresholdBytes;
+
+    private static void TidyHeap()
+    {
+        GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+        Volatile.Write(ref _allocatedAtLastTidy, GC.GetTotalAllocatedBytes(precise: false));
+        Interlocked.Increment(ref _heapTidyCount);
     }
 
     internal static bool CanReleaseOnUi(long ticket, CancellationToken token)
