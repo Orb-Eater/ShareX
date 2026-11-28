@@ -61,8 +61,8 @@ internal static class IdleMemoryCoordinator
     /// Allocated without any full collection by the runtime itself before the heap tidy runs. One region capture with
     /// copy and save allocates about 2-30 MB. While the runtime keeps collecting the old generation on its own (the
     /// usual case), the tidy rarely runs (in no normal-use test): a tidy then gains little, and the next few captures
-    /// after one are ~14 ms slower (M8 AB/BA with a forced tidy: 41.8 -> 55.6 ms; the GC starts again from small,
-    /// decommitted budgets).
+    /// after one are ~14 ms slower (M8 AB/BA with a forced tidy: 41.8 -> 55.6 ms; the GC restarts from small budgets, so
+    /// an extra full collection lands during those captures).
     /// </summary>
     internal const long DefaultTidyAllocationThresholdBytes = 64L * 1024 * 1024;
 
