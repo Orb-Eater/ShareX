@@ -59,10 +59,12 @@ internal static class IdleMemoryCoordinator
     private const int DefaultQuietMilliseconds = 8000;
 
     /// <summary>
-    /// Allocated since the last heap tidy before another one is worth its pause (4-5 ms measured on a small heap;
-    /// each tidy logs its own). One region capture with copy and save allocates about 2-30 MB of large buffers.
+    /// Allocated without any full collection by the runtime itself before the heap tidy runs. One region capture with
+    /// copy and save allocates about 2-30 MB. While the runtime keeps collecting the old generation on its own (the
+    /// usual case), the tidy never runs: a tidy then gained little and made the next captures ~10 ms slower (it left
+    /// the GC with small budgets, so a full collection landed during the next burst).
     /// </summary>
-    internal const long DefaultTidyAllocationThresholdBytes = 32L * 1024 * 1024;
+    internal const long DefaultTidyAllocationThresholdBytes = 64L * 1024 * 1024;
 
     // Shift, Ctrl, Alt, left and right Windows key.
     private static readonly int[] ModifierVirtualKeys = [0x10, 0x11, 0x12, 0x5B, 0x5C];
@@ -88,7 +90,9 @@ internal static class IdleMemoryCoordinator
     private static int _releaseCompletedCount;
     private static int _releaseSkippedCount;
     private static int _heapTidyCount;
-    private static long _allocatedAtLastTidy;
+    // Allocation total and full-collection count when a full collection was last seen (ours or the runtime's).
+    private static long _allocatedAtLastFullGc;
+    private static int _fullGcCountSeen;
 
     internal static int QuietDelayMilliseconds { get; set; } = DefaultQuietMilliseconds;
     internal static long TidyAllocationThresholdBytes { get; set; } = DefaultTidyAllocationThresholdBytes;
@@ -197,7 +201,7 @@ internal static class IdleMemoryCoordinator
         Volatile.Write(ref _releaseCompletedCount, 0);
         Volatile.Write(ref _releaseSkippedCount, 0);
         Volatile.Write(ref _heapTidyCount, 0);
-        Volatile.Write(ref _allocatedAtLastTidy, 0);
+        NoteFullCollection(GC.CollectionCount(GC.MaxGeneration));
         QuietDelayMilliseconds = DefaultQuietMilliseconds;
         TidyAllocationThresholdBytes = DefaultTidyAllocationThresholdBytes;
         EnableAggressiveGc = false;
@@ -314,10 +318,10 @@ internal static class IdleMemoryCoordinator
             }
 
             // Captures leave big finished buffers on the large-object heap (a PNG encoded into a growing stream drops
-            // several 0.1-16 MB arrays), and the GC frees those only in a full collection. With ShareX idle in the
-            // tray nothing starts one, so they piled up for hours (a copy running 17 h held 580 MB of them plus
-            // 280 MB of gaps). One compacting full collection here frees them and closes the gaps, so the heap stops
-            // growing with use; the GC may keep part of the freed room committed for reuse.
+            // several 0.1-16 MB arrays), and the GC frees those only in a full collection. When the runtime stops
+            // running those on its own they pile up (a copy running 17 h held 580 MB of them plus 280 MB of gaps).
+            // Then one compacting full collection here frees them and closes the gaps, so the heap stops growing
+            // with use; the GC may keep part of the freed room committed for reuse.
             if (!EnableAggressiveGc && ShouldTidyHeap() && !MouseHookMayBeInstalled())
             {
                 if (!CanReleaseOnUi(ticket, token))
@@ -377,8 +381,26 @@ internal static class IdleMemoryCoordinator
         }
     }
 
-    private static bool ShouldTidyHeap() =>
-        GC.GetTotalAllocatedBytes(precise: false) - Volatile.Read(ref _allocatedAtLastTidy) >= TidyAllocationThresholdBytes;
+    // Finished large buffers pile up only when the runtime stops running full collections on its own (in a copy
+    // whose big font cache made the GC wait for hours). So: tidy only after the threshold has been allocated with no
+    // full collection since the last one seen; any full collection the runtime ran itself resets the count.
+    private static bool ShouldTidyHeap()
+    {
+        int fullGcs = GC.CollectionCount(GC.MaxGeneration);
+        if (fullGcs != Volatile.Read(ref _fullGcCountSeen))
+        {
+            NoteFullCollection(fullGcs);
+            return false;
+        }
+
+        return GC.GetTotalAllocatedBytes(precise: false) - Volatile.Read(ref _allocatedAtLastFullGc) >= TidyAllocationThresholdBytes;
+    }
+
+    private static void NoteFullCollection(int fullGcCount)
+    {
+        Volatile.Write(ref _fullGcCountSeen, fullGcCount);
+        Volatile.Write(ref _allocatedAtLastFullGc, GC.GetTotalAllocatedBytes(precise: false));
+    }
 
     // A blocking collection pauses every managed thread, ShareX's low-level mouse hooks too (mouse hotkeys while a
     // modifier is held, the mouse highlighter), and while such a hook is installed Windows holds every mouse event on
@@ -412,7 +434,7 @@ internal static class IdleMemoryCoordinator
         long before = GC.GetTotalMemory(forceFullCollection: false);
         GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
-        Volatile.Write(ref _allocatedAtLastTidy, GC.GetTotalAllocatedBytes(precise: false));
+        NoteFullCollection(GC.CollectionCount(GC.MaxGeneration));
         Interlocked.Increment(ref _heapTidyCount);
 
         GCMemoryInfo info = GC.GetGCMemoryInfo(GCKind.FullBlocking);
