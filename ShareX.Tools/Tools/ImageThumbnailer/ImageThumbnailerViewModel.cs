@@ -213,6 +213,7 @@ public sealed partial class ImageThumbnailerViewModel : ViewModelBase
             }
 
             using Bitmap thumbnail = SkiaImageHelpers.CreateThumbnail(source, (int)Width, (int)Height);
+            SkiaEncodingGuard.EnsureJpegSupported(thumbnail);
             using Bitmap output = SkiaImageHelpers.FillBackground(thumbnail, Color.White);
             string sourceName = Path.GetFileNameWithoutExtension(filePath);
             string outputPath = Path.Combine(OutputFolderPath, OutputFileName.Replace("$filename", sourceName));

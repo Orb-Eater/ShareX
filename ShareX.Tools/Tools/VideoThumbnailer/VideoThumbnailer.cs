@@ -128,7 +128,14 @@ namespace ShareX.Tools
                 {
                     using (SKBitmap img = CombineScreenshots(tempThumbnails))
                     {
-                        string tempFilePath = Path.Combine(GetOutputDirectory(), Path.GetFileNameWithoutExtension(MediaPath) + Options.FilenameSuffix + "." + Options.ImageFormat.GetFileExtension());
+                        EImageFormat format = Options.ImageFormat;
+                        if (format == EImageFormat.JPEG && !SkiaImageHelpers.CanEncodeJpeg(img))
+                        {
+                            DebugHelper.WriteLine($"Video thumbnailer JPEG encoding skipped: image dimensions {img.Width}x{img.Height} exceed maximum JPEG dimension {SkiaImageHelpers.MaxJpegDimension}; falling back to PNG.");
+                            format = EImageFormat.PNG;
+                        }
+
+                        string tempFilePath = Path.Combine(GetOutputDirectory(), Path.GetFileNameWithoutExtension(MediaPath) + Options.FilenameSuffix + "." + format.GetFileExtension());
                         SkiaImageHelpers.SaveImage(img, tempFilePath);
                         thumbnails.Add(new VideoThumbnailInfo(tempFilePath));
                     }

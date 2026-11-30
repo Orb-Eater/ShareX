@@ -2593,7 +2593,7 @@ namespace ShareX.ImageEditor.Presentation.Views
 
             if (!string.IsNullOrEmpty(vm.ImageFilePath))
             {
-                SaveSnapshotToFile(vm.ImageFilePath!);
+                if (!TrySaveSnapshotToFile(vm, vm.ImageFilePath!)) return Task.FromResult<string?>(null);
                 vm.IsDirty = false;
                 return Task.FromResult<string?>(vm.ImageFilePath);
             }
@@ -2633,13 +2633,28 @@ namespace ShareX.ImageEditor.Presentation.Views
             if (file != null)
             {
                 var path = file.Path.LocalPath;
-                SaveSnapshotToFile(path);
+                if (!TrySaveSnapshotToFile(vm, path)) return null;
                 vm.ImageFilePath = path;
                 vm.IsDirty = false;
                 return path;
             }
 
             return null;
+        }
+
+        private bool TrySaveSnapshotToFile(MainViewModel vm, string path)
+        {
+            try
+            {
+                SaveSnapshotToFile(path);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                EditorServices.ReportError(nameof(EditorView), ex.Message, ex);
+                vm.ShowNotification(ex.Message, EditorIcons.ActionSave);
+                return false;
+            }
         }
 
         private void SaveSnapshotToFile(string path)
@@ -2650,13 +2665,19 @@ namespace ShareX.ImageEditor.Presentation.Views
             var ext = System.IO.Path.GetExtension(path)?.ToLowerInvariant();
             var format = ext switch
             {
-                ".jpg" or ".jpeg" => SKEncodedImageFormat.Jpeg,
+                ".jpg" or ".jpeg" or ".jpe" or ".jfif" => SKEncodedImageFormat.Jpeg,
                 ".webp" => SKEncodedImageFormat.Webp,
                 _ => SKEncodedImageFormat.Png
             };
 
+            if (format == SKEncodedImageFormat.Jpeg)
+            {
+                SkiaEncodingGuard.EnsureJpegSupported(bitmap);
+            }
+
             using var image = SKImage.FromBitmap(bitmap);
             using var data = image.Encode(format, format == SKEncodedImageFormat.Jpeg ? 95 : 100);
+            if (data == null) throw new InvalidOperationException($"Image encoding failed: {format}.");
             using var stream = System.IO.File.OpenWrite(path);
             data.SaveTo(stream);
         }

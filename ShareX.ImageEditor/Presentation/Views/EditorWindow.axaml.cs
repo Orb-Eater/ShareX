@@ -447,7 +447,13 @@ namespace ShareX.ImageEditor.Presentation.Views
             using var bitmap = GetSourceBitmap();
             if (bitmap == null) return null;
 
+            if (format == SKEncodedImageFormat.Jpeg)
+            {
+                SkiaEncodingGuard.EnsureJpegSupported(bitmap);
+            }
+
             using var data = bitmap.Encode(format, quality);
+            if (data == null) throw new InvalidOperationException($"Image encoding failed: {format}.");
             return data.ToArray();
         }
     }
