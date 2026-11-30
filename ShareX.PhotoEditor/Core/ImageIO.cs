@@ -23,6 +23,7 @@
 
 #endregion License Information (GPL v3)
 
+using ShareX.AvaloniaUI.Imaging;
 using ShareX.HelpersLib;
 
 namespace ShareX.PhotoEditor.Core;
@@ -170,7 +171,13 @@ public static class ImageIO
     /// <param name="lossless">Encodes WebP losslessly; <paramref name="quality"/> is then ignored.</param>
     public static void SaveBitmap(SKBitmap bitmap, string path, int quality = 90, bool lossless = false)
     {
+        ArgumentNullException.ThrowIfNull(bitmap);
         string extension = Path.GetExtension(path).ToLowerInvariant();
+        if (extension is ".jpg" or ".jpeg" or ".jpe" or ".jfif")
+        {
+            SkiaEncodingGuard.EnsureJpegSupported(bitmap);
+        }
+
         string temp = path + ".tmp";
         try
         {

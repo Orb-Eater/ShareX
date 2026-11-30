@@ -32,6 +32,21 @@ namespace ShareX.Tools;
 
 public sealed class AnalyzeImageService
 {
+    internal static string EncodeOpenAIImageDataUri(Bitmap image)
+    {
+        ArgumentNullException.ThrowIfNull(image);
+
+        if (SkiaImageHelpers.CanEncodeJpeg(image))
+        {
+            using MemoryStream ms = new();
+            SkiaImageHelpers.SaveJPEG(image, ms, 90);
+            return $"data:image/jpeg;base64,{Convert.ToBase64String(ms.ToArray())}";
+        }
+
+        DebugHelper.WriteLine($"AnalyzeImage JPEG encoding skipped: image dimensions {image.Width}x{image.Height} exceed maximum JPEG dimension {SkiaImageHelpers.MaxJpegDimension}; falling back to PNG.");
+        return $"data:image/png;base64,{SkiaImageHelpers.ImageToBase64(image, ImageFileFormat.Png)}";
+    }
+
     public async Task<string> AnalyzeAsync(string? imagePath, byte[]? imageData, AIOptions options)
     {
         IAIProvider provider = AIProviderFactory.GetProvider(options);

@@ -149,11 +149,16 @@ public static class ImageHelpers
         if (bitmap is null) throw new ArgumentNullException(nameof(bitmap));
         if (string.IsNullOrWhiteSpace(filePath)) throw new ArgumentException("File path cannot be empty.", nameof(filePath));
 
-        Directory.CreateDirectory(Path.GetDirectoryName(filePath) ?? string.Empty);
-
         SKEncodedImageFormat format = GetEncodedFormat(filePath);
+        if (format == SKEncodedImageFormat.Jpeg)
+        {
+            SkiaEncodingGuard.EnsureJpegSupported(bitmap);
+        }
+
         using SKImage image = SKImage.FromBitmap(bitmap);
         using SKData data = image.Encode(format, quality);
+        if (data == null) throw new InvalidOperationException($"Image encoding failed: {format}.");
+        Directory.CreateDirectory(Path.GetDirectoryName(filePath) ?? string.Empty);
         using FileStream stream = File.Open(filePath, FileMode.Create, FileAccess.Write, FileShare.None);
         data.SaveTo(stream);
     }
@@ -163,7 +168,7 @@ public static class ImageHelpers
         string extension = Path.GetExtension(filePath)?.TrimStart('.').ToLowerInvariant() ?? string.Empty;
         return extension switch
         {
-            "jpg" or "jpeg" => SKEncodedImageFormat.Jpeg,
+            "jpg" or "jpeg" or "jpe" or "jfif" => SKEncodedImageFormat.Jpeg,
             "webp" => SKEncodedImageFormat.Webp,
             "avif" => SKEncodedImageFormat.Avif,
             "gif" => SKEncodedImageFormat.Gif,

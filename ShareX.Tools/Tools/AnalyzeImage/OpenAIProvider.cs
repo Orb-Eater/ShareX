@@ -109,15 +109,7 @@ namespace ShareX.Tools
 
         public async Task<string> AnalyzeImage(Image image, string input = null, string reasoningEffort = null, string textVerbosity = null)
         {
-            string imageDataUri;
-
-            using (MemoryStream ms = new MemoryStream())
-            {
-                SkiaImageHelpers.SaveJPEG(image, ms, 90);
-                byte[] imageBytes = ms.ToArray();
-                string base64Image = Convert.ToBase64String(imageBytes);
-                imageDataUri = $"data:image/jpeg;base64,{base64Image}";
-            }
+            string imageDataUri = AnalyzeImageService.EncodeOpenAIImageDataUri(image);
 
             return await AnalyzeImageInternal(imageDataUri, input, reasoningEffort, textVerbosity);
         }

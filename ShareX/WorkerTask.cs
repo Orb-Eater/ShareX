@@ -23,6 +23,7 @@
 
 #endregion License Information (GPL v3)
 
+using ShareX.AvaloniaUI.Imaging;
 using ShareX.HelpersLib;
 using ShareX.Localization;
 using ShareX.UploadersLib;
@@ -679,6 +680,15 @@ namespace ShareX
                         // uploading, then use the same data as the saved file.
                         if (SkiaImageHelpers.TryGetImageFormat(selectedPath, out EImageFormat selectedFormat) && selectedFormat != imageData.ImageFormat)
                         {
+                            if (selectedFormat == EImageFormat.JPEG && !SkiaImageHelpers.CanEncodeJpeg(Image))
+                            {
+                                InvalidOperationException ex = new(SkiaEncodingGuard.GetJpegDimensionErrorMessage(Image.Width, Image.Height));
+                                DebugHelper.WriteException(ex);
+                                ex.ShowError();
+                                imageSaved = false;
+                                continue;
+                            }
+
                             imageData.HasLosslessPreview = false;
                             imageData.ImageStream.Dispose();
                             imageData.ImageStream = TaskHelpers.SaveImageAsStream(Image, selectedFormat, Info.TaskSettings);

@@ -161,6 +161,7 @@ public static class ImageConverterService
         SKData? data;
         if (format == ImageConverterOutputFormat.Jpeg)
         {
+            SkiaEncodingGuard.EnsureJpegSupported(bitmap);
             using SKBitmap flattened = FlattenBackground(bitmap, backgroundColor);
             using SKPixmap pixels = flattened.PeekPixels();
             data = pixels.Encode(SkiaImageHelpers.GetJPEGEncoderOptions(quality, jpegSubsampling));

@@ -28,6 +28,7 @@ using System.IO.Compression;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using ShareX.AvaloniaUI.Imaging;
 using ShareX.HelpersLib;
 
 namespace ShareX.PixelEditor.Core;
@@ -466,13 +467,19 @@ public static class SpriteFile
 
     public static byte[] EncodeImage(PixelBuffer buffer, string extension, int quality)
     {
-        using SKBitmap bitmap = buffer.ToBitmap();
+        ArgumentNullException.ThrowIfNull(buffer);
         SKEncodedImageFormat format = extension.ToLowerInvariant() switch
         {
-            ".jpg" or ".jpeg" => SKEncodedImageFormat.Jpeg,
+            ".jpg" or ".jpeg" or ".jpe" or ".jfif" => SKEncodedImageFormat.Jpeg,
             ".webp" => SKEncodedImageFormat.Webp,
             _ => SKEncodedImageFormat.Png
         };
+        if (format == SKEncodedImageFormat.Jpeg)
+        {
+            SkiaEncodingGuard.EnsureJpegSupported(buffer.Width, buffer.Height);
+        }
+
+        using SKBitmap bitmap = buffer.ToBitmap();
         if (format == SKEncodedImageFormat.Jpeg)
         {
             // JPEG has no alpha: flatten on white.
@@ -482,10 +489,12 @@ public static class SpriteFile
                 canvas.Clear(SKColors.White);
                 canvas.DrawBitmap(bitmap, 0, 0);
             }
-            using SKData jpeg = opaque.Encode(format, quality);
+            using SKData jpeg = opaque.Encode(format, quality)
+                ?? throw new InvalidOperationException($"Image encoding failed: {format}.");
             return jpeg.ToArray();
         }
-        using SKData data = bitmap.Encode(format, quality);
+        using SKData data = bitmap.Encode(format, quality)
+            ?? throw new InvalidOperationException($"Image encoding failed: {format}.");
         return data.ToArray();
     }
 

@@ -116,6 +116,12 @@ public static class ImageWatermarkService
     public static void Save(SKBitmap image, string filePath, ImageWatermarkOutputFormat format, int jpegQuality,
         Color backgroundColor)
     {
+        ArgumentNullException.ThrowIfNull(image);
+        if (format == ImageWatermarkOutputFormat.Jpeg)
+        {
+            SkiaEncodingGuard.EnsureJpegSupported(image);
+        }
+
         FileHelpers.CreateDirectoryFromFilePath(filePath);
         using FileStream stream = new(filePath, FileMode.Create, FileAccess.Write, FileShare.Read);
         Save(image, stream, format, jpegQuality, backgroundColor);
@@ -126,6 +132,7 @@ public static class ImageWatermarkService
     {
         if (format == ImageWatermarkOutputFormat.Jpeg)
         {
+            SkiaEncodingGuard.EnsureJpegSupported(image);
             using SKBitmap flattened = SkiaImageHelpers.FillBackground(image, backgroundColor);
             SkiaImageHelpers.Save(flattened, stream, SKEncodedImageFormat.Jpeg, jpegQuality);
         }

@@ -88,6 +88,12 @@ public static class ImageResizerService
     public static void Save(SKBitmap image, string filePath, ImageResizeOutputFormat format, int jpegQuality,
         Color backgroundColor)
     {
+        ArgumentNullException.ThrowIfNull(image);
+        if (format == ImageResizeOutputFormat.Jpeg)
+        {
+            SkiaEncodingGuard.EnsureJpegSupported(image);
+        }
+
         FileHelpers.CreateDirectoryFromFilePath(filePath);
         using FileStream stream = new(filePath, FileMode.Create, FileAccess.Write, FileShare.Read);
         Save(image, stream, format, jpegQuality, backgroundColor);
@@ -98,6 +104,7 @@ public static class ImageResizerService
     {
         if (format == ImageResizeOutputFormat.Jpeg)
         {
+            SkiaEncodingGuard.EnsureJpegSupported(image);
             using SKBitmap flattened = SkiaImageHelpers.FillBackground(image, backgroundColor);
             SkiaImageHelpers.Save(flattened, stream, SKEncodedImageFormat.Jpeg, jpegQuality);
         }

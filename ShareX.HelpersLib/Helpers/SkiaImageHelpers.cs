@@ -23,6 +23,7 @@
 
 #endregion License Information (GPL v3)
 
+using ShareX.AvaloniaUI.Imaging;
 using SkiaSharp;
 using System;
 using System.Drawing;
@@ -38,6 +39,12 @@ public enum ImageFileFormat { Png, Jpeg, Gif, Bmp, Webp }
 /// <summary>Image operations that own their pixels independently of the source file or stream.</summary>
 public static partial class SkiaImageHelpers
 {
+    public const int MaxJpegDimension = SkiaEncodingGuard.MaxJpegDimension;
+
+    public static bool CanEncodeJpeg(int width, int height) => SkiaEncodingGuard.CanEncodeJpeg(width, height);
+    public static bool CanEncodeJpeg(SKBitmap bitmap) => SkiaEncodingGuard.CanEncodeJpeg(bitmap);
+    public static void EnsureJpegSupported(SKBitmap bitmap) => SkiaEncodingGuard.EnsureJpegSupported(bitmap);
+
     public static readonly SKSamplingOptions HighQualitySampling = new(SKCubicResampler.Mitchell);
 
     public static SKSamplingOptions GetSampling(ImageInterpolationMode mode) => mode switch
@@ -391,9 +398,18 @@ public static partial class SkiaImageHelpers
     public static MemoryStream SaveJPEG(SKBitmap bitmap, int quality,
         SKJpegEncoderDownsample subsampling = SKJpegEncoderDownsample.Downsample420)
     {
+        EnsureJpegSupported(bitmap);
         MemoryStream stream = new();
-        SaveJPEG(bitmap, stream, quality, subsampling);
-        return stream;
+        try
+        {
+            SaveJPEG(bitmap, stream, quality, subsampling);
+            return stream;
+        }
+        catch
+        {
+            stream.Dispose();
+            throw;
+        }
     }
 
     public static IndexedImage Quantize(SKBitmap bitmap, GIFQuality quality = GIFQuality.Adaptive)
@@ -519,8 +535,11 @@ public static partial class SkiaImageHelpers
 
     public static void Save(this SKBitmap bitmap, Stream stream, SKEncodedImageFormat format, int quality = 100)
     {
+        ArgumentNullException.ThrowIfNull(bitmap);
+        ArgumentNullException.ThrowIfNull(stream);
         if (format == SKEncodedImageFormat.Gif) { SaveGIF(bitmap, stream, GIFQuality.Adaptive); return; }
         if (format == SKEncodedImageFormat.Bmp) { SaveBMP(bitmap, stream); return; }
+        if (format == SKEncodedImageFormat.Jpeg) EnsureJpegSupported(bitmap);
         using SKImage image = SKImage.FromBitmap(bitmap);
         using SKData data = image.Encode(format, Math.Clamp(quality, 0, 100));
         if (data == null) throw new InvalidDataException($"Image encoding failed: {format}.");
@@ -582,6 +601,8 @@ public static partial class SkiaImageHelpers
 
     public static void Save(this SKBitmap bitmap, string filePath, SKEncodedImageFormat format, int quality = 100)
     {
+        ArgumentNullException.ThrowIfNull(bitmap);
+        if (format == SKEncodedImageFormat.Jpeg) EnsureJpegSupported(bitmap);
         using FileStream stream = new(filePath, FileMode.Create, FileAccess.Write, FileShare.Read);
         bitmap.Save(stream, format, quality);
     }
@@ -600,6 +621,8 @@ public static partial class SkiaImageHelpers
 
     public static void Save(this SKBitmap bitmap, string filePath, ImageFileFormat format, int quality = 100)
     {
+        ArgumentNullException.ThrowIfNull(bitmap);
+        if (format == ImageFileFormat.Jpeg) EnsureJpegSupported(bitmap);
         using FileStream stream = new(filePath, FileMode.Create, FileAccess.Write, FileShare.Read);
         bitmap.Save(stream, format, quality);
     }
@@ -640,6 +663,8 @@ public static partial class SkiaImageHelpers
     public static void SaveJPEG(SKBitmap bitmap, Stream stream, int quality,
         SKJpegEncoderDownsample subsampling = SKJpegEncoderDownsample.Downsample420)
     {
+        ArgumentNullException.ThrowIfNull(stream);
+        EnsureJpegSupported(bitmap);
         using SKPixmap pixels = bitmap.PeekPixels();
         if (!EncodeOnce(stream, output => pixels.Encode(output, GetJPEGEncoderOptions(quality, subsampling))))
             throw new InvalidDataException("Image encoding failed: Jpeg.");
@@ -648,6 +673,7 @@ public static partial class SkiaImageHelpers
     public static void SaveJPEG(SKBitmap bitmap, string path, int quality,
         SKJpegEncoderDownsample subsampling = SKJpegEncoderDownsample.Downsample420)
     {
+        EnsureJpegSupported(bitmap);
         using FileStream stream = new(path, FileMode.Create, FileAccess.Write, FileShare.Read);
         SaveJPEG(bitmap, stream, quality, subsampling);
     }
