@@ -443,13 +443,13 @@ namespace ShareX
             ImageData imageData = new ImageData();
             EImageFormat imageFormat = Enum.IsDefined(taskSettings.ImageSettings.ImageFormat) ? taskSettings.ImageSettings.ImageFormat : EImageFormat.PNG;
             bool canEncodeJpeg = SkiaImageHelpers.CanEncodeJpeg(img);
+            bool autoUseJPEG = taskSettings.ImageSettings.ImageAutoUseJPEG && imageFormat != EImageFormat.JPEG;
             if (imageFormat == EImageFormat.JPEG && !canEncodeJpeg)
             {
                 DebugHelper.WriteLine($"JPEG encoding skipped: image dimensions {img.Width}x{img.Height} exceed maximum JPEG dimension {SkiaImageHelpers.MaxJpegDimension}; falling back to PNG.");
                 imageFormat = EImageFormat.PNG;
             }
-            bool autoUseJPEG = taskSettings.ImageSettings.ImageAutoUseJPEG && imageFormat != EImageFormat.JPEG;
-            if (autoUseJPEG && !canEncodeJpeg)
+            else if (autoUseJPEG && !canEncodeJpeg)
             {
                 DebugHelper.WriteLine($"Auto-JPEG skipped: image dimensions {img.Width}x{img.Height} exceed maximum JPEG dimension {SkiaImageHelpers.MaxJpegDimension}; keeping {imageFormat}.");
                 autoUseJPEG = false;

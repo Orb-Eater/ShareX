@@ -436,6 +436,17 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
                     {
                         EditorServices.ReportError(nameof(MainViewModel), "Failed to save image before closing.", ex);
                     }
+
+                    if (_disposed)
+                    {
+                        return;
+                    }
+
+                    if (IsDirty)
+                    {
+                        CloseModal();
+                        return;
+                    }
                 }
 
                 if (!UseContinueWorkflow && !_disposed && HasPreviewImage && _hasUnsavedClipboardChanges && Options.AutoCopyImageToClipboardOnExit && CanCopy())
@@ -1526,6 +1537,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
         private async Task Save()
         {
             string? savedPath = await RequestSaveAsync();
+            if (string.IsNullOrWhiteSpace(savedPath)) return;
             ShowSaveNotification(savedPath, EditorIcons.ActionSave);
             CloseAfterTaskActionIfEnabled();
         }
@@ -1534,6 +1546,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
         private async Task SaveAs()
         {
             string? savedPath = await RequestSaveAsAsync();
+            if (string.IsNullOrWhiteSpace(savedPath)) return;
             ShowSaveNotification(savedPath, EditorIcons.ActionSaveAs);
             CloseAfterTaskActionIfEnabled();
         }
