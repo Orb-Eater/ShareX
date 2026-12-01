@@ -287,6 +287,11 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
         {
             await RequestSaveAsync();
             CloseModal();
+            if (_disposed || IsDirty)
+            {
+                return;
+            }
+
             CloseRequested?.Invoke(this, EventArgs.Empty);
         }
 
@@ -1337,6 +1342,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
         private async Task Save()
         {
             string? savedPath = await RequestSaveAsync();
+            if (string.IsNullOrWhiteSpace(savedPath)) return;
             ShowSaveNotification(savedPath, EditorIcons.ActionSave);
             CloseAfterTaskActionIfEnabled();
         }
@@ -1345,6 +1351,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
         private async Task SaveAs()
         {
             string? savedPath = await RequestSaveAsAsync();
+            if (string.IsNullOrWhiteSpace(savedPath)) return;
             ShowSaveNotification(savedPath, EditorIcons.ActionSaveAs);
             CloseAfterTaskActionIfEnabled();
         }

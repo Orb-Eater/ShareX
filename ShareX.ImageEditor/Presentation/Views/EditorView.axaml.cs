@@ -2593,7 +2593,7 @@ namespace ShareX.ImageEditor.Presentation.Views
 
             if (!string.IsNullOrEmpty(vm.ImageFilePath))
             {
-                if (!TrySaveSnapshotToFile(vm, vm.ImageFilePath!)) return Task.FromResult<string?>(null);
+                if (!TrySaveSnapshotToFile(vm, vm.ImageFilePath!, EditorIcons.ActionSave)) return Task.FromResult<string?>(null);
                 vm.IsDirty = false;
                 return Task.FromResult<string?>(vm.ImageFilePath);
             }
@@ -2633,7 +2633,7 @@ namespace ShareX.ImageEditor.Presentation.Views
             if (file != null)
             {
                 var path = file.Path.LocalPath;
-                if (!TrySaveSnapshotToFile(vm, path)) return null;
+                if (!TrySaveSnapshotToFile(vm, path, EditorIcons.ActionSaveAs)) return null;
                 vm.ImageFilePath = path;
                 vm.IsDirty = false;
                 return path;
@@ -2642,7 +2642,7 @@ namespace ShareX.ImageEditor.Presentation.Views
             return null;
         }
 
-        private bool TrySaveSnapshotToFile(MainViewModel vm, string path)
+        private bool TrySaveSnapshotToFile(MainViewModel vm, string path, string icon)
         {
             try
             {
@@ -2652,7 +2652,7 @@ namespace ShareX.ImageEditor.Presentation.Views
             catch (Exception ex)
             {
                 EditorServices.ReportError(nameof(EditorView), ex.Message, ex);
-                vm.ShowNotification(ex.Message, EditorIcons.ActionSave);
+                vm.ShowNotification(ex.Message, icon, force: true);
                 return false;
             }
         }
@@ -2660,7 +2660,7 @@ namespace ShareX.ImageEditor.Presentation.Views
         private void SaveSnapshotToFile(string path)
         {
             using var bitmap = GetSnapshot();
-            if (bitmap == null) return;
+            if (bitmap == null) throw new InvalidOperationException("Failed to capture image snapshot.");
 
             var ext = System.IO.Path.GetExtension(path)?.ToLowerInvariant();
             var format = ext switch
@@ -2678,7 +2678,7 @@ namespace ShareX.ImageEditor.Presentation.Views
             using var image = SKImage.FromBitmap(bitmap);
             using var data = image.Encode(format, format == SKEncodedImageFormat.Jpeg ? 95 : 100);
             if (data == null) throw new InvalidOperationException($"Image encoding failed: {format}.");
-            using var stream = System.IO.File.OpenWrite(path);
+            using var stream = System.IO.File.Create(path);
             data.SaveTo(stream);
         }
 
