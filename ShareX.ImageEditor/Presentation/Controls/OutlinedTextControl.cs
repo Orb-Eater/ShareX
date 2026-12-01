@@ -160,7 +160,6 @@ namespace ShareX.ImageEditor.Presentation.Controls
 
             double strokePadding = annotation.StrokeWidth;
             double horizontalPadding = TextPadding + strokePadding;
-            double verticalPadding = TextPadding + strokePadding;
             double maxTextWidth = Math.Max(0, size.Width - (horizontalPadding * 2));
             Color textColor = string.IsNullOrEmpty(annotation.TextColor) ? default : Color.Parse(annotation.TextColor);
             bool hasOutline = annotation.HasVisibleOutline;
@@ -208,9 +207,10 @@ namespace ShareX.ImageEditor.Presentation.Controls
                 var line = new FormattedText(text, CultureInfo.CurrentUICulture, FlowDirection.LeftToRight, typeface, annotation.FontSize, glyphBrush);
                 originX += CentreWithTrailingSpaces(line.Width, line.WidthIncludingTrailingWhitespace, maxTextWidth);
             }
-            double originY = Math.Max(verticalPadding, (size.Height - textHeight) / 2.0);
-
-            originY = Math.Min(originY, Math.Max(verticalPadding, size.Height - textHeight - verticalPadding));
+            // Centre vertically inside the box, shrinking top and bottom space evenly when the box is shorter than
+            // text + padding (pinning to verticalPadding pushed the letters downward). Clamp at 0 when the text
+            // itself is taller than the box so the first line stays at the top edge.
+            double originY = Math.Max(0, (size.Height - textHeight) / 2.0);
 
             var origin = new Point(originX - scroll.X, originY - scroll.Y);
             IPen? strokePen = null;
