@@ -113,17 +113,18 @@ namespace ShareX.ImageEditor.Presentation.Controls
                 // Calculate centered text position with padding
                 var padding = SpeechBalloonAnnotation.TextPadding; // Same as the TextBox padding
 
-                // Allow wrapping
+                // Allow wrapping without ellipsis truncation
+                formattedText.Trimming = TextTrimming.None;
                 var maxTextWidth = Math.Max(0, width - (padding * 2));
                 formattedText.MaxTextWidth = maxTextWidth;
                 formattedText.TextAlignment = TextHorizontalAlignmentHelper.ToAvaloniaTextAlignment(Annotation.HorizontalAlignment);
                 var textX = bodyOffset.X + padding;
-                var textY = bodyOffset.Y + Math.Max(padding, (height - formattedText.Height) / 2);
+                var textY = bodyOffset.Y + Math.Max(0, (height - formattedText.Height) / 2);
 
-                // Ensure text stays within bounds
-                textY = Math.Min(textY, bodyOffset.Y + height - formattedText.Height - padding);
-
-                context.DrawText(formattedText, new Point(textX, textY));
+                using (context.PushGeometryClip(bodyGeometry))
+                {
+                    context.DrawText(formattedText, new Point(textX, textY));
+                }
             }
         }
 
