@@ -2227,6 +2227,7 @@ namespace ShareX.HelpersLib
         public static MemoryStream SaveJPEGAutoQuality(SKBitmap img, int sizeLimit, int qualityDecrement = 5,
             int minQuality = 0, int maxQuality = 100, SKJpegEncoderDownsample subsampling = SKJpegEncoderDownsample.Downsample420)
         {
+            EnsureJpegSupported(img);
             qualityDecrement = qualityDecrement.Clamp(1, 100);
             minQuality = minQuality.Clamp(0, 100);
             maxQuality = maxQuality.Clamp(0, 100);

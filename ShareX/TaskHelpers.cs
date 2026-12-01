@@ -439,9 +439,21 @@ namespace ShareX
 
         internal static ImageData PrepareImage(Image img, TaskSettings taskSettings, ArraySegment<byte> clipboardPng)
         {
+            ArgumentNullException.ThrowIfNull(img);
             ImageData imageData = new ImageData();
             EImageFormat imageFormat = Enum.IsDefined(taskSettings.ImageSettings.ImageFormat) ? taskSettings.ImageSettings.ImageFormat : EImageFormat.PNG;
+            bool canEncodeJpeg = SkiaImageHelpers.CanEncodeJpeg(img);
             bool autoUseJPEG = taskSettings.ImageSettings.ImageAutoUseJPEG && imageFormat != EImageFormat.JPEG;
+            if (imageFormat == EImageFormat.JPEG && !canEncodeJpeg)
+            {
+                DebugHelper.WriteLine($"JPEG encoding skipped: image dimensions {img.Width}x{img.Height} exceed maximum JPEG dimension {SkiaImageHelpers.MaxJpegDimension}; falling back to PNG.");
+                imageFormat = EImageFormat.PNG;
+            }
+            else if (autoUseJPEG && !canEncodeJpeg)
+            {
+                DebugHelper.WriteLine($"Auto-JPEG skipped: image dimensions {img.Width}x{img.Height} exceed maximum JPEG dimension {SkiaImageHelpers.MaxJpegDimension}; keeping {imageFormat}.");
+                autoUseJPEG = false;
+            }
             long jpegSizeLimit = (long)taskSettings.ImageSettings.ImageAutoUseJPEGSize * 1000;
             bool pngSizeLimitExceeded = false, encodingFailed = false;
             var options = GetPNGEncoderOptions(taskSettings.ImageSettings);
@@ -497,16 +509,32 @@ namespace ShareX
             if ((taskSettings.ImageSettings.ThumbnailWidth > 0 || taskSettings.ImageSettings.ThumbnailHeight > 0) && (!taskSettings.ImageSettings.ThumbnailCheckSize ||
                 (bmp.Width > taskSettings.ImageSettings.ThumbnailWidth && bmp.Height > taskSettings.ImageSettings.ThumbnailHeight)))
             {
-                string thumbnailFileName = Path.GetFileNameWithoutExtension(fileName) + taskSettings.ImageSettings.ThumbnailName + ".jpg";
-                string thumbnailFilePath = HandleExistsFile(folder, thumbnailFileName, taskSettings);
-
-                if (!string.IsNullOrEmpty(thumbnailFilePath))
+                using (SKBitmap thumbnail = CopyBitmap(bmp))
+                using (SKBitmap resizedImage = new Resize(taskSettings.ImageSettings.ThumbnailWidth, taskSettings.ImageSettings.ThumbnailHeight).Apply(thumbnail))
                 {
-                    using (SKBitmap thumbnail = CopyBitmap(bmp))
-                    using (SKBitmap resizedImage = new Resize(taskSettings.ImageSettings.ThumbnailWidth, taskSettings.ImageSettings.ThumbnailHeight).Apply(thumbnail))
-                    using (SKBitmap newImage = SkiaImageHelpers.FillBackground(resizedImage, Color.White))
+                    bool canEncodeJpeg = SkiaImageHelpers.CanEncodeJpeg(resizedImage);
+                    if (!canEncodeJpeg)
                     {
-                        newImage.Save(thumbnailFilePath, SKEncodedImageFormat.Jpeg, 90);
+                        DebugHelper.WriteLine($"Thumbnail JPEG encoding skipped: image dimensions {resizedImage.Width}x{resizedImage.Height} exceed maximum JPEG dimension {SkiaImageHelpers.MaxJpegDimension}; falling back to PNG.");
+                    }
+
+                    string thumbnailFileName = Path.GetFileNameWithoutExtension(fileName) + taskSettings.ImageSettings.ThumbnailName + (canEncodeJpeg ? ".jpg" : ".png");
+                    string thumbnailFilePath = HandleExistsFile(folder, thumbnailFileName, taskSettings);
+
+                    if (!string.IsNullOrEmpty(thumbnailFilePath))
+                    {
+                        if (canEncodeJpeg)
+                        {
+                            using (SKBitmap newImage = SkiaImageHelpers.FillBackground(resizedImage, Color.White))
+                            {
+                                newImage.Save(thumbnailFilePath, SKEncodedImageFormat.Jpeg, 90);
+                            }
+                        }
+                        else
+                        {
+                            resizedImage.Save(thumbnailFilePath, SKEncodedImageFormat.Png);
+                        }
+
                         return thumbnailFilePath;
                     }
                 }
@@ -579,6 +607,7 @@ namespace ShareX
                         }
                         break;
                     case EImageFormat.JPEG:
+                        SkiaImageHelpers.EnsureJpegSupported(img);
                         using (Bitmap newImage = SkiaImageHelpers.FillBackground(img, Color.White))
                         {
                             SkiaImageHelpers.SaveJPEG(newImage, ms, jpegQuality, jpegSubsampling);
@@ -1557,13 +1586,7 @@ namespace ShareX
                 SaveImageRequested = (skBitmap, newFilePath) =>
                 {
                     using Bitmap img = skBitmap.Copy();
-
-                    if (string.IsNullOrEmpty(newFilePath))
-                    {
-                        string screenshotsFolder = GetScreenshotsFolder(taskSettings);
-                        string fileName = GetFileName(taskSettings, taskSettings.ImageSettings.ImageFormat.GetFileExtension(), img);
-                        newFilePath = Path.Combine(screenshotsFolder, fileName);
-                    }
+                    newFilePath = ResolveEditorSaveFilePath(img, newFilePath, taskSettings);
 
                     bool saved = SkiaImageHelpers.SaveImage(img, newFilePath);
                     DebugHelper.WriteLine(saved
@@ -1574,13 +1597,7 @@ namespace ShareX
                 SaveImageAsRequested = (skBitmap, newFilePath) =>
                 {
                     using Bitmap img = skBitmap.Copy();
-
-                    if (string.IsNullOrEmpty(newFilePath))
-                    {
-                        string screenshotsFolder = GetScreenshotsFolder(taskSettings);
-                        string fileName = GetFileName(taskSettings, taskSettings.ImageSettings.ImageFormat.GetFileExtension(), img);
-                        newFilePath = Path.Combine(screenshotsFolder, fileName);
-                    }
+                    newFilePath = ResolveEditorSaveFilePath(img, newFilePath, taskSettings);
 
                     newFilePath = SkiaImageHelpers.SaveImageFileDialog(img, newFilePath);
                     DebugHelper.WriteLine(string.IsNullOrEmpty(newFilePath)
@@ -1636,6 +1653,25 @@ namespace ShareX
         // Give the editor an independent copy of the captured pixels.
         private static SKBitmap CopyBitmapForEditor(Bitmap bitmap) => bitmap.Copy();
         private static SKBitmap CopyBitmap(SKBitmap bitmap) => bitmap.Copy();
+
+        internal static string ResolveEditorSaveFilePath(Bitmap img, string currentPath, TaskSettings taskSettings)
+        {
+            if (!string.IsNullOrEmpty(currentPath))
+            {
+                return currentPath;
+            }
+
+            EImageFormat format = Enum.IsDefined(taskSettings.ImageSettings.ImageFormat) ? taskSettings.ImageSettings.ImageFormat : EImageFormat.PNG;
+            if (format == EImageFormat.JPEG && !SkiaImageHelpers.CanEncodeJpeg(img))
+            {
+                DebugHelper.WriteLine($"Image editor default JPEG format skipped: image dimensions {img.Width}x{img.Height} exceed maximum JPEG dimension {SkiaImageHelpers.MaxJpegDimension}; falling back to PNG.");
+                format = EImageFormat.PNG;
+            }
+
+            string screenshotsFolder = GetScreenshotsFolder(taskSettings);
+            string fileName = GetFileName(taskSettings, format.GetFileExtension(), img);
+            return Path.Combine(screenshotsFolder, fileName);
+        }
 
         private static void CopyImageOnUiThread(Bitmap bmp)
         {

@@ -58,9 +58,9 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
             OnPropertyChanged(nameof(HasNotificationIcon));
         }
 
-        public void ShowNotification(string message, string? icon = null, TimeSpan? duration = null)
+        public void ShowNotification(string message, string? icon = null, TimeSpan? duration = null, bool force = false)
         {
-            if (!Options.ShowNotifications || string.IsNullOrWhiteSpace(message))
+            if ((!force && !Options.ShowNotifications) || string.IsNullOrWhiteSpace(message))
             {
                 return;
             }
