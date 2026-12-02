@@ -36,6 +36,7 @@ using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using ShareX.AvaloniaUI.Controls;
+using ShareX.AvaloniaUI.Integration;
 using ShareX.AvaloniaUI.Theming;
 using ShareX.HelpersLib;
 using ShareX.Icons;
@@ -2599,26 +2600,23 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     private void RestoreWindowBounds()
     {
         DrawingSize savedSize = ApplicationState.Settings.MainFormSize;
-        if (ApplicationState.Settings.RememberMainFormSize && !savedSize.IsEmpty)
-        {
-            Width = Math.Max(MinWidth, savedSize.Width);
-            Height = Math.Max(MinHeight, savedSize.Height);
-        }
+        double? savedWidth = ApplicationState.Settings.RememberMainFormSize && !savedSize.IsEmpty && savedSize.Width > 0
+            ? savedSize.Width
+            : null;
+        double? savedHeight = ApplicationState.Settings.RememberMainFormSize && !savedSize.IsEmpty && savedSize.Height > 0
+            ? savedSize.Height
+            : null;
 
         DrawingPoint savedPosition = ApplicationState.Settings.MainFormPosition;
-        if (ApplicationState.Settings.RememberMainFormPosition && !savedPosition.IsEmpty &&
-            IsOnScreen(new PixelPoint(savedPosition.X, savedPosition.Y)))
-        {
-            Position = new PixelPoint(savedPosition.X, savedPosition.Y);
-            WindowStartupLocation = WindowStartupLocation.Manual;
-        }
+        PixelPoint? position = ApplicationState.Settings.RememberMainFormPosition && !savedPosition.IsEmpty
+            ? new PixelPoint(savedPosition.X, savedPosition.Y)
+            : null;
+
+        WindowPlacementHelper.ApplySavedWindowPlacement(this, savedWidth, savedHeight, position);
     }
 
-    private bool IsOnScreen(PixelPoint position)
-    {
-        PixelRect bounds = new(position, PixelSize.FromSize(new Size(Width, Height), DesktopScaling));
-        return Screens.All.Any(screen => screen.WorkingArea.Intersects(bounds));
-    }
+    private bool IsOnScreen(PixelPoint position) =>
+        WindowPlacementHelper.IsWindowPlacementUsable(this, position);
 
     private void CenterOnActiveScreen()
     {
@@ -2630,8 +2628,20 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         }
 
         PixelRect workingArea = screen.WorkingArea;
+        (double? clampedWidth, double? clampedHeight) = WindowPlacementHelper.ClampSizeToWorkingArea(
+            double.IsFinite(Width) && Width > 0 ? Width : null,
+            double.IsFinite(Height) && Height > 0 ? Height : null,
+            MinWidth,
+            MinHeight,
+            workingArea,
+            screen.Scaling);
+        if (clampedWidth.HasValue) Width = clampedWidth.Value;
+        if (clampedHeight.HasValue) Height = clampedHeight.Value;
+
         PixelSize size = PixelSize.FromSize(new Size(Width, Height), screen.Scaling);
-        Position = new PixelPoint(workingArea.X + (workingArea.Width - size.Width) / 2, workingArea.Y + (workingArea.Height - size.Height) / 2);
+        Position = new PixelPoint(
+            workingArea.X + Math.Max(0, (workingArea.Width - size.Width) / 2),
+            workingArea.Y + Math.Max(0, (workingArea.Height - size.Height) / 2));
     }
 
     private void SaveWindowBounds()

@@ -29,6 +29,7 @@ using Avalonia.Input;
 using Avalonia.Input.Platform;
 using Avalonia.Markup.Xaml;
 using Avalonia.Platform.Storage;
+using ShareX.AvaloniaUI.Integration;
 using ShareX.AvaloniaUI.Theming;
 using ShareX.OCR;
 using ShareX.Tools.Controls;
@@ -119,30 +120,17 @@ public partial class OCRWindow : Window
     {
         ShareX.HelpersLib.WindowState savedState = SavedWindowState;
 
-        if (!savedState.Size.IsEmpty)
-        {
-            Width = Math.Max(savedState.Size.Width, MinWidth);
-            Height = Math.Max(savedState.Size.Height, MinHeight);
-        }
-
-        if (!savedState.Location.IsEmpty)
-        {
-            PixelPoint savedPosition = new(savedState.Location.X, savedState.Location.Y);
-
-            // Only restore a position that is still on a connected screen.
-            if (Screens.ScreenFromPoint(savedPosition) != null)
-            {
-                WindowStartupLocation = WindowStartupLocation.Manual;
-                Position = savedPosition;
-            }
-        }
+        WindowPlacementHelper.ApplySavedWindowPlacement(
+            this,
+            savedState.Size.IsEmpty ? null : savedState.Size.Width,
+            savedState.Size.IsEmpty ? null : savedState.Size.Height,
+            savedState.Location.IsEmpty ? null : new PixelPoint(savedState.Location.X, savedState.Location.Y),
+            savedState.IsMaximized);
 
         if (_options.ResultPanelWidth > 0)
         {
             ResultPanelColumn.Width = new GridLength(Math.Max(_options.ResultPanelWidth, MinResultPanelWidth));
         }
-
-        WindowState = savedState.IsMaximized ? Avalonia.Controls.WindowState.Maximized : Avalonia.Controls.WindowState.Normal;
     }
 
     private void SaveWindowState()

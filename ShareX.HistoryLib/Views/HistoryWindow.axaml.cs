@@ -34,6 +34,7 @@ using Avalonia.Media.Imaging;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
+using ShareX.AvaloniaUI.Integration;
 using ShareX.AvaloniaUI.Theming;
 using ShareX.HelpersLib;
 using ShareX.HistoryLib.Localization;
@@ -184,26 +185,14 @@ public partial class HistoryWindow : Window
 
         ShareX.HelpersLib.WindowState savedState = SavedWindowState;
 
-        if (!savedState.Size.IsEmpty)
-        {
-            Width = savedState.Size.Width;
-            Height = savedState.Size.Height;
-        }
-
-        if (!savedState.Location.IsEmpty)
-        {
-            PixelPoint savedPosition = new(savedState.Location.X, savedState.Location.Y);
-            if (Screens.ScreenFromPoint(savedPosition) != null)
-            {
-                WindowStartupLocation = WindowStartupLocation.Manual;
-                Position = savedPosition;
-            }
-        }
+        WindowPlacementHelper.ApplySavedWindowPlacement(
+            this,
+            savedState.Size.IsEmpty ? null : savedState.Size.Width,
+            savedState.Size.IsEmpty ? null : savedState.Size.Height,
+            savedState.Location.IsEmpty ? null : new PixelPoint(savedState.Location.X, savedState.Location.Y),
+            savedState.IsMaximized);
 
         MainGrid.ColumnDefinitions[0].Width = new GridLength(Math.Max(500, _settings.HistoryListWidth));
-        WindowState = savedState.IsMaximized
-            ? Avalonia.Controls.WindowState.Maximized
-            : Avalonia.Controls.WindowState.Normal;
     }
 
     private void SaveWindowState()
