@@ -44,7 +44,13 @@ namespace ShareX.ScreenCaptureLib.Presentation.RegionCapture;
 public static class RegionCaptureIntegration
 {
     private static readonly object ActiveLock = new();
+    private static readonly object EscapeHookLock = new();
     private static readonly HashSet<RegionCaptureWindow> ActiveWindows = [];
+    private static readonly HashSet<RegionCaptureWindow> ClosingWindows = [];
+    private static WindowsRegionEscapeHook? _escapeHook;
+    private static WindowsRegionEscapeHook? _lingeringEscapeHook;
+    private static nint _escapeWindowHandle;
+    private static bool _escapeHookArmed;
     private static int _shutdown;
     private static int _userCaptureActivityCount;
     private static int _geometryRetryCount;
@@ -120,6 +126,7 @@ public static class RegionCaptureIntegration
 
     internal static bool TryRegisterWindow(RegionCaptureWindow window)
     {
+        bool shouldStartEscapeHook;
         lock (ActiveLock)
         {
             if (Volatile.Read(ref _shutdown) != 0)
@@ -127,16 +134,210 @@ public static class RegionCaptureIntegration
                 return false;
             }
 
+            ClosingWindows.Remove(window);
             ActiveWindows.Add(window);
-            return true;
+            shouldStartEscapeHook = true;
+            Volatile.Write(ref _escapeHookArmed, !window.IsDisposedOrClosingForEscapeHook);
+        }
+
+        if (shouldStartEscapeHook)
+        {
+            EnsureEscapeHookStarted();
+        }
+
+        return true;
+    }
+
+    internal static void NotifyWindowClosing(RegionCaptureWindow window, bool triggeredByEscape)
+    {
+        bool allClosing;
+        lock (ActiveLock)
+        {
+            ClosingWindows.Add(window);
+            allClosing = true;
+            foreach (RegionCaptureWindow candidate in ActiveWindows)
+            {
+                if (!ClosingWindows.Contains(candidate))
+                {
+                    allClosing = false;
+                    break;
+                }
+            }
+        }
+
+        if (allClosing)
+        {
+            Volatile.Write(ref _escapeHookArmed, false);
+            StopEscapeHook(lingerForEscapeRelease: triggeredByEscape && Volatile.Read(ref _shutdown) == 0);
         }
     }
 
     internal static void UnregisterWindow(RegionCaptureWindow window)
     {
+        bool shouldStopEscapeHook;
         lock (ActiveLock)
         {
             ActiveWindows.Remove(window);
+            ClosingWindows.Remove(window);
+            shouldStopEscapeHook = ActiveWindows.Count == 0;
+        }
+
+        if (shouldStopEscapeHook)
+        {
+            // Keep any Escape-triggered lingering hook alive until key-up or timeout, unless shutting down.
+            StopEscapeHook(lingerForEscapeRelease: false, disposeLingering: Volatile.Read(ref _shutdown) != 0);
+        }
+    }
+
+    internal static void UpdateWindowEscapeState(RegionCaptureWindow window, IntPtr handle, bool isArmed)
+    {
+        lock (ActiveLock)
+        {
+            if (!ActiveWindows.Contains(window) || ClosingWindows.Contains(window))
+            {
+                return;
+            }
+        }
+
+        Volatile.Write(ref _escapeWindowHandle, handle);
+        Volatile.Write(ref _escapeHookArmed, isArmed);
+
+        lock (EscapeHookLock)
+        {
+            _escapeHook?.UpdateState(handle, isArmed);
+        }
+    }
+
+    private static void EnsureEscapeHookStarted()
+    {
+        if (!OperatingSystem.IsWindows() ||
+            Avalonia.Application.Current?.ApplicationLifetime is not Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime)
+        {
+            return;
+        }
+
+        WindowsRegionEscapeHook? existingLingering;
+        lock (EscapeHookLock)
+        {
+            if (_escapeHook != null || Volatile.Read(ref _shutdown) != 0)
+            {
+                return;
+            }
+
+            existingLingering = _lingeringEscapeHook;
+            _lingeringEscapeHook = null;
+        }
+
+        existingLingering?.Dispose();
+
+        bool hasOpenWindow;
+        lock (ActiveLock)
+        {
+            hasOpenWindow = ActiveWindows.Count > ClosingWindows.Count;
+        }
+
+        if (!hasOpenWindow || Volatile.Read(ref _shutdown) != 0)
+        {
+            return;
+        }
+
+        WindowsRegionEscapeHook created = WindowsRegionEscapeHook.Start(
+            OnOsEscapePressed,
+            Volatile.Read(ref _escapeWindowHandle),
+            Volatile.Read(ref _escapeHookArmed));
+
+        bool discard = false;
+        lock (EscapeHookLock)
+        {
+            if (_escapeHook == null && Volatile.Read(ref _shutdown) == 0)
+            {
+                lock (ActiveLock)
+                {
+                    if (ActiveWindows.Count > ClosingWindows.Count)
+                    {
+                        created.UpdateState(Volatile.Read(ref _escapeWindowHandle), Volatile.Read(ref _escapeHookArmed));
+                        _escapeHook = created;
+                    }
+                    else
+                    {
+                        discard = true;
+                    }
+                }
+            }
+            else
+            {
+                discard = true;
+            }
+        }
+
+        if (discard)
+        {
+            created.Dispose();
+        }
+    }
+
+    private static void StopEscapeHook(bool lingerForEscapeRelease, bool disposeLingering = true)
+    {
+        WindowsRegionEscapeHook? hookToStop;
+        WindowsRegionEscapeHook? oldLingering = null;
+
+        lock (EscapeHookLock)
+        {
+            hookToStop = _escapeHook;
+            _escapeHook = null;
+
+            if (lingerForEscapeRelease && hookToStop != null)
+            {
+                oldLingering = _lingeringEscapeHook;
+                _lingeringEscapeHook = hookToStop;
+            }
+            else if (disposeLingering)
+            {
+                oldLingering = _lingeringEscapeHook;
+                _lingeringEscapeHook = null;
+            }
+        }
+
+        Volatile.Write(ref _escapeWindowHandle, 0);
+        Volatile.Write(ref _escapeHookArmed, false);
+
+        oldLingering?.Dispose();
+
+        if (hookToStop != null)
+        {
+            if (lingerForEscapeRelease)
+            {
+                hookToStop.BeginLingerStop(triggeredByEscape: true);
+            }
+            else
+            {
+                hookToStop.Dispose();
+            }
+        }
+    }
+
+    private static void OnOsEscapePressed()
+    {
+        Dispatcher.UIThread.Post(CancelActiveCaptureFromOsEscapeHook, DispatcherPriority.Send);
+    }
+
+    private static void CancelActiveCaptureFromOsEscapeHook()
+    {
+        RegionCaptureWindow[] windows;
+        lock (ActiveLock)
+        {
+            if (ActiveWindows.Count == 0)
+            {
+                return;
+            }
+
+            windows = new RegionCaptureWindow[ActiveWindows.Count];
+            ActiveWindows.CopyTo(windows);
+        }
+
+        foreach (RegionCaptureWindow window in windows)
+        {
+            window.HandleOsEscapeCancellation();
         }
     }
 
@@ -153,7 +354,11 @@ public static class RegionCaptureIntegration
             ActiveWindows.CopyTo(windows);
         }
 
-        if (windows.Length == 0) return;
+        if (windows.Length == 0)
+        {
+            StopEscapeHook(lingerForEscapeRelease: false);
+            return;
+        }
 
         void RetireAllOnUiThread()
         {
@@ -188,6 +393,10 @@ public static class RegionCaptureIntegration
             {
                 try { window.ForceRetireGpuResourcesOffThread(); } catch { }
             }
+        }
+        finally
+        {
+            StopEscapeHook(lingerForEscapeRelease: false, disposeLingering: true);
         }
     }
 
