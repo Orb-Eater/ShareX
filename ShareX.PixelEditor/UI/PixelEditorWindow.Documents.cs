@@ -32,6 +32,7 @@ using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
+using ShareX.AvaloniaUI.Integration;
 using ShareX.PhotoEditor.UI.Dialogs;
 using ShareX.PhotoEditor.UI.Theme;
 using ShareX.PixelEditor.UI.Commands;
@@ -313,21 +314,12 @@ public sealed partial class PixelEditorWindow
     {
         if (!Settings.RememberWindowState) return;
         ShareX.HelpersLib.WindowState saved = Settings.WindowState;
-        if (!saved.Size.IsEmpty)
-        {
-            Width = saved.Size.Width;
-            Height = saved.Size.Height;
-        }
-        if (!saved.Location.IsEmpty)
-        {
-            PixelPoint position = new(saved.Location.X, saved.Location.Y);
-            if (Screens.ScreenFromPoint(position) != null)
-            {
-                WindowStartupLocation = WindowStartupLocation.Manual;
-                Position = position;
-            }
-        }
-        if (saved.IsMaximized) WindowState = WindowState.Maximized;
+        WindowPlacementHelper.ApplySavedWindowPlacement(
+            this,
+            saved.Size.IsEmpty ? null : saved.Size.Width,
+            saved.Size.IsEmpty ? null : saved.Size.Height,
+            saved.Location.IsEmpty ? null : new PixelPoint(saved.Location.X, saved.Location.Y),
+            saved.IsMaximized);
     }
 
     private void QueueWindowPlacementSave()
