@@ -84,6 +84,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     private bool _suppressThumbnailClickAction;
     private bool _allowClose;
     private bool _disposed;
+    private bool _hasBeenShown;
     private readonly List<ThumbnailItemViewModel> _selectionOrder = new();
     private ThumbnailItemViewModel? _selectionAnchor;
     private const int MinImagePreviewWidth = 100;
@@ -168,6 +169,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         ThemeManager.ThemeChanged += OnThemeChanged;
         ThemeManager.SpacingChanged += OnSpacingChanged;
 
+        Opened += (_, _) => _hasBeenShown = true;
         Closing += OnClosing;
         PositionChanged += (_, _) => SaveWindowBounds();
         Resized += (_, _) => SaveWindowBounds();
@@ -189,10 +191,10 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
         if (!IsVisible)
         {
-            // Sleep or a display change can leave the hidden window where no monitor is anymore.
-            if (!IsOnScreen(Position))
+            // Sleep or a display change can leave a previously shown (or manually restored) hidden window off-screen.
+            if (_hasBeenShown || WindowStartupLocation == WindowStartupLocation.Manual)
             {
-                CenterOnActiveScreen();
+                EnsureVisibleOnScreen();
             }
 
             Show();
@@ -2615,8 +2617,51 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         WindowPlacementHelper.ApplySavedWindowPlacement(this, savedWidth, savedHeight, position);
     }
 
-    private bool IsOnScreen(PixelPoint position) =>
-        WindowPlacementHelper.IsWindowPlacementUsable(this, position);
+    internal void EnsureVisibleOnScreen()
+    {
+        IReadOnlyList<ScreenPlacementArea> screens = WindowPlacementHelper.GetScreenPlacementAreas(this);
+        if (screens.Count == 0)
+        {
+            return;
+        }
+
+        (double frameW, double frameH) = WindowPlacementHelper.GetFrameAllowanceDip(this);
+        ResolvedWindowPlacement resolved = WindowPlacementHelper.ResolveSavedPlacement(
+            screens,
+            Width,
+            Height,
+            MinWidth,
+            MinHeight,
+            savedWidth: null,
+            savedHeight: null,
+            savedPosition: Position,
+            frameWidthDip: frameW,
+            frameHeightDip: frameH);
+
+        if (!resolved.UseManualPosition)
+        {
+            CenterOnActiveScreen();
+            return;
+        }
+
+        if (WindowState == Avalonia.Controls.WindowState.Normal)
+        {
+            if (resolved.Width.HasValue && resolved.Width.Value < Width)
+            {
+                Width = resolved.Width.Value;
+            }
+
+            if (resolved.Height.HasValue && resolved.Height.Value < Height)
+            {
+                Height = resolved.Height.Value;
+            }
+        }
+
+        if (resolved.Position.HasValue && resolved.Position.Value != Position)
+        {
+            Position = resolved.Position.Value;
+        }
+    }
 
     private void CenterOnActiveScreen()
     {
@@ -2628,15 +2673,21 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         }
 
         PixelRect workingArea = screen.WorkingArea;
-        (double? clampedWidth, double? clampedHeight) = WindowPlacementHelper.ClampSizeToWorkingArea(
-            double.IsFinite(Width) && Width > 0 ? Width : null,
-            double.IsFinite(Height) && Height > 0 ? Height : null,
-            MinWidth,
-            MinHeight,
-            workingArea,
-            screen.Scaling);
-        if (clampedWidth.HasValue) Width = clampedWidth.Value;
-        if (clampedHeight.HasValue) Height = clampedHeight.Value;
+        if (WindowState == Avalonia.Controls.WindowState.Normal)
+        {
+            (double frameW, double frameH) = WindowPlacementHelper.GetFrameAllowanceDip(this);
+            (double? clampedWidth, double? clampedHeight) = WindowPlacementHelper.ClampSizeToWorkingArea(
+                double.IsFinite(Width) && Width > 0 ? Width : null,
+                double.IsFinite(Height) && Height > 0 ? Height : null,
+                MinWidth,
+                MinHeight,
+                workingArea,
+                screen.Scaling,
+                frameW,
+                frameH);
+            if (clampedWidth.HasValue) Width = clampedWidth.Value;
+            if (clampedHeight.HasValue) Height = clampedHeight.Value;
+        }
 
         PixelSize size = PixelSize.FromSize(new Size(Width, Height), screen.Scaling);
         Position = new PixelPoint(

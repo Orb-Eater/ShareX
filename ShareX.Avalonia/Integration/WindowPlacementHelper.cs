@@ -35,6 +35,20 @@ public readonly record struct ScreenPlacementArea(
     double Scaling,
     bool IsPrimary);
 
+/// <summary>
+/// Resolved window placement returned by <see cref="WindowPlacementHelper.ResolveSavedPlacement"/>.
+/// </summary>
+/// <param name="Width">Resolved client width in DIPs, or <see langword="null"/> to leave unchanged.</param>
+/// <param name="Height">Resolved client height in DIPs, or <see langword="null"/> to leave unchanged.</param>
+/// <param name="Position">
+/// When <paramref name="UseManualPosition"/> is <see langword="true"/>, the exact top-left window position in physical pixels.
+/// When <paramref name="UseManualPosition"/> is <see langword="false"/>, an optional anchor inside the target screen's
+/// working area used to steer Avalonia's <see cref="WindowStartupLocation.CenterScreen"/> onto that screen.
+/// </param>
+/// <param name="UseManualPosition">
+/// <see langword="true"/> to use <see cref="WindowStartupLocation.Manual"/> at <paramref name="Position"/>;
+/// <see langword="false"/> to fall back to <see cref="WindowStartupLocation.CenterScreen"/>.
+/// </param>
 public readonly record struct ResolvedWindowPlacement(
     double? Width,
     double? Height,
@@ -47,6 +61,8 @@ public readonly record struct ResolvedWindowPlacement(
 /// </summary>
 public static class WindowPlacementHelper
 {
+    // Conservative grab-band approximation: native Windows captions are ~31 DIP and custom title bars
+    // (MainWindow/PhotoEditor/PixelEditor) are 32-38 DIP; requiring 16 DIP visible keeps all of them grabbable.
     internal const double TitleBarHeightDip = 32;
     internal const double MinVisibleTitleBarWidthDip = 160;
     internal const double MinVisibleTitleBarHeightDip = 16;
@@ -55,16 +71,23 @@ public static class WindowPlacementHelper
     internal const double FallbackProbeWidthDip = 300;
     internal const double FallbackProbeHeightDip = 200;
 
+    // Estimated outer non-client chrome (title bar + borders) for standard system-decorated windows before FrameSize is known.
+    internal const double DefaultSystemChromeWidthDip = 16;
+    internal const double DefaultSystemChromeHeightDip = 40;
+
     public static void ApplySavedWindowPlacement(
         Window window,
         double? savedWidth,
         double? savedHeight,
         PixelPoint? savedPosition,
-        bool? isMaximized = null)
+        bool? isMaximized = null,
+        bool? usesSystemChrome = null)
     {
         ArgumentNullException.ThrowIfNull(window);
 
         IReadOnlyList<ScreenPlacementArea> screens = GetScreenPlacementAreas(window);
+        (double frameW, double frameH) = GetFrameAllowanceDip(window, usesSystemChrome);
+
         ResolvedWindowPlacement resolved = ResolveSavedPlacement(
             screens,
             window.Width,
@@ -73,7 +96,9 @@ public static class WindowPlacementHelper
             window.MinHeight,
             savedWidth,
             savedHeight,
-            savedPosition);
+            savedPosition,
+            frameW,
+            frameH);
 
         if (resolved.Width.HasValue)
         {
@@ -152,10 +177,14 @@ public static class WindowPlacementHelper
         double minHeight,
         double? savedWidth,
         double? savedHeight,
-        PixelPoint? savedPosition)
+        PixelPoint? savedPosition,
+        double frameWidthDip = 0,
+        double frameHeightDip = 0)
     {
         double safeMinW = SanitizeNonNegative(minWidth);
         double safeMinH = SanitizeNonNegative(minHeight);
+        double safeFrameW = SanitizeNonNegative(frameWidthDip);
+        double safeFrameH = SanitizeNonNegative(frameHeightDip);
 
         double? desiredWidth = ResolveDimension(savedWidth, currentWidth, safeMinW);
         double? desiredHeight = ResolveDimension(savedHeight, currentHeight, safeMinH);
@@ -171,18 +200,20 @@ public static class WindowPlacementHelper
         if (!savedPosition.HasValue)
         {
             (double? clampedW, double? clampedH) = ClampSizeToWorkingArea(
-                desiredWidth, desiredHeight, safeMinW, safeMinH, primaryScreen.WorkingArea, primaryScreen.Scaling);
+                desiredWidth, desiredHeight, safeMinW, safeMinH,
+                primaryScreen.WorkingArea, primaryScreen.Scaling, safeFrameW, safeFrameH);
             return new ResolvedWindowPlacement(clampedW, clampedH, null, UseManualPosition: false);
         }
 
         double probeWidth = desiredWidth ?? FallbackProbeWidthDip;
         double probeHeight = desiredHeight ?? FallbackProbeHeightDip;
-        ScreenPlacementArea? bestScreen = FindScreenForWindow(validScreens, savedPosition.Value, probeWidth, probeHeight);
+        ScreenPlacementArea? bestScreen = FindScreenForValidScreens(validScreens, savedPosition.Value, probeWidth, probeHeight);
 
         if (!bestScreen.HasValue)
         {
             (double? clampedW, double? clampedH) = ClampSizeToWorkingArea(
-                desiredWidth, desiredHeight, safeMinW, safeMinH, primaryScreen.WorkingArea, primaryScreen.Scaling);
+                desiredWidth, desiredHeight, safeMinW, safeMinH,
+                primaryScreen.WorkingArea, primaryScreen.Scaling, safeFrameW, safeFrameH);
             return new ResolvedWindowPlacement(clampedW, clampedH, primaryScreen.WorkingArea.Position, UseManualPosition: false);
         }
 
@@ -200,17 +231,18 @@ public static class WindowPlacementHelper
         }
 
         (double? recoveredW, double? recoveredH) = ClampSizeToWorkingArea(
-            desiredWidth, desiredHeight, safeMinW, safeMinH, target.WorkingArea, scaling);
+            desiredWidth, desiredHeight, safeMinW, safeMinH,
+            target.WorkingArea, scaling, safeFrameW, safeFrameH);
 
         if (visibleFraction < MinClampVisibleFraction)
         {
             return new ResolvedWindowPlacement(recoveredW, recoveredH, target.WorkingArea.Position, UseManualPosition: false);
         }
 
-        int clampedWidthPx = ToPositivePixels(recoveredW ?? probeWidth, scaling);
-        int clampedHeightPx = ToPositivePixels(recoveredH ?? probeHeight, scaling);
+        int clampedOuterWidthPx = ToPositivePixels((recoveredW ?? probeWidth) + safeFrameW, scaling);
+        int clampedOuterHeightPx = ToPositivePixels((recoveredH ?? probeHeight) + safeFrameH, scaling);
         PixelPoint clampedPos = ClampPositionToWorkingArea(
-            savedPosition.Value, clampedWidthPx, clampedHeightPx, target.WorkingArea);
+            savedPosition.Value, clampedOuterWidthPx, clampedOuterHeightPx, target.WorkingArea);
 
         return new ResolvedWindowPlacement(recoveredW, recoveredH, clampedPos, UseManualPosition: true);
     }
@@ -221,45 +253,10 @@ public static class WindowPlacementHelper
         double widthDip,
         double heightDip)
     {
-        if (screens == null || screens.Count == 0)
-        {
-            return null;
-        }
-
-        ScreenPlacementArea? best = null;
-        long bestOverlap = 0;
-        bool bestContainsOrigin = false;
-
-        foreach (ScreenPlacementArea screen in screens)
-        {
-            if (screen.WorkingArea.Width <= 0 || screen.WorkingArea.Height <= 0)
-            {
-                continue;
-            }
-
-            double scaling = SanitizeScaling(screen.Scaling);
-            int wPx = ToPositivePixels(widthDip > 0 && double.IsFinite(widthDip) ? widthDip : FallbackProbeWidthDip, scaling);
-            int hPx = ToPositivePixels(heightDip > 0 && double.IsFinite(heightDip) ? heightDip : FallbackProbeHeightDip, scaling);
-
-            long overlap = ComputeIntersectionArea(position.X, position.Y, wPx, hPx, screen.WorkingArea);
-            if (overlap <= 0)
-            {
-                continue;
-            }
-
-            bool containsOrigin = ContainsPoint(screen.WorkingArea, position);
-            if (!best.HasValue ||
-                overlap > bestOverlap ||
-                (overlap == bestOverlap && containsOrigin && !bestContainsOrigin) ||
-                (overlap == bestOverlap && containsOrigin == bestContainsOrigin && screen.IsPrimary && !best.Value.IsPrimary))
-            {
-                best = screen;
-                bestOverlap = overlap;
-                bestContainsOrigin = containsOrigin;
-            }
-        }
-
-        return best;
+        List<ScreenPlacementArea> validScreens = FilterValidScreens(screens);
+        return validScreens.Count == 0
+            ? null
+            : FindScreenForValidScreens(validScreens, position, widthDip, heightDip);
     }
 
     public static bool IsPlacementUsable(
@@ -289,7 +286,9 @@ public static class WindowPlacementHelper
         double minWidthDip,
         double minHeightDip,
         PixelRect workingArea,
-        double scaling)
+        double scaling,
+        double frameWidthDip = 0,
+        double frameHeightDip = 0)
     {
         if (workingArea.Width <= 0 || workingArea.Height <= 0)
         {
@@ -297,8 +296,13 @@ public static class WindowPlacementHelper
         }
 
         double safeScaling = SanitizeScaling(scaling);
-        double maxW = workingArea.Width / safeScaling;
-        double maxH = workingArea.Height / safeScaling;
+        double safeFrameW = SanitizeNonNegative(frameWidthDip);
+        double safeFrameH = SanitizeNonNegative(frameHeightDip);
+        double workWidthDip = workingArea.Width / safeScaling;
+        double workHeightDip = workingArea.Height / safeScaling;
+
+        double maxW = Math.Max(1, workWidthDip - safeFrameW);
+        double maxH = Math.Max(1, workHeightDip - safeFrameH);
         double safeMinW = Math.Min(SanitizeNonNegative(minWidthDip), maxW);
         double safeMinH = Math.Min(SanitizeNonNegative(minHeightDip), maxH);
 
@@ -312,12 +316,31 @@ public static class WindowPlacementHelper
         return (clampedW, clampedH);
     }
 
-    internal static void ApplyClampedSize(Window window, PixelRect workingArea, double scaling)
+    public static (double FrameWidthDip, double FrameHeightDip) GetFrameAllowanceDip(Window window, bool? usesSystemChrome = null)
+    {
+        ArgumentNullException.ThrowIfNull(window);
+
+        if (window.FrameSize.HasValue && window.ClientSize.Width > 0 && window.ClientSize.Height > 0)
+        {
+            double extraW = Math.Max(0, window.FrameSize.Value.Width - window.ClientSize.Width);
+            double extraH = Math.Max(0, window.FrameSize.Value.Height - window.ClientSize.Height);
+            return (extraW, extraH);
+        }
+
+        bool hasSystemChrome = usesSystemChrome ??
+            (!window.ExtendClientAreaToDecorationsHint && window.WindowDecorations != WindowDecorations.None);
+        return hasSystemChrome
+            ? (DefaultSystemChromeWidthDip, DefaultSystemChromeHeightDip)
+            : (0, 0);
+    }
+
+    internal static void ApplyClampedSize(Window window, PixelRect workingArea, double scaling, bool? usesSystemChrome = null)
     {
         double? currentW = double.IsFinite(window.Width) && window.Width > 0 ? window.Width : null;
         double? currentH = double.IsFinite(window.Height) && window.Height > 0 ? window.Height : null;
+        (double frameW, double frameH) = GetFrameAllowanceDip(window, usesSystemChrome);
         (double? clampedW, double? clampedH) = ClampSizeToWorkingArea(
-            currentW, currentH, window.MinWidth, window.MinHeight, workingArea, scaling);
+            currentW, currentH, window.MinWidth, window.MinHeight, workingArea, scaling, frameW, frameH);
 
         if (clampedW.HasValue && clampedW.Value < window.Width)
         {
@@ -352,6 +375,46 @@ public static class WindowPlacementHelper
         }
 
         return screens[0];
+    }
+
+    private static ScreenPlacementArea? FindScreenForValidScreens(
+        List<ScreenPlacementArea> validScreens,
+        PixelPoint position,
+        double widthDip,
+        double heightDip)
+    {
+        ScreenPlacementArea? best = null;
+        long bestOverlap = 0;
+        bool bestContainsOrigin = false;
+
+        double safeWidthDip = widthDip > 0 && double.IsFinite(widthDip) ? widthDip : FallbackProbeWidthDip;
+        double safeHeightDip = heightDip > 0 && double.IsFinite(heightDip) ? heightDip : FallbackProbeHeightDip;
+
+        foreach (ScreenPlacementArea screen in validScreens)
+        {
+            double scaling = SanitizeScaling(screen.Scaling);
+            int wPx = ToPositivePixels(safeWidthDip, scaling);
+            int hPx = ToPositivePixels(safeHeightDip, scaling);
+
+            long overlap = ComputeIntersectionArea(position.X, position.Y, wPx, hPx, screen.WorkingArea);
+            if (overlap <= 0)
+            {
+                continue;
+            }
+
+            bool containsOrigin = ContainsPoint(screen.WorkingArea, position);
+            if (!best.HasValue ||
+                overlap > bestOverlap ||
+                (overlap == bestOverlap && containsOrigin && !bestContainsOrigin) ||
+                (overlap == bestOverlap && containsOrigin == bestContainsOrigin && screen.IsPrimary && !best.Value.IsPrimary))
+            {
+                best = screen;
+                bestOverlap = overlap;
+                bestContainsOrigin = containsOrigin;
+            }
+        }
+
+        return best;
     }
 
     private static List<ScreenPlacementArea> FilterValidScreens(IReadOnlyList<ScreenPlacementArea>? screens)
