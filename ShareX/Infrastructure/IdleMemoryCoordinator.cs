@@ -56,6 +56,10 @@ namespace ShareX;
 internal static class IdleMemoryCoordinator
 {
     private const int DefaultQuietMilliseconds = 8000;
+    private const int DefaultTidyRetryDelayMilliseconds = 30_000;
+    internal const int DefaultMaxTidyRetryAttempts = 20;
+    private const int QunsRunningD3DFullScreen = 3;
+    private const uint MonitorDefaultToNearest = 2;
 
     /// <summary>
     /// Allocated without any full collection by the runtime itself before the heap tidy runs. One region capture with
@@ -82,11 +86,20 @@ internal static class IdleMemoryCoordinator
     private static int _shutdown;
     private static bool _initialized;
     private static CancellationTokenSource? _delayCts;
+    private static CancellationTokenSource? _tidyRetryCts;
     private static Window? _activeJanitorWindow;
+
+    private static bool _tidyDeferred;
+    private static bool _tidyDeferredByMouseHook;
+    private static long _tidyDeferredTicket;
+    private static int _tidyRetryAttempt;
+    private static bool _tidyDeferLogged;
 
     private static int _releaseCompletedCount;
     private static int _releaseSkippedCount;
     private static int _heapTidyCount;
+    private static int _tidyDeferredCount;
+    private static int _tidyRetryAttemptCount;
     // Allocation total and full-collection count when a full collection was last seen (ours or the runtime's).
     // Counting starts when ShareX first uses this class (at start-up): starting from zero made the first idle pass
     // only take the count and skip its tidy, because start-up itself runs full collections.
@@ -94,8 +107,14 @@ internal static class IdleMemoryCoordinator
     private static int _fullGcCountSeen = GC.CollectionCount(GC.MaxGeneration);
 
     internal static int QuietDelayMilliseconds { get; set; } = DefaultQuietMilliseconds;
+    internal static int TidyRetryDelayMilliseconds { get; set; } = DefaultTidyRetryDelayMilliseconds;
+    internal static int MaxTidyRetryAttempts { get; set; } = DefaultMaxTidyRetryAttempts;
     internal static long TidyAllocationThresholdBytes { get; set; } = DefaultTidyAllocationThresholdBytes;
+    internal static Func<bool>? FullscreenCheckOverride { get; set; }
     internal static int HeapTidyCount => Volatile.Read(ref _heapTidyCount);
+    internal static int TidyDeferredCount => Volatile.Read(ref _tidyDeferredCount);
+    internal static int TidyRetryAttemptCount => Volatile.Read(ref _tidyRetryAttemptCount);
+    internal static bool IsTidyDeferred => Volatile.Read(ref _tidyDeferred);
 
     /// <summary>
     /// Disabled in the shipping scoped-cache baseline; toggled only by local M8 runtime-choice benchmarks to
@@ -120,19 +139,23 @@ internal static class IdleMemoryCoordinator
         Window.WindowClosedEvent.AddClassHandler<Window>((window, _) => OnWindowClosed(window));
         RegionCaptureIntegration.CaptureStarted += NotifyActivity;
         RegionCaptureIntegration.CaptureEnded += Schedule;
+        LowLevelMouseHooks.AllRemoved += OnMouseHooksCleared;
     }
 
     internal static void NotifyActivity()
     {
         CancellationTokenSource? previous;
+        CancellationTokenSource? previousRetry;
         lock (Sync)
         {
             Interlocked.Increment(ref _ticket);
             previous = _delayCts;
             _delayCts = null;
+            previousRetry = ClearDeferredTidyLocked();
         }
 
         CancelQuietly(previous);
+        CancelQuietly(previousRetry);
     }
 
     internal static void Schedule()
@@ -144,6 +167,7 @@ internal static class IdleMemoryCoordinator
 
         CancellationTokenSource cts = new();
         CancellationTokenSource? previous;
+        CancellationTokenSource? previousRetry;
         long ticket;
         lock (Sync)
         {
@@ -156,24 +180,29 @@ internal static class IdleMemoryCoordinator
             ticket = Interlocked.Increment(ref _ticket);
             previous = _delayCts;
             _delayCts = cts;
+            previousRetry = ClearDeferredTidyLocked();
         }
 
         CancelQuietly(previous);
+        CancelQuietly(previousRetry);
         _ = RunWhenQuietAsync(ticket, cts, Math.Max(0, QuietDelayMilliseconds));
     }
 
     internal static void Shutdown()
     {
         CancellationTokenSource? previous;
+        CancellationTokenSource? previousRetry;
         lock (Sync)
         {
             Volatile.Write(ref _shutdown, 1);
             Interlocked.Increment(ref _ticket);
             previous = _delayCts;
             _delayCts = null;
+            previousRetry = ClearDeferredTidyLocked();
         }
 
         CancelQuietly(previous);
+        CancelQuietly(previousRetry);
 
         if (Dispatcher.UIThread.CheckAccess())
         {
@@ -188,22 +217,43 @@ internal static class IdleMemoryCoordinator
     internal static void ResetForTesting()
     {
         CancellationTokenSource? previous;
+        CancellationTokenSource? previousRetry;
         lock (Sync)
         {
             Volatile.Write(ref _shutdown, 0);
             Interlocked.Increment(ref _ticket);
             previous = _delayCts;
             _delayCts = null;
+            previousRetry = ClearDeferredTidyLocked();
         }
 
         CancelQuietly(previous);
+        CancelQuietly(previousRetry);
         Volatile.Write(ref _releaseCompletedCount, 0);
         Volatile.Write(ref _releaseSkippedCount, 0);
         Volatile.Write(ref _heapTidyCount, 0);
+        Volatile.Write(ref _tidyDeferredCount, 0);
+        Volatile.Write(ref _tidyRetryAttemptCount, 0);
         NoteFullCollection(GC.CollectionCount(GC.MaxGeneration));
         QuietDelayMilliseconds = DefaultQuietMilliseconds;
+        TidyRetryDelayMilliseconds = DefaultTidyRetryDelayMilliseconds;
+        MaxTidyRetryAttempts = DefaultMaxTidyRetryAttempts;
         TidyAllocationThresholdBytes = DefaultTidyAllocationThresholdBytes;
+        FullscreenCheckOverride = null;
         EnableAggressiveGc = false;
+    }
+
+    // Must be called while holding Sync.
+    private static CancellationTokenSource? ClearDeferredTidyLocked()
+    {
+        Volatile.Write(ref _tidyDeferred, false);
+        Volatile.Write(ref _tidyDeferredByMouseHook, false);
+        _tidyDeferredTicket = 0;
+        _tidyRetryAttempt = 0;
+        _tidyDeferLogged = false;
+        CancellationTokenSource? previous = _tidyRetryCts;
+        _tidyRetryCts = null;
+        return previous;
     }
 
     private static void CancelQuietly(CancellationTokenSource? cts)
@@ -320,15 +370,32 @@ internal static class IdleMemoryCoordinator
             // several 0.1-16 MB arrays), and the GC frees those only in a full collection. When the runtime stops
             // running those on its own they pile up (a copy running 17 h held 580 MB of them plus 280 MB of gaps).
             // Then one full collection here frees them, closes the gaps and gives the freed memory back to Windows.
-            if (!EnableAggressiveGc && ShouldTidyHeap() && !MustWaitWithTidy())
+            bool deferTidy = false;
+            string? deferReason = null;
+            bool deferredByMouseHook = false;
+            if (!EnableAggressiveGc && ShouldTidyHeap())
             {
-                if (!CanReleaseOnUi(ticket, token))
+                if (TryGetTidyWaitReason(out string? waitReason, out bool byMouseHook))
                 {
-                    Interlocked.Increment(ref _releaseSkippedCount);
-                    return;
+                    deferTidy = true;
+                    deferReason = waitReason;
+                    deferredByMouseHook = byMouseHook;
                 }
+                else
+                {
+                    if (!CanReleaseOnUi(ticket, token))
+                    {
+                        Interlocked.Increment(ref _releaseSkippedCount);
+                        return;
+                    }
 
-                await Task.Run(TidyHeap);
+                    if (!await Task.Run(TidyHeap))
+                    {
+                        deferTidy = true;
+                        deferReason = "mouse hook installed";
+                        deferredByMouseHook = true;
+                    }
+                }
             }
 
             if (EnableAggressiveGc)
@@ -361,6 +428,16 @@ internal static class IdleMemoryCoordinator
             }
 
             Interlocked.Increment(ref _releaseCompletedCount);
+
+            if (deferTidy && !token.IsCancellationRequested)
+            {
+                ScheduleDeferredTidyRetry(
+                    ticket,
+                    nextAttempt: 1,
+                    Math.Max(0, TidyRetryDelayMilliseconds),
+                    deferReason,
+                    deferredByMouseHook);
+            }
         }
         catch (OperationCanceledException)
         {
@@ -369,6 +446,315 @@ internal static class IdleMemoryCoordinator
         catch (Exception ex)
         {
             DebugHelper.WriteException(ex, "Idle memory release pass failed.");
+        }
+        finally
+        {
+            if (acquired)
+            {
+                ReleaseGate.Release();
+            }
+        }
+    }
+
+    private static void ScheduleDeferredTidyRetry(
+        long expectedTicket,
+        int nextAttempt,
+        int delayMs,
+        string? reason,
+        bool deferredByMouseHook,
+        CancellationTokenSource? activeRetryCts = null)
+    {
+        if (Volatile.Read(ref _shutdown) != 0 || ApplicationLifecycle.IsClosing)
+        {
+            return;
+        }
+
+        int maxAttempts = Math.Max(0, MaxTidyRetryAttempts);
+        CancellationTokenSource? cts = null;
+        CancellationTokenSource? previous = null;
+        bool shouldLogFirstDefer = false;
+        bool shouldLogExhausted = false;
+        bool shortenImmediately = false;
+        int effectiveDelayMs = delayMs;
+
+        lock (Sync)
+        {
+            if (Volatile.Read(ref _shutdown) != 0 ||
+                ApplicationLifecycle.IsClosing ||
+                expectedTicket != Volatile.Read(ref _ticket))
+            {
+                return;
+            }
+
+            // If an in-flight retry was already superseded (for example by OnMouseHooksCleared installing
+            // a shorter retry CTS), leave the replacement untouched.
+            if (activeRetryCts != null && !ReferenceEquals(_tidyRetryCts, activeRetryCts))
+            {
+                return;
+            }
+
+            if (nextAttempt == 1)
+            {
+                Interlocked.Increment(ref _tidyDeferredCount);
+            }
+
+            if (nextAttempt > maxAttempts)
+            {
+                previous = ClearDeferredTidyLocked();
+                shouldLogExhausted = maxAttempts > 0;
+            }
+            else
+            {
+                Volatile.Write(ref _tidyDeferred, true);
+                Volatile.Write(ref _tidyDeferredByMouseHook, deferredByMouseHook);
+                _tidyDeferredTicket = expectedTicket;
+                _tidyRetryAttempt = nextAttempt;
+
+                // Explicit StoreLoad barrier closing the Dekker race where the last mouse hook was removed
+                // between TryGetTidyWaitReason() and setting _tidyDeferredByMouseHook = true.
+                if (deferredByMouseHook)
+                {
+                    Interlocked.MemoryBarrier();
+                    if (!LowLevelMouseHooks.AnyInstalled)
+                    {
+                        Volatile.Write(ref _tidyDeferredByMouseHook, false);
+                        effectiveDelayMs = Math.Max(0, QuietDelayMilliseconds);
+                        shortenImmediately = true;
+                    }
+                }
+
+                if (!_tidyDeferLogged)
+                {
+                    _tidyDeferLogged = true;
+                    shouldLogFirstDefer = true;
+                }
+
+                cts = new CancellationTokenSource();
+                previous = _tidyRetryCts;
+                _tidyRetryCts = cts;
+            }
+        }
+
+        if (previous != null && !ReferenceEquals(previous, activeRetryCts))
+        {
+            CancelQuietly(previous);
+        }
+
+        if (shouldLogFirstDefer)
+        {
+            string suffix = shortenImmediately ? " (mouse hook already cleared)" : string.Empty;
+            DebugHelper.WriteLine(
+                $"Idle heap tidy deferred ({reason ?? "busy"}); retrying in {effectiveDelayMs} ms (up to {maxAttempts} attempts){suffix}.");
+        }
+        else if (shouldLogExhausted)
+        {
+            DebugHelper.WriteLine(
+                $"Idle heap tidy retry limit ({maxAttempts}) reached; waiting for next idle pass.");
+        }
+
+        if (cts != null)
+        {
+            _ = RunDeferredTidyRetryAsync(expectedTicket, nextAttempt, cts, effectiveDelayMs);
+        }
+    }
+
+    private static void OnMouseHooksCleared()
+    {
+        if (!Volatile.Read(ref _tidyDeferredByMouseHook))
+        {
+            return;
+        }
+
+        if (Volatile.Read(ref _shutdown) != 0 || ApplicationLifecycle.IsClosing)
+        {
+            return;
+        }
+
+        CancellationTokenSource? cts;
+        CancellationTokenSource? previous;
+        long ticket;
+        int attempt;
+        int delayMs = Math.Max(0, QuietDelayMilliseconds);
+
+        lock (Sync)
+        {
+            if (!Volatile.Read(ref _tidyDeferred) ||
+                !Volatile.Read(ref _tidyDeferredByMouseHook) ||
+                Volatile.Read(ref _shutdown) != 0 ||
+                ApplicationLifecycle.IsClosing)
+            {
+                return;
+            }
+
+            Volatile.Write(ref _tidyDeferredByMouseHook, false);
+            ticket = _tidyDeferredTicket;
+            if (ticket != Volatile.Read(ref _ticket))
+            {
+                previous = ClearDeferredTidyLocked();
+                cts = null;
+                attempt = 0;
+            }
+            else
+            {
+                attempt = Math.Max(1, _tidyRetryAttempt);
+                cts = new CancellationTokenSource();
+                previous = _tidyRetryCts;
+                _tidyRetryCts = cts;
+            }
+        }
+
+        CancelQuietly(previous);
+
+        if (cts != null)
+        {
+            _ = RunDeferredTidyRetryAsync(ticket, attempt, cts, delayMs);
+        }
+    }
+
+    // Clears deferred state only if activeRetryCts is still the active retry CTS for this ticket.
+    // Prevents a superseded retry (cancelled by OnMouseHooksCleared) from killing its replacement.
+    private static void ClearDeferredTidyIfActive(long ticket, CancellationTokenSource activeRetryCts)
+    {
+        lock (Sync)
+        {
+            if (_tidyDeferredTicket == ticket && ReferenceEquals(_tidyRetryCts, activeRetryCts))
+            {
+                ClearDeferredTidyLocked();
+            }
+        }
+    }
+
+    // Clears deferred state for this ticket once tidy completed or is no longer needed, cancelling any
+    // replacement retry queued for the same ticket.
+    private static void ClearDeferredTidyOnComplete(long ticket, CancellationTokenSource activeRetryCts)
+    {
+        CancellationTokenSource? previous = null;
+        lock (Sync)
+        {
+            if (_tidyDeferredTicket == ticket)
+            {
+                previous = ClearDeferredTidyLocked();
+            }
+        }
+
+        if (previous != null && !ReferenceEquals(previous, activeRetryCts))
+        {
+            CancelQuietly(previous);
+        }
+    }
+
+    private static async Task RunDeferredTidyRetryAsync(long ticket, int attempt, CancellationTokenSource cts, int delayMs)
+    {
+        CancellationToken token = cts.Token;
+        try
+        {
+            if (delayMs > 0)
+            {
+                try
+                {
+                    await Task.Delay(delayMs, token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+            }
+
+            if (token.IsCancellationRequested || Volatile.Read(ref _shutdown) != 0 ||
+                ApplicationLifecycle.IsClosing || ticket != Volatile.Read(ref _ticket))
+            {
+                return;
+            }
+
+            await Dispatcher.UIThread.InvokeAsync(() => ExecuteDeferredTidyOnUiAsync(ticket, attempt, cts, token));
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            ClearDeferredTidyIfActive(ticket, cts);
+            DebugHelper.WriteException(ex, "Deferred idle heap tidy failed.");
+        }
+        finally
+        {
+            lock (Sync)
+            {
+                if (ReferenceEquals(_tidyRetryCts, cts))
+                {
+                    _tidyRetryCts = null;
+                }
+            }
+
+            cts.Dispose();
+        }
+    }
+
+    private static async Task ExecuteDeferredTidyOnUiAsync(long ticket, int attempt, CancellationTokenSource cts, CancellationToken token)
+    {
+        Dispatcher.UIThread.VerifyAccess();
+
+        bool acquired = false;
+        try
+        {
+            await ReleaseGate.WaitAsync(token);
+            acquired = true;
+
+            if (!CanReleaseOnUi(ticket, token))
+            {
+                ClearDeferredTidyIfActive(ticket, cts);
+                return;
+            }
+
+            Interlocked.Increment(ref _tidyRetryAttemptCount);
+
+            if (EnableAggressiveGc || !ShouldTidyHeap())
+            {
+                ClearDeferredTidyOnComplete(ticket, cts);
+                return;
+            }
+
+            if (TryGetTidyWaitReason(out string? waitReason, out bool byMouseHook))
+            {
+                ScheduleDeferredTidyRetry(
+                    ticket,
+                    attempt + 1,
+                    Math.Max(0, TidyRetryDelayMilliseconds),
+                    waitReason,
+                    byMouseHook,
+                    cts);
+                return;
+            }
+
+            if (!CanReleaseOnUi(ticket, token))
+            {
+                ClearDeferredTidyIfActive(ticket, cts);
+                return;
+            }
+
+            Volatile.Write(ref _tidyDeferredByMouseHook, false);
+            if (await Task.Run(TidyHeap))
+            {
+                ClearDeferredTidyOnComplete(ticket, cts);
+            }
+            else if (!token.IsCancellationRequested)
+            {
+                ScheduleDeferredTidyRetry(
+                    ticket,
+                    attempt + 1,
+                    Math.Max(0, TidyRetryDelayMilliseconds),
+                    "mouse hook installed",
+                    deferredByMouseHook: true,
+                    cts);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            ClearDeferredTidyIfActive(ticket, cts);
+            DebugHelper.WriteException(ex, "Deferred idle heap tidy pass failed.");
         }
         finally
         {
@@ -402,16 +788,176 @@ internal static class IdleMemoryCoordinator
 
     // A blocking collection pauses every managed thread, ShareX's low-level mouse hooks too (mouse hotkeys, the mouse
     // highlighter), and while one is installed Windows holds every mouse event on the PC until it answers. So the tidy
-    // waits while one is installed, or while a fullscreen app (a game) is in front. The next idle pass tries again.
-    private static bool MustWaitWithTidy()
+    // waits while one is installed, or while a real fullscreen app (a game or fullscreen video) is in front, then
+    // retries on a bounded cooldown without running another janitor frame.
+    private static bool TryGetTidyWaitReason(out string? reason, out bool byMouseHook)
     {
-        return LowLevelMouseHooks.AnyInstalled || (OperatingSystem.IsWindows() && CaptureHelpers.IsActiveWindowFullscreen());
+        if (LowLevelMouseHooks.AnyInstalled)
+        {
+            reason = "mouse hook installed";
+            byMouseHook = true;
+            return true;
+        }
+
+        if (IsForegroundFullscreenForTidy())
+        {
+            reason = "fullscreen window";
+            byMouseHook = false;
+            return true;
+        }
+
+        reason = null;
+        byMouseHook = false;
+        return false;
     }
 
-    private static void TidyHeap()
+    private static bool IsForegroundFullscreenForTidy()
     {
-        // Checked again on this thread, just before the pause, in case a hook was installed meanwhile.
-        if (LowLevelMouseHooks.AnyInstalled) return;
+        Func<bool>? testOverride = FullscreenCheckOverride;
+        if (testOverride != null)
+        {
+            return testOverride();
+        }
+
+        if (!OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+
+        IntPtr handle = NativeMethods.GetForegroundWindow();
+        if (handle == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        bool isD3DFullscreen =
+            SHQueryUserNotificationState(out int notificationState) == 0 &&
+            notificationState == QunsRunningD3DFullScreen;
+        if (isD3DFullscreen)
+        {
+            return true;
+        }
+
+        return IsWindowHandleFullscreenForTidy(handle);
+    }
+
+    internal static bool IsWindowHandleFullscreenForTidy(IntPtr handle)
+    {
+        if (!OperatingSystem.IsWindows() || handle == IntPtr.Zero ||
+            NativeMethods.IsIconic(handle) || !NativeMethods.IsWindowVisible(handle) ||
+            NativeMethods.IsWindowCloaked(handle))
+        {
+            return false;
+        }
+
+        string className = NativeMethods.GetClassName(handle);
+        if (IsDesktopShellClass(className))
+        {
+            return false;
+        }
+
+        if (!TryGetWindowMonitorBounds(handle, out System.Drawing.Rectangle monitorRect))
+        {
+            return false;
+        }
+
+        System.Drawing.Rectangle windowRect = CaptureHelpers.GetWindowRectangle(handle);
+        System.Drawing.Rectangle clientRect = NativeMethods.GetClientRect(handle);
+        bool isMaximized = NativeMethods.IsZoomed(handle);
+        uint style = unchecked((uint)NativeMethods.GetWindowLong(handle, NativeConstants.GWL_STYLE).ToInt64());
+        bool hasCaption = (style & (uint)WindowStyles.WS_CAPTION) == (uint)WindowStyles.WS_CAPTION;
+        bool hasThickFrame = (style & (uint)WindowStyles.WS_THICKFRAME) != 0;
+
+        return IsWindowFullscreenForTidy(
+            isD3DFullscreen: false,
+            className,
+            isMinimized: false,
+            isMaximized,
+            hasCaption,
+            hasThickFrame,
+            windowRect,
+            clientRect,
+            monitorRect);
+    }
+
+    internal static bool IsWindowFullscreenForTidy(
+        bool isD3DFullscreen,
+        string? className,
+        bool isMinimized,
+        bool isMaximized,
+        bool hasCaption,
+        bool hasThickFrame,
+        System.Drawing.Rectangle windowRect,
+        System.Drawing.Rectangle clientRect,
+        System.Drawing.Rectangle monitorRect)
+    {
+        if (isD3DFullscreen)
+        {
+            return true;
+        }
+
+        if (isMinimized || !HasPositiveArea(monitorRect) || !HasPositiveArea(windowRect) || IsDesktopShellClass(className))
+        {
+            return false;
+        }
+
+        if (!windowRect.Contains(monitorRect))
+        {
+            return false;
+        }
+
+        // With Windows' auto-hide taskbar enabled (WorkingArea == Bounds), normal maximized desktop windows
+        // (both standard Win32 frames and custom-chrome WM_NCCALCSIZE windows) fill the monitor bounds even
+        // though they are not fullscreen games or video players.
+        if (isMaximized && (hasCaption || hasThickFrame))
+        {
+            return false;
+        }
+
+        // Borderless / frameless window covering the full monitor (borderless games, F11 browsers, fullscreen video).
+        if (!hasCaption && !hasThickFrame)
+        {
+            return true;
+        }
+
+        // Non-maximized window with caption/frame style bits (for example a game positioned so its chrome sits
+        // off-screen, or a custom-chrome F11 window): treat as fullscreen only if the client area covers the monitor.
+        return HasPositiveArea(clientRect) && clientRect.Contains(monitorRect);
+    }
+
+    private static bool HasPositiveArea(System.Drawing.Rectangle rect) => rect.Width > 0 && rect.Height > 0;
+
+    private static bool IsDesktopShellClass(string? className) =>
+        string.Equals(className, "Progman", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(className, "WorkerW", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(className, "Shell_TrayWnd", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(className, "Shell_SecondaryTrayWnd", StringComparison.OrdinalIgnoreCase);
+
+    private static bool TryGetWindowMonitorBounds(IntPtr handle, out System.Drawing.Rectangle monitorRect)
+    {
+        IntPtr monitor = MonitorFromWindow(handle, MonitorDefaultToNearest);
+        if (monitor != IntPtr.Zero)
+        {
+            NativeMonitorInfo info = new() { cbSize = (uint)Marshal.SizeOf<NativeMonitorInfo>() };
+            if (GetMonitorInfo(monitor, ref info))
+            {
+                monitorRect = System.Drawing.Rectangle.FromLTRB(
+                    info.rcMonitor.Left,
+                    info.rcMonitor.Top,
+                    info.rcMonitor.Right,
+                    info.rcMonitor.Bottom);
+                return HasPositiveArea(monitorRect);
+            }
+        }
+
+        monitorRect = System.Drawing.Rectangle.Empty;
+        return false;
+    }
+
+    private static bool TidyHeap()
+    {
+        // Re-checked on this thread just before the pause (narrows, cannot completely close, the hook-install race).
+        if (LowLevelMouseHooks.AnyInstalled) return false;
 
         long before = GC.GetTotalMemory(forceFullCollection: false);
         // Aggressive compacts every generation, the large-object heap included, and decommits the freed room. A forced
@@ -425,6 +971,7 @@ internal static class IdleMemoryCoordinator
         double pauseMs = info.PauseDurations.Length > 0 ? info.PauseDurations[0].TotalMilliseconds : -1;
         DebugHelper.WriteLine($"Idle heap tidy: pause {pauseMs:F1} ms, heap {before / 1048576.0:F1} -> " +
             $"{GC.GetTotalMemory(forceFullCollection: false) / 1048576.0:F1} MB, GC committed {info.TotalCommittedBytes / 1048576.0:F1} MB.");
+        return true;
     }
 
     internal static bool CanReleaseOnUi(long ticket, CancellationToken token)
@@ -750,4 +1297,32 @@ internal static class IdleMemoryCoordinator
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate void TrimDelegate(IntPtr self);
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeMonitorInfo
+    {
+        public uint cbSize;
+        public NativeRect rcMonitor;
+        public NativeRect rcWork;
+        public uint dwFlags;
+    }
+
+    [DllImport("shell32.dll")]
+    private static extern int SHQueryUserNotificationState(out int pquns);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+    [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetMonitorInfo(IntPtr hMonitor, ref NativeMonitorInfo lpmi);
 }
