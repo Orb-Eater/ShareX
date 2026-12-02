@@ -381,8 +381,11 @@ namespace ShareX.ImageEditor.Presentation.Controls
             ApplyCurrentFilter();
         }
 
-        public void FocusSearchBox()
+        private int _focusSearchVersion;
+
+        public void FocusSearchBox(Func<bool>? shouldFocus = null)
         {
+            int version = System.Threading.Interlocked.Increment(ref _focusSearchVersion);
             var searchBox = this.FindControl<TextBox>("SearchBox");
             if (searchBox != null)
             {
@@ -391,9 +394,22 @@ namespace ShareX.ImageEditor.Presentation.Controls
                 // Focus using Dispatcher to ensure it happens after layout/visibility logic
                 System.Threading.Tasks.Task.Delay(50).ContinueWith(_ =>
                 {
-                    Dispatcher.UIThread.Post(() => searchBox.Focus(), DispatcherPriority.Input);
+                    Dispatcher.UIThread.Post(() =>
+                    {
+                        if (version == System.Threading.Volatile.Read(ref _focusSearchVersion) &&
+                            searchBox.IsEffectivelyVisible &&
+                            (shouldFocus == null || shouldFocus()))
+                        {
+                            searchBox.Focus();
+                        }
+                    }, DispatcherPriority.Input);
                 });
             }
+        }
+
+        public void CancelPendingSearchFocus()
+        {
+            System.Threading.Interlocked.Increment(ref _focusSearchVersion);
         }
 
         private void RaiseDialog(string effectId)

@@ -697,7 +697,17 @@ namespace ShareX.ImageEditor.Presentation.Views
                 {
                     if (vm.IsEffectBrowserVisible)
                     {
-                        EnsureEffectBrowserPanel(vm).FocusSearchBox();
+                        EnsureEffectBrowserPanel(vm).FocusSearchBox(
+                            () => !_workspaceDisposed && ReferenceEquals(DataContext, vm) && vm.IsEffectBrowserVisible);
+                    }
+                    else if (_effectBrowserPanel != null)
+                    {
+                        _effectBrowserPanel.CancelPendingSearchFocus();
+                        if (_parentWindow?.FocusManager?.GetFocusedElement() is Visual focused &&
+                            _effectBrowserPanel.IsVisualAncestorOf(focused))
+                        {
+                            this.Focus();
+                        }
                     }
                 }
                 else if (e.PropertyName == nameof(MainViewModel.ModalContent) &&
@@ -1324,6 +1334,7 @@ namespace ShareX.ImageEditor.Presentation.Views
             _onCpuSourceMaterialized = null;
             _onBeforeFirstUserEdit = null;
             _pendingAutoCopyImageVersion++;
+            _effectBrowserPanel?.CancelPendingSearchFocus();
             _cancelPendingImageInsertion?.Invoke();
             DetachParentWindow();
             DetachViewModel();

@@ -148,6 +148,8 @@ public partial class RegionCaptureWindow : Window
     // Scrolling the magnifier away only hides it for this capture and never changes the saved setting.
     private bool _magnifierHiddenByWheel;
     private bool _keyboardInputEnabled;
+    private bool _suppressNextEscapeKeyUp;
+    private bool _pendingEscapeCancel;
     private bool _isMovingSelectionDuringCreation;
     private bool _wasControlHeldDuringCreation;
     private bool _suppressNextRightButtonReleaseAction;
@@ -173,7 +175,8 @@ public partial class RegionCaptureWindow : Window
         _requiresReplacementGpuPreviewForRetry || _gpuSurfaceSource is { HasEverBoundPreviewTiles: true };
     internal bool IsGeometryVerified => _geometryVerified;
     internal bool IsGeometryRejected => _geometryRejected;
-    private bool IsGeometryInputAllowed => _geometryVerified && !_geometryRejected && !_closing && !_disposed;
+    internal bool IsDisposedOrClosingForEscapeHook => _closing || _disposed || _geometryRejected;
+    private bool IsGeometryInputAllowed => _geometryVerified && !_geometryRejected && !_closing && !_disposed && !_pendingEscapeCancel;
 
     public RegionCaptureWindow()
     {
@@ -188,7 +191,11 @@ public partial class RegionCaptureWindow : Window
         AddHandler(PointerReleasedEvent, OnCaptureHostPointerReleased, RoutingStrategies.Tunnel, handledEventsToo: true);
         AddHandler(PointerWheelChangedEvent, OnCaptureHostPointerWheelChanged, RoutingStrategies.Tunnel, handledEventsToo: true);
         AddHandler(KeyDownEvent, OnCaptureHostKeyDown, RoutingStrategies.Tunnel, handledEventsToo: true);
+        AddHandler(KeyUpEvent, OnCaptureHostKeyUpTunnel, RoutingStrategies.Tunnel, handledEventsToo: true);
+        AddHandler(KeyUpEvent, OnCaptureHostKeyUpBubble, RoutingStrategies.Bubble, handledEventsToo: true);
         AddHandler(TextInputEvent, OnCaptureHostTextInput, RoutingStrategies.Tunnel, handledEventsToo: true);
+        AddHandler(GotFocusEvent, OnCaptureHostFocusChanged, RoutingStrategies.Bubble, handledEventsToo: true);
+        AddHandler(LostFocusEvent, OnCaptureHostFocusChanged, RoutingStrategies.Bubble, handledEventsToo: true);
     }
 
     public RegionCaptureWindow(AvaloniaRegionCaptureRequest request) : this(request, canRetryGeometryMismatch: false, null)
@@ -208,11 +215,8 @@ public partial class RegionCaptureWindow : Window
         _imageWidth = Math.Max(1, request.ScreenBounds.Width);
         _imageHeight = Math.Max(1, request.ScreenBounds.Height);
         _clipCursorEnabled = request.RegionCaptureOptions.ActiveMonitorMode;
-        if (_clipCursorEnabled)
-        {
-            Activated += OnWindowActivatedForCursorClip;
-            Deactivated += OnWindowDeactivatedForCursorClip;
-        }
+        Activated += OnWindowActivated;
+        Deactivated += OnWindowDeactivated;
         InitializeCaptureWorkspace();
         request.Diagnostics?.RecordInitializeWorkspaceEnd();
         Opened += OnOpened;
@@ -324,6 +328,7 @@ public partial class RegionCaptureWindow : Window
     {
         if (_disposed) return;
         _closing = true;
+        RegionCaptureIntegration.NotifyWindowClosing(this, triggeredByEscape: false);
         _pendingResult?.Image.Dispose();
         _pendingResult = null;
         _retryRequested = false;
@@ -366,11 +371,12 @@ public partial class RegionCaptureWindow : Window
                 WindowGeometryLog.DetachAndFreeze(_anchoredHandle);
             }
             Opened -= OnOpened;
-            if (_clipCursorEnabled)
-            {
-                Activated -= OnWindowActivatedForCursorClip;
-                Deactivated -= OnWindowDeactivatedForCursorClip;
-            }
+            Activated -= OnWindowActivated;
+            Deactivated -= OnWindowDeactivated;
+            RemoveHandler(GotFocusEvent, OnCaptureHostFocusChanged);
+            RemoveHandler(LostFocusEvent, OnCaptureHostFocusChanged);
+            _suppressNextEscapeKeyUp = false;
+            _pendingEscapeCancel = false;
 
             ClearDeferredCursorVisual();
             if (!_preserveRequestResourcesForRetry)
@@ -468,16 +474,63 @@ public partial class RegionCaptureWindow : Window
         }
     }
 
-    private void OnWindowActivatedForCursorClip(object? sender, EventArgs e)
+    private void UpdateEscapeHookState()
     {
-        _windowDeactivated = false;
-        TryAcquireCursorClip();
+        IntPtr handle = TryGetPlatformHandle()?.Handle ?? _anchoredHandle;
+        bool isArmed = !_closing && !_disposed && !_geometryRejected && _request != null &&
+                       FocusManager?.GetFocusedElement() is not TextBox;
+        RegionCaptureIntegration.UpdateWindowEscapeState(this, handle, isArmed);
     }
 
-    private void OnWindowDeactivatedForCursorClip(object? sender, EventArgs e)
+    private void OnCaptureHostFocusChanged(object? sender, FocusChangedEventArgs e)
+    {
+        UpdateEscapeHookState();
+    }
+
+    private void OnWindowActivated(object? sender, EventArgs e)
+    {
+        _windowDeactivated = false;
+        UpdateEscapeHookState();
+        if (_clipCursorEnabled)
+        {
+            TryAcquireCursorClip();
+        }
+    }
+
+    private void OnWindowDeactivated(object? sender, EventArgs e)
     {
         _windowDeactivated = true;
-        ReleaseCursorClip();
+        _suppressNextEscapeKeyUp = false;
+        UpdateEscapeHookState();
+        if (_clipCursorEnabled)
+        {
+            ReleaseCursorClip();
+        }
+    }
+
+    private void EnsureWindowFocusedAndForeground(bool focusInputSurface)
+    {
+        if (_closing || _disposed)
+        {
+            return;
+        }
+
+        Activate();
+
+        IntPtr handle = TryGetPlatformHandle()?.Handle ?? _anchoredHandle;
+        if (OperatingSystem.IsWindows() && handle != IntPtr.Zero && NativeMethods.GetForegroundWindow() != handle)
+        {
+            NativeMethods.BringWindowToTop(handle);
+            NativeMethods.SetForegroundWindow(handle);
+        }
+
+        if (focusInputSurface)
+        {
+            Focus();
+            _regionInputSurface.Focus();
+        }
+
+        UpdateEscapeHookState();
     }
 
     private void TryAcquireCursorClip()
@@ -510,8 +563,104 @@ public partial class RegionCaptureWindow : Window
         }
     }
 
+    private static bool IsOsEscapeCombination(KeyModifiers modifiers)
+    {
+        return modifiers.HasFlag(KeyModifiers.Alt) ||
+               modifiers.HasFlag(KeyModifiers.Meta) ||
+               (modifiers.HasFlag(KeyModifiers.Control) && modifiers.HasFlag(KeyModifiers.Shift));
+    }
+
+    private bool TryHandleEscapeCancellation(object? source = null, KeyModifiers modifiers = KeyModifiers.None, bool deferCancelUntilKeyUp = false)
+    {
+        if (_closing || _disposed || _request == null || _geometryRejected)
+        {
+            return false;
+        }
+
+        if (IsOsEscapeCombination(modifiers))
+        {
+            return false;
+        }
+
+        if (deferCancelUntilKeyUp && _suppressNextEscapeKeyUp)
+        {
+            // Swallow auto-repeat KeyDown after a staged cancel until physical Escape is released.
+            return true;
+        }
+
+        if (_editorWorkspace != null &&
+            (_viewModel?.IsModalOpen == true || _viewModel?.IsEffectsPanelOpen == true) &&
+            _editorWorkspace.CancelActiveInteractionOrSelection())
+        {
+            if (deferCancelUntilKeyUp)
+            {
+                _suppressNextEscapeKeyUp = true;
+            }
+            return true;
+        }
+
+        if (source is TextBox || FocusManager?.GetFocusedElement() is TextBox)
+        {
+            return false;
+        }
+
+        if (_editorWorkspace != null &&
+            !_regionToolActive &&
+            _editorWorkspace.CancelActiveInteractionOrSelection())
+        {
+            if (deferCancelUntilKeyUp)
+            {
+                _suppressNextEscapeKeyUp = true;
+            }
+            return true;
+        }
+
+        if (deferCancelUntilKeyUp)
+        {
+            if (!_pendingEscapeCancel)
+            {
+                _pendingEscapeCancel = true;
+                long generation = Volatile.Read(ref _sessionGeneration);
+                _ = CompletePendingEscapeCancelAfterDelayAsync(generation);
+            }
+            return true;
+        }
+
+        _pendingEscapeCancel = false;
+        CancelCaptureFromEscape();
+        return true;
+    }
+
+    private async Task CompletePendingEscapeCancelAfterDelayAsync(long generation)
+    {
+        await Task.Delay(150);
+        Avalonia.Threading.Dispatcher.UIThread.Post(() => FinishPendingEscapeCancel(generation));
+    }
+
+    private void FinishPendingEscapeCancel(long generation)
+    {
+        if (!_pendingEscapeCancel || _closing || _disposed || generation != Volatile.Read(ref _sessionGeneration))
+        {
+            return;
+        }
+
+        _pendingEscapeCancel = false;
+        CancelCaptureFromEscape();
+    }
+
+    internal void HandleOsEscapeCancellation()
+    {
+        TryHandleEscapeCancellation(deferCancelUntilKeyUp: false);
+    }
+
     protected override void OnKeyDown(KeyEventArgs e)
     {
+        if (e.Key == Key.Escape && !e.Handled && TryHandleEscapeCancellation(e.Source, e.KeyModifiers, deferCancelUntilKeyUp: true))
+        {
+            e.Handled = true;
+            return;
+        }
+
         if (!IsGeometryInputAllowed)
         {
             if (e.Key != Key.Escape)
@@ -622,22 +771,7 @@ public partial class RegionCaptureWindow : Window
         {
             UpdateSelectionDuringCreation(_lastCreationPoint, e.KeyModifiers & ~KeyModifiers.Shift);
             e.Handled = true;
-            return;
         }
-
-        if (e.Key != Key.Escape || e.KeyModifiers != KeyModifiers.None || _closing)
-        {
-            return;
-        }
-
-        e.Handled = true;
-
-        if (!_regionToolActive && _editorWorkspace.CancelActiveInteractionOrSelection())
-        {
-            return;
-        }
-
-        CancelCapture("Esc pressed");
     }
 
     private void ResolveControls()
@@ -1015,9 +1149,7 @@ public partial class RegionCaptureWindow : Window
                                    IsActiveSession(vm) &&
                                    !_geometryRejected);
 
-            Activate();
-            Focus();
-            _regionInputSurface.Focus();
+            EnsureWindowFocusedAndForeground(focusInputSurface: true);
 
             DrawingPoint cursorPosition = CaptureHelpers.GetCursorPosition();
             _lastPointerPoint = ClampPoint(new Point(
@@ -1151,6 +1283,7 @@ public partial class RegionCaptureWindow : Window
         _geometryVerified = false;
         _keyboardInputEnabled = false;
         _closing = true;
+        RegionCaptureIntegration.NotifyWindowClosing(this, triggeredByEscape: false);
         _pendingResult = null;
         _retryRequested = _canRetryGeometryMismatch;
         _preserveRequestResourcesForRetry = _canRetryGeometryMismatch;
@@ -2070,6 +2203,25 @@ public partial class RegionCaptureWindow : Window
         }
     }
 
+    private void OnCaptureHostKeyUpTunnel(object? sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape && (_suppressNextEscapeKeyUp || _closing || _pendingEscapeCancel))
+        {
+            _suppressNextEscapeKeyUp = false;
+            e.Handled = true;
+        }
+    }
+
+    private void OnCaptureHostKeyUpBubble(object? sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape && _pendingEscapeCancel)
+        {
+            long generation = Volatile.Read(ref _sessionGeneration);
+            e.Handled = true;
+            Avalonia.Threading.Dispatcher.UIThread.Post(() => FinishPendingEscapeCancel(generation));
+        }
+    }
+
     private void FollowPointerWithCaptureToolbar(PointerEventArgs e)
     {
         // A position the user saved by dragging the toolbar always wins.
@@ -2096,6 +2248,14 @@ public partial class RegionCaptureWindow : Window
         {
             e.Handled = true;
             return;
+        }
+
+        if (!IsActive)
+        {
+            EnsureWindowFocusedAndForeground(focusInputSurface: _regionToolActive &&
+                FocusManager?.GetFocusedElement() is not TextBox &&
+                _viewModel?.IsModalOpen != true &&
+                _viewModel?.IsEffectsPanelOpen != true);
         }
 
         _captureToolbarFollowsPointer = false;
@@ -3116,6 +3276,7 @@ public partial class RegionCaptureWindow : Window
         RegionCaptureIntegration.SetLastRegion(screenRectangle, regions.Select(ToScreenRectangle).ToArray());
         EndReason = regions.Count > 1 ? $"{trigger}, {regions.Count} regions" : trigger;
         _closing = true;
+        RegionCaptureIntegration.NotifyWindowClosing(this, triggeredByEscape: false);
         ReleaseCursorClip();
 
         if (windowHandle != IntPtr.Zero)
@@ -3170,7 +3331,11 @@ public partial class RegionCaptureWindow : Window
         return _windows.FirstOrDefault(window => window.IsWindow && window.Rectangle.Contains(point))?.GetWindowInfo();
     }
 
-    private void CancelCapture(string reason)
+    private void CancelCapture(string reason) => CancelCaptureCore(reason, triggeredByEscape: false);
+
+    private void CancelCaptureFromEscape() => CancelCaptureCore("Esc pressed", triggeredByEscape: true);
+
+    private void CancelCaptureCore(string reason, bool triggeredByEscape)
     {
         if (_closing)
         {
@@ -3179,6 +3344,7 @@ public partial class RegionCaptureWindow : Window
 
         EndReason = reason;
         _closing = true;
+        RegionCaptureIntegration.NotifyWindowClosing(this, triggeredByEscape);
         _pendingResult = null;
         ReleaseCursorClip();
         BeginRetireAndClose();
