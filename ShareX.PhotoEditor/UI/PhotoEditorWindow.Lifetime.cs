@@ -28,6 +28,7 @@ using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
+using ShareX.AvaloniaUI.Integration;
 
 namespace ShareX.PhotoEditor.UI;
 
@@ -136,21 +137,13 @@ public sealed partial class PhotoEditorWindow
     {
         if (!Settings.RememberWindowState) return;
         ShareX.HelpersLib.WindowState saved = Settings.WindowState;
-        if (!saved.Size.IsEmpty)
-        {
-            Width = saved.Size.Width;
-            Height = saved.Size.Height;
-        }
-        if (!saved.Location.IsEmpty)
-        {
-            PixelPoint position = new(saved.Location.X, saved.Location.Y);
-            if (Screens.ScreenFromPoint(position) != null)
-            {
-                WindowStartupLocation = WindowStartupLocation.Manual;
-                Position = position;
-            }
-        }
-        if (saved.IsMaximized) WindowState = WindowState.Maximized;
+        WindowPlacementHelper.ApplySavedWindowPlacement(
+            this,
+            saved.Size.IsEmpty ? null : saved.Size.Width,
+            saved.Size.IsEmpty ? null : saved.Size.Height,
+            saved.Location.IsEmpty ? null : new PixelPoint(saved.Location.X, saved.Location.Y),
+            saved.IsMaximized,
+            usesSystemChrome: false);
     }
 
     private void QueueWindowPlacementSave()

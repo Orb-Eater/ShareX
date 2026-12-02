@@ -29,6 +29,7 @@ using Avalonia.Markup.Xaml;
 using Avalonia.Platform;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
+using ShareX.AvaloniaUI.Integration;
 using ShareX.ImageEditor.Integration;
 using ShareX.ImageEditor.Presentation.ViewModels;
 using SkiaSharp;
@@ -117,19 +118,18 @@ namespace ShareX.ImageEditor.Presentation.Views
                 return;
             }
 
-            if (_options.WindowWidth > 0 && _options.WindowHeight > 0)
-            {
-                Width = _options.WindowWidth;
-                Height = _options.WindowHeight;
-            }
+            double? savedWidth = _options.WindowWidth > 0 && _options.WindowHeight > 0 ? _options.WindowWidth : null;
+            double? savedHeight = _options.WindowWidth > 0 && _options.WindowHeight > 0 ? _options.WindowHeight : null;
+            PixelPoint? savedPosition = _options.WindowX is int x && _options.WindowY is int y
+                ? new PixelPoint(x, y)
+                : null;
 
-            if (_options.WindowX is int x && _options.WindowY is int y)
-            {
-                WindowStartupLocation = WindowStartupLocation.Manual;
-                Position = new PixelPoint(x, y);
-            }
-
-            WindowState = _options.IsWindowMaximized ? WindowState.Maximized : WindowState.Normal;
+            WindowPlacementHelper.ApplySavedWindowPlacement(
+                this,
+                savedWidth,
+                savedHeight,
+                savedPosition,
+                _options.IsWindowMaximized);
         }
 
         private void QueueAutoSize(int retries)

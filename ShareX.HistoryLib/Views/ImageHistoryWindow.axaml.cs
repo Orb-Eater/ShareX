@@ -33,6 +33,7 @@ using Avalonia.Interactivity;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
+using ShareX.AvaloniaUI.Integration;
 using ShareX.AvaloniaUI.Theming;
 using ShareX.HelpersLib;
 using ShareX.HistoryLib.Localization;
@@ -159,25 +160,12 @@ public partial class ImageHistoryWindow : Window
 
         ShareX.HelpersLib.WindowState savedState = SavedWindowState;
 
-        if (!savedState.Size.IsEmpty)
-        {
-            Width = savedState.Size.Width;
-            Height = savedState.Size.Height;
-        }
-
-        if (!savedState.Location.IsEmpty)
-        {
-            PixelPoint position = new(savedState.Location.X, savedState.Location.Y);
-            if (Screens.ScreenFromPoint(position) != null)
-            {
-                WindowStartupLocation = WindowStartupLocation.Manual;
-                Position = position;
-            }
-        }
-
-        WindowState = savedState.IsMaximized
-            ? Avalonia.Controls.WindowState.Maximized
-            : Avalonia.Controls.WindowState.Normal;
+        WindowPlacementHelper.ApplySavedWindowPlacement(
+            this,
+            savedState.Size.IsEmpty ? null : savedState.Size.Width,
+            savedState.Size.IsEmpty ? null : savedState.Size.Height,
+            savedState.Location.IsEmpty ? null : new PixelPoint(savedState.Location.X, savedState.Location.Y),
+            savedState.IsMaximized);
     }
 
     private void OnResized(object? sender, WindowResizedEventArgs e)

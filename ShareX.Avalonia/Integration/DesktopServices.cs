@@ -109,15 +109,40 @@ public static class DesktopServices
 
     private static void PlaceOnScreen(Window window, Screen? screen)
     {
-        Screen? savedScreen = window.WindowStartupLocation == WindowStartupLocation.Manual ? window.Screens.ScreenFromPoint(window.Position) : null;
+        IReadOnlyList<ScreenPlacementArea> screens = WindowPlacementHelper.GetScreenPlacementAreas(window);
+        ScreenPlacementArea? savedArea = null;
+        bool savedUsable = false;
+
+        if (window.WindowStartupLocation == WindowStartupLocation.Manual)
+        {
+            double probeWidth = WindowPlacementHelper.GetEffectiveLength(
+                window.Width, window.MinWidth, WindowPlacementHelper.FallbackProbeWidthDip);
+            double probeHeight = WindowPlacementHelper.GetEffectiveLength(
+                window.Height, window.MinHeight, WindowPlacementHelper.FallbackProbeHeightDip);
+            savedArea = WindowPlacementHelper.FindScreenForWindow(screens, window.Position, probeWidth, probeHeight);
+            savedUsable = savedArea.HasValue && WindowPlacementHelper.IsPlacementUsable(
+                screens, window.Position, probeWidth, probeHeight, savedArea.Value.Scaling);
+        }
+
         if (screen == null)
         {
-            // A saved position on a screen that is no longer connected would open the window out of sight.
-            if (window.WindowStartupLocation == WindowStartupLocation.Manual && savedScreen == null)
+            // A saved position on a screen that is no longer connected (or mostly off-screen) would open the window out of sight.
+            if (window.WindowStartupLocation == WindowStartupLocation.Manual && !savedUsable)
+            {
                 window.WindowStartupLocation = WindowStartupLocation.CenterScreen;
+                if (screens.Count > 0)
+                {
+                    ScreenPlacementArea fallback = WindowPlacementHelper.GetPrimaryScreen(screens);
+                    WindowPlacementHelper.ApplyClampedSize(window, fallback.WorkingArea, fallback.Scaling);
+                    window.Position = fallback.WorkingArea.Position;
+                }
+            }
             return;
         }
-        if (savedScreen?.Bounds == screen.Bounds) return;
+
+        if (savedUsable && savedArea!.Value.Bounds == screen.Bounds) return;
+
+        WindowPlacementHelper.ApplyClampedSize(window, screen.WorkingArea, screen.Scaling);
         // Without an owner, CenterScreen centers on the screen that contains the window's position, which for a
         // new window is the primary screen. Windows Forms, which ShareX 21 used, centered on the cursor's screen.
         window.WindowStartupLocation = WindowStartupLocation.CenterScreen;
