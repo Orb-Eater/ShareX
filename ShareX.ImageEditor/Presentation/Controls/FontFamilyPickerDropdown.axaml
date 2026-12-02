@@ -4,31 +4,28 @@
              xmlns:local="using:ShareX.ImageEditor.Presentation.Controls"
              xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
-             xmlns:converters="using:ShareX.ImageEditor.Presentation.Converters"
              xmlns:theming="using:ShareX.ImageEditor.Presentation.Theming"
              xmlns:res="using:ShareX.ImageEditor.Localization"
              mc:Ignorable="d" d:DesignWidth="240" d:DesignHeight="40"
              x:Class="ShareX.ImageEditor.Presentation.Controls.FontFamilyPickerDropdown"
              x:Name="FontFamilyPickerDropdownRoot">
-    <UserControl.Resources>
-        <converters:StringToFontFamilyConverter x:Key="StringToFontFamilyConverter"/>
-    </UserControl.Resources>
     <Grid HorizontalAlignment="Stretch">
         <Button x:Name="DropdownButton"
                 Click="OnDropdownButtonClick"
                 MinWidth="{Binding MinWidth, ElementName=FontFamilyPickerDropdownRoot}"
                 MaxWidth="{Binding MaxWidth, ElementName=FontFamilyPickerDropdownRoot}"
                 HorizontalAlignment="Stretch"
-                HorizontalContentAlignment="Stretch">
+                HorizontalContentAlignment="Stretch"
+                AutomationProperties.Name="{Binding SelectedFontFamily, ElementName=FontFamilyPickerDropdownRoot}">
             <Grid ColumnDefinitions="*,Auto">
-                <TextBlock Grid.Column="0"
-                           Text="{Binding SelectedFontFamily, ElementName=FontFamilyPickerDropdownRoot}"
-                           FontFamily="{Binding SelectedFontFamily, ElementName=FontFamilyPickerDropdownRoot, Converter={StaticResource StringToFontFamilyConverter}}"
-                           Foreground="{DynamicResource ShareX.Brush.Text.Secondary}"
-                           FontSize="12"
-                           TextTrimming="CharacterEllipsis"
-                           VerticalAlignment="Center"
-                           Margin="0,0,6,0"/>
+                <!-- Drawn through Skia like the popup items so selecting heavy fonts never caches Avalonia GlyphTypeface outlines. -->
+                <local:FontPreviewText Grid.Column="0"
+                                       Text="{Binding SelectedFontFamily, ElementName=FontFamilyPickerDropdownRoot}"
+                                       FontFamilyName="{Binding SelectedFontFamily, ElementName=FontFamilyPickerDropdownRoot}"
+                                       Foreground="{DynamicResource ShareX.Brush.Text.Secondary}"
+                                       FontSize="12"
+                                       VerticalAlignment="Center"
+                                       Margin="0,0,6,0"/>
 
                 <controls:IconPresenter Grid.Column="1"
                                         Classes="dropdown-chevron"

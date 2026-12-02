@@ -23,6 +23,9 @@
 
 #endregion License Information (GPL v3)
 
+#nullable enable
+
+using System;
 using System.Threading;
 
 namespace ShareX.HelpersLib;
@@ -38,9 +41,36 @@ public static class LowLevelMouseHooks
 
     public static bool AnyInstalled => Volatile.Read(ref _installed) > 0;
 
+    /// <summary>
+    /// Raised after the last installed low-level mouse hook is removed (count drops from 1 to 0).
+    /// Listeners may run on a dedicated Win32 hook thread and must return quickly without blocking.
+    /// </summary>
+    public static event Action? AllRemoved;
+
     /// <summary>Call right after SetWindowsHookEx succeeded.</summary>
     public static void NoteInstalled() => Interlocked.Increment(ref _installed);
 
     /// <summary>Call once for each hook noted as installed, when it is removed.</summary>
-    public static void NoteRemoved() => Interlocked.Decrement(ref _installed);
+    public static void NoteRemoved()
+    {
+        if (Interlocked.Decrement(ref _installed) == 0)
+        {
+            Action? handler = AllRemoved;
+            if (handler != null)
+            {
+                foreach (Action listener in Delegate.EnumerateInvocationList(handler))
+                {
+                    try
+                    {
+                        listener();
+                    }
+                    catch
+                    {
+                        // Hook teardown runs on a dedicated Win32 thread; never let a listener break it
+                        // or prevent subsequent listeners from running.
+                    }
+                }
+            }
+        }
+    }
 }

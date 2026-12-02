@@ -169,7 +169,11 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         ThemeManager.ThemeChanged += OnThemeChanged;
         ThemeManager.SpacingChanged += OnSpacingChanged;
 
-        Opened += (_, _) => _hasBeenShown = true;
+        Opened += (_, _) =>
+        {
+            _hasBeenShown = true;
+            ScheduleImagePreviewUpdate();
+        };
         Closing += OnClosing;
         PositionChanged += (_, _) => SaveWindowBounds();
         Resized += (_, _) => SaveWindowBounds();
@@ -207,11 +211,13 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
         Activate();
         MainWindowIntegration.ReportVisibility(true);
+        ScheduleImagePreviewUpdate();
     }
 
     public void HideToTray()
     {
         SaveWindowBounds();
+        ClearImagePreview();
         Hide();
         MainWindowIntegration.ReportVisibility(false);
     }
@@ -468,11 +474,26 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         });
     }
 
+    private void ClearImagePreview()
+    {
+        _imagePreviewPath = null;
+        _imagePreviewVersion++;
+        SetImagePreview(null);
+    }
+
     // Like the ShareX 21 task list, preview the first selected image next to the list.
     private void UpdateImagePreview()
     {
         if (_disposed)
         {
+            return;
+        }
+
+        // Release any full-resolution preview while the main window sits hidden in the tray, and avoid decoding
+        // new captures into memory until the window is actually shown again.
+        if (!IsVisible)
+        {
+            ClearImagePreview();
             return;
         }
 
@@ -514,9 +535,14 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         // ShareX 21 played animated GIFs in the preview, so show each frame in turn until another file is selected.
         // Frames nobody can see aren't decoded while ShareX is in the tray or minimized.
         if (AnimatedImagePreview.CanBeAnimated(filePath) && await AnimatedImagePreview.PlayAsync(filePath, MaxAnimatedImagePreviewSize,
-            () => version == _imagePreviewVersion && !_disposed,
+            () => version == _imagePreviewVersion && !_disposed && IsVisible,
             SetImagePreview,
-            () => !IsVisible || WindowState == Avalonia.Controls.WindowState.Minimized))
+            () => WindowState == Avalonia.Controls.WindowState.Minimized))
+        {
+            return;
+        }
+
+        if (version != _imagePreviewVersion || _disposed || !IsVisible)
         {
             return;
         }
@@ -537,7 +563,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
         await Dispatcher.UIThread.InvokeAsync(() =>
         {
-            if (version == _imagePreviewVersion && !_disposed)
+            if (version == _imagePreviewVersion && !_disposed && IsVisible)
             {
                 SetImagePreview(bitmap);
             }
@@ -550,6 +576,11 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
     private void SetImagePreview(AvaloniaBitmap? bitmap)
     {
+        if (ReferenceEquals(ImagePreview, bitmap))
+        {
+            return;
+        }
+
         AvaloniaBitmap? previous = ImagePreview;
         ImagePreview = bitmap;
         OnPropertyChanged(nameof(ImagePreview));
@@ -2542,7 +2573,12 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         if (!_allowClose && ApplicationState.Settings.ShowTray)
         {
             e.Cancel = true;
+            bool wasVisible = IsVisible;
             HideToTray();
+            if (wasVisible)
+            {
+                IdleMemoryCoordinator.Schedule();
+            }
             SettingManager.SaveAllSettingsAsync();
 
             if (ApplicationState.Settings.FirstTimeMinimizeToTray)
@@ -2595,8 +2631,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
         _selectionOrder.Clear();
         _selectionAnchor = null;
-        ImagePreview?.Dispose();
-        ImagePreview = null;
+        ClearImagePreview();
     }
 
     private void RestoreWindowBounds()
