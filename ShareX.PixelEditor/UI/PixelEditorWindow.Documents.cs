@@ -319,7 +319,8 @@ public sealed partial class PixelEditorWindow
             saved.Size.IsEmpty ? null : saved.Size.Width,
             saved.Size.IsEmpty ? null : saved.Size.Height,
             saved.Location.IsEmpty ? null : new PixelPoint(saved.Location.X, saved.Location.Y),
-            saved.IsMaximized);
+            saved.IsMaximized,
+            usesSystemChrome: false);
     }
 
     private void QueueWindowPlacementSave()
