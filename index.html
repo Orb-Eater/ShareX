@@ -3,501 +3,589 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ShareX 22.4.0 Fork Benchmarks — v21.0 vs Official v22.4 vs Fork (2026-11-26)</title>
+<title>ShareX v21.0 → 22.5.0 (.NET 11) Speed Fork Benchmarks (2026-12-04)</title>
 <style>
+@layer fallback {
   :root {
-    --bg: #0d1117;
-    --c-v21: #e59326;
-    --c-v22: #ef4444;
-    --c-prev: #38bdf8;
-    --c-live: #22c55e;
-    --c-seg-grab: #3b82f6;
-    --c-seg-clip: #14b8a6;
-    --c-seg-save: #a855f7;
-    --c-seg-wake: #f59e0b;
-    --ink: #e6edf3;
-    --ink-2: #8b949e;
-    --line: #30363d;
-    --surf: #161b22;
-    --surf-2: #21262d;
-    --pop: #1c2128;
-    --r: 12px;
+    color-scheme: dark;
+    --background: #0a0a0a;
+    --foreground: #f5f5f5;
+    --muted: #111111;
+    --muted-foreground: #818181;
+    --card: #111111;
+    --card-foreground: #f5f5f5;
+    --popover: #111111;
+    --popover-foreground: #f5f5f5;
+    --secondary: #111111;
+    --secondary-foreground: #f5f5f5;
+    --border: #191919;
+    --input: #1e1e1e;
+    --ring: #346bf1;
+    --primary: #346bf1;
+    --primary-foreground: #ffffff;
+    --accent: #346bf1;
+    --accent-foreground: #ffffff;
+    --accent-surface: #141414;
+    --accent-surface-foreground: #f5f5f5;
+    --destructive: #fb414a;
+    --destructive-foreground: #ff6467;
+    --destructive-surface: #301214;
+    --warning: #fe9a00;
+    --warning-foreground: #ffb900;
+    --warning-surface: #312108;
+    --success: #10b981;
+    --success-foreground: #34d399;
+    --info: #3b82f6;
+    --info-foreground: #60a5fa;
+    --code-background: #111111;
+    --code-foreground: #f5f5f5;
+    --chart-1: #346bf1;
+    --chart-2: #2dd4bf;
+    --chart-3: #fbbf24;
+    --chart-4: #c084fc;
+    --chart-5: #fb7185;
+    --chart-6: #a3e635;
+    --radius: 0.625rem;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    --font-mono: "SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
   }
   @media (prefers-color-scheme: light) {
     :root {
-      --bg: #f6f8fa;
-      --c-v21: #c27803;
-      --c-v22: #dc2626;
-      --c-prev: #0284c7;
-      --c-live: #15803d;
-      --c-seg-grab: #2563eb;
-      --c-seg-clip: #0d9488;
-      --c-seg-save: #9333ea;
-      --c-seg-wake: #d97706;
-      --ink: #1f2328;
-      --ink-2: #59636e;
-      --line: #d0d7de;
-      --surf: #ffffff;
-      --surf-2: #f3f4f6;
-      --pop: #ffffff;
+      color-scheme: light;
+      --background: #fcfcfc;
+      --foreground: #27272a;
+      --muted: #fafafa;
+      --muted-foreground: #71717b;
+      --card: #ffffff;
+      --card-foreground: #27272a;
+      --popover: #ffffff;
+      --popover-foreground: #27272a;
+      --secondary: #fafafa;
+      --secondary-foreground: #27272a;
+      --border: #e4e4e7;
+      --input: #d4d4d8;
+      --ring: #1b4ed8;
+      --primary: #1b4ed8;
+      --primary-foreground: #ffffff;
+      --accent: #1b4ed8;
+      --accent-foreground: #ffffff;
+      --accent-surface: #f4f4f5;
+      --accent-surface-foreground: #18181b;
+      --destructive: #fb2c36;
+      --destructive-foreground: #c10007;
+      --destructive-surface: #fcebec;
+      --warning: #fe9a00;
+      --warning-foreground: #bb4d00;
+      --warning-surface: #fcf4e8;
+      --success: #10b981;
+      --success-foreground: #047857;
+      --info: #3b82f6;
+      --info-foreground: #1d4ed8;
+      --code-background: #ffffff;
+      --code-foreground: #27272a;
+      --chart-1: #1b4ed8;
+      --chart-2: #0d9488;
+      --chart-3: #d97706;
+      --chart-4: #9333ea;
+      --chart-5: #e11d48;
+      --chart-6: #65a30d;
     }
   }
-  * { box-sizing: border-box; }
-  html, body {
-    margin: 0;
-    padding: 0;
-    background: var(--bg);
-    font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    color: var(--ink);
-    -webkit-font-smoothing: antialiased;
-  }
-  .page {
-    max-width: 920px;
-    margin: 0 auto;
-    padding: 24px 16px 40px;
-  }
-  .wrap {
-    width: 100%;
-    display: grid;
-    gap: 12px;
-  }
-
-  /* Header */
-  .hdr {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 6px 12px;
-  }
-  .hdr h1 {
-    font-size: 20px;
-    font-weight: 700;
-    margin: 0;
-    letter-spacing: -0.015em;
-  }
-  .hdr .meta {
-    font-size: 11px;
-    color: var(--ink-2);
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  }
-  .sub {
-    font-size: 12.5px;
-    color: var(--ink-2);
-    line-height: 1.45;
-    margin-top: 4px;
-  }
-  .sub a { color: var(--c-prev); text-decoration: none; }
-  .sub a:hover { text-decoration: underline; }
-  .legend {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px 14px;
-    font-size: 11.5px;
-    color: var(--ink-2);
-    margin-top: 8px;
-  }
-  .legend span { display: inline-flex; align-items: center; gap: 6px; }
-  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 3px; flex: none; }
-  .dot.dash { width: 14px; height: 0; border-top: 2px dashed var(--ink-2); border-radius: 0; }
-
-  /* KPI Strip */
-  .kpis {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 10px;
-  }
-  .kpi {
-    background: var(--surf);
-    border: 1px solid var(--line);
-    border-radius: var(--r);
-    padding: 16px;
-    display: grid;
-    gap: 4px;
-    min-width: 0;
-  }
-  .kpi .k-label { font-size: 11.5px; color: var(--ink-2); line-height: 1.2; }
-  .kpi .k-nums {
-    font-size: 16px;
-    font-weight: 700;
-    font-variant-numeric: tabular-nums;
-    display: flex;
-    align-items: baseline;
-    gap: 4px;
-    flex-wrap: wrap;
-    line-height: 1.15;
-  }
-  .kpi .k-old { font-size: 12px; font-weight: 500; color: var(--ink-2); text-decoration: line-through; opacity: .85; }
-  .kpi .k-arrow { font-size: 11px; color: var(--ink-2); }
-  .kpi .k-new { color: var(--c-live); }
-  .kpi .k-foot {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 4px;
-    margin-top: 2px;
-    flex-wrap: wrap;
-  }
-  .kpi .k-sub { font-size: 10.5px; color: var(--ink-2); line-height: 1.25; }
-
-  .pill {
-    font-size: 10px;
-    font-weight: 700;
-    padding: 2px 6px;
-    border-radius: 4px;
-    background: color-mix(in srgb, var(--c-live) 16%, transparent);
-    color: var(--c-live);
-    white-space: nowrap;
-    font-variant-numeric: tabular-nums;
-  }
-
-  /* Cards */
-  .card {
-    background: var(--surf);
-    border: 1px solid var(--line);
-    border-radius: var(--r);
-    padding: 16px;
-    min-width: 0;
-  }
-  .card-head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px 10px;
-    margin-bottom: 10px;
-  }
-  h2 {
+  html {
+    box-sizing: border-box;
+    background: var(--background);
+    color: var(--foreground);
+    font-family: var(--font-sans);
     font-size: 14px;
-    font-weight: 700;
-    margin: 0;
-    letter-spacing: -0.01em;
+    line-height: 1.5;
+    padding: 20px;
   }
-  .card-sub { font-size: 11.5px; color: var(--ink-2); }
+  html:not(:has(> head > style#t3-theme)) body {
+    max-width: 960px;
+    margin: 0 auto;
+  }
+  code, kbd, pre, samp {
+    font-family: var(--font-mono);
+  }
+}
 
-  /* Two-column grid */
-  .grid2 {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 12px;
-  }
-  .col-inner { display: grid; gap: 0; align-content: start; }
+:root {
+  --c-v21: var(--warning);
+  --c-v22: var(--destructive);
+  --c-prev: var(--info);
+  --c-live: var(--success);
+  --c-live-tx: var(--success-foreground);
+  --c-seg-grab: var(--chart-1);
+  --c-seg-clip: var(--chart-2);
+  --c-seg-save: var(--chart-4);
+  --c-seg-wake: var(--chart-3);
+  --ink: var(--foreground);
+  --ink-2: var(--muted-foreground);
+  --line: var(--border);
+  --surf: var(--card);
+  --surf-2: var(--secondary);
+  --pop: var(--popover);
+  --r: var(--radius);
+}
 
-  /* Pipeline chart */
-  .pipe-group {
-    border-top: 1px solid var(--line);
-    padding: 10px 0 8px;
-  }
-  .pipe-group:first-of-type { border-top: 0; padding-top: 2px; }
-  .pipe-title {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: space-between;
-    align-items: baseline;
-    gap: 4px 8px;
-    margin-bottom: 6px;
-  }
-  .pipe-title b { font-size: 12.5px; font-weight: 600; }
-  .pipe-title small { font-size: 11px; color: var(--ink-2); }
-  .pipe-row {
-    display: grid;
-    grid-template-columns: 124px 1fr 78px;
-    align-items: center;
-    gap: 8px;
-    margin: 4px 0;
-    font-size: 11.5px;
-  }
-  .pipe-lab {
-    color: var(--ink-2);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-  .pipe-lab.hi { color: var(--ink); font-weight: 700; }
-  .pipe-track {
-    height: 14px;
-    background: color-mix(in srgb, var(--line) 42%, transparent);
-    border-radius: 4px;
-    overflow: hidden;
-    display: flex;
-    position: relative;
-  }
-  .seg { height: 100%; min-width: 2px; }
-  .seg:not(:last-child) { border-right: 1px solid color-mix(in srgb, var(--surf) 75%, transparent); }
-  .pipe-val {
-    text-align: right;
-    font-variant-numeric: tabular-nums;
-    font-weight: 600;
-    white-space: nowrap;
-  }
-  .pipe-breakdown {
-    font-size: 11px;
-    color: var(--ink-2);
-    margin: 4px 0 0 132px;
-    font-variant-numeric: tabular-nums;
-    line-height: 1.38;
-  }
-  .pipe-breakdown b { color: var(--ink); font-weight: 600; }
+*, *::before, *::after { box-sizing: border-box; }
 
-  /* Comparison bar rows */
-  .m {
-    border-top: 1px solid var(--line);
-    padding: 7px 0 6px;
-  }
-  .m:first-child { border-top: 0; padding-top: 0; }
-  .mh {
-    display: flex;
-    justify-content: space-between;
-    align-items: baseline;
-    gap: 6px;
-    font-size: 12px;
-  }
-  .mh .what { font-weight: 600; line-height: 1.25; }
-  .mh .what small { display: block; font-size: 10.5px; font-weight: 400; color: var(--ink-2); }
-  .bars { margin-top: 4px; display: grid; gap: 3px; }
-  .br {
-    display: grid;
-    grid-template-columns: 64px 1fr;
-    align-items: center;
-    gap: 6px;
-    height: 14px;
-  }
-  .br-k { font-size: 10.5px; color: var(--ink-2); text-align: right; white-space: nowrap; }
-  .br-k.hi { color: var(--ink); font-weight: 700; }
-  .br-track { position: relative; height: 14px; display: flex; align-items: center; min-width: 0; }
-  .bar { height: 9px; border-radius: 0 3px 3px 0; min-width: 3px; flex: none; }
-  .bar.v21 { background: var(--c-v21); }
-  .bar.v22 { background: var(--c-v22); }
-  .bar.prev { background: var(--c-prev); }
-  .bar.live { background: var(--c-live); }
-  .bval {
-    margin-left: 6px;
-    font-size: 10.5px;
-    font-variant-numeric: tabular-nums;
-    white-space: nowrap;
-    color: var(--ink);
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .bval.hi { font-weight: 700; color: var(--c-live); }
+.wrap {
+  width: 100%;
+  display: grid;
+  gap: 12px;
+  color: var(--ink);
+  font-family: var(--font-sans);
+}
 
-  /* Mini stat tiles */
-  .mini-grid {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 8px;
-    margin-bottom: 10px;
-  }
-  .mini {
-    background: var(--surf-2);
-    border: 1px solid var(--line);
-    border-radius: 8px;
-    padding: 8px 9px;
-    min-width: 0;
-  }
-  .mini .ml { font-size: 10px; color: var(--ink-2); line-height: 1.2; }
-  .mini .mv { font-size: 11.5px; font-weight: 700; color: var(--c-live); font-variant-numeric: tabular-nums; margin-top: 2px; white-space: nowrap; }
-  .mini .ms { font-size: 9.5px; color: var(--ink-2); line-height: 1.2; margin-top: 2px; }
+/* Header */
+.hdr {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px 12px;
+}
+.hdr h1 {
+  font-size: 19px;
+  font-weight: 700;
+  margin: 0;
+  letter-spacing: -0.015em;
+  line-height: 1.25;
+}
+.hdr .meta {
+  font-size: 11px;
+  color: var(--ink-2);
+  font-family: var(--font-mono);
+}
+.tagline {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--c-live-tx);
+  margin-top: 4px;
+}
+.sub {
+  font-size: 12px;
+  color: var(--ink-2);
+  line-height: 1.45;
+  margin-top: 4px;
+}
+.sub a { color: var(--info-foreground); text-decoration: none; }
+.sub a:hover { text-decoration: underline; }
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: 11.5px;
+  color: var(--ink-2);
+  margin-top: 8px;
+}
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.dot { display: inline-block; width: 10px; height: 10px; border-radius: 3px; flex: none; }
+.dot.dash { width: 14px; height: 0; border-top: 2px dashed var(--ink-2); border-radius: 0; }
 
-  /* Compact metric rows */
-  .kv-list { display: grid; gap: 0; }
-  .kv {
-    display: flex;
-    justify-content: space-between;
-    align-items: baseline;
-    gap: 8px;
-    padding: 6px 0;
-    border-top: 1px solid var(--line);
-    font-size: 11.5px;
-  }
-  .kv:first-child { border-top: 0; padding-top: 0; }
-  .kv .k { color: var(--ink); line-height: 1.3; min-width: 0; }
-  .kv .k small { display: block; font-size: 10.5px; color: var(--ink-2); }
-  .kv .v { white-space: nowrap; flex: none; }
+/* KPI Strip */
+.kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+.kpi {
+  background: var(--surf);
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  padding: 14px;
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  align-content: space-between;
+}
+.kpi .k-label { font-size: 11.5px; color: var(--ink-2); line-height: 1.25; }
+.kpi .k-nums {
+  font-size: 15.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  flex-wrap: wrap;
+  line-height: 1.15;
+}
+.kpi .k-old { font-size: 11.5px; font-weight: 500; color: var(--ink-2); text-decoration: line-through; opacity: .85; }
+.kpi .k-arrow { font-size: 11px; color: var(--ink-2); }
+.kpi .k-new { color: var(--c-live-tx); }
+.kpi .k-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  margin-top: 2px;
+  flex-wrap: wrap;
+}
+.kpi .k-sub { font-size: 10.5px; color: var(--ink-2); line-height: 1.25; }
 
-  /* Verification chips */
-  .chips {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    margin-top: 10px;
-    padding-top: 10px;
-    border-top: 1px solid var(--line);
-  }
-  .chip {
-    font-size: 10.5px;
-    font-weight: 600;
-    padding: 3px 7px;
-    border-radius: 5px;
-    background: var(--surf-2);
-    border: 1px solid var(--line);
-    color: var(--ink);
-    font-variant-numeric: tabular-nums;
-  }
-  .chip b { color: var(--c-live); }
+.pill {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--c-live) 16%, transparent);
+  color: var(--c-live-tx);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.pill.info {
+  background: color-mix(in srgb, var(--info) 16%, transparent);
+  color: var(--info-foreground);
+}
 
-  /* Feature checklist */
-  ul.feat {
-    margin: 0;
-    padding: 0;
-    list-style: none;
-    display: grid;
-    gap: 6px;
-    font-size: 11.5px;
-    line-height: 1.4;
-  }
-  ul.feat li {
-    display: grid;
-    grid-template-columns: 14px 1fr;
-    gap: 6px;
-    align-items: baseline;
-  }
-  ul.feat .ic { color: var(--c-live); font-weight: 700; }
-  ul.feat .ic.open { color: var(--c-seg-wake); }
-  ul.feat b { font-weight: 600; }
-  ul.feat small { color: var(--ink-2); }
-  code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10.5px; }
+/* Cards */
+.card {
+  background: var(--surf);
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  padding: 16px;
+  min-width: 0;
+}
+.card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  margin-bottom: 10px;
+}
+h2 {
+  font-size: 14px;
+  font-weight: 700;
+  margin: 0;
+  letter-spacing: -0.01em;
+}
+.card-sub { font-size: 11.5px; color: var(--ink-2); }
 
-  .note {
-    font-size: 11px;
-    color: var(--ink-2);
-    line-height: 1.45;
-    margin: 8px 0 0;
-  }
+/* Two-column grid */
+.grid2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.col-inner { display: grid; gap: 0; align-content: start; }
 
-  /* Toggle buttons */
-  .tabs {
-    display: inline-flex;
-    background: var(--surf-2);
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    padding: 2px;
-    gap: 2px;
-  }
-  .tab {
-    border: 0;
-    background: transparent;
-    color: var(--ink-2);
-    font: inherit;
-    font-size: 11px;
-    font-weight: 600;
-    padding: 4px 9px;
-    border-radius: 4px;
-    cursor: pointer;
-  }
-  .tab.active {
-    background: var(--surf);
-    color: var(--ink);
-    box-shadow: 0 1px 2px rgba(0,0,0,.15);
-  }
+/* Pipeline chart */
+.pipe-group {
+  border-top: 1px solid var(--line);
+  padding: 10px 0 8px;
+}
+.pipe-group:first-of-type { border-top: 0; padding-top: 2px; }
+.pipe-title {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 4px 8px;
+  margin-bottom: 6px;
+}
+.pipe-title b { font-size: 12.5px; font-weight: 600; }
+.pipe-title small { font-size: 11px; color: var(--ink-2); }
+.pipe-row {
+  display: grid;
+  grid-template-columns: 156px 1fr 78px;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0;
+  font-size: 11.5px;
+}
+.pipe-lab {
+  color: var(--ink-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.pipe-lab.hi { color: var(--ink); font-weight: 700; }
+.pipe-track {
+  height: 14px;
+  background: color-mix(in srgb, var(--line) 65%, transparent);
+  border-radius: 4px;
+  overflow: hidden;
+  display: flex;
+  position: relative;
+}
+.seg { height: 100%; min-width: 2px; }
+.seg:not(:last-child) { border-right: 1px solid color-mix(in srgb, var(--surf) 75%, transparent); }
+.pipe-val {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.pipe-breakdown {
+  font-size: 11px;
+  color: var(--ink-2);
+  margin: 4px 0 0 164px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.38;
+}
+.pipe-breakdown b { color: var(--ink); font-weight: 600; }
 
-  /* Details table */
-  details { font-size: 11.5px; }
-  summary {
-    cursor: pointer;
-    color: var(--ink-2);
-    font-weight: 600;
-    user-select: none;
-  }
-  .tbl-wrap {
-    width: 100%;
-    overflow-x: auto;
-    margin-top: 10px;
-  }
-  table {
-    border-collapse: collapse;
-    width: 100%;
-    min-width: 620px;
-    font-variant-numeric: tabular-nums;
-    font-size: 11px;
-  }
-  th, td {
-    text-align: left;
-    padding: 5px 6px;
-    border-bottom: 1px solid var(--line);
-    vertical-align: top;
-  }
-  th { color: var(--ink-2); font-weight: 600; }
+/* Comparison bar rows */
+.m {
+  border-top: 1px solid var(--line);
+  padding: 7px 0 6px;
+}
+.m:first-child { border-top: 0; padding-top: 0; }
+.mh {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 12px;
+}
+.mh .what { font-weight: 600; line-height: 1.25; }
+.mh .what small { display: block; font-size: 10.5px; font-weight: 400; color: var(--ink-2); }
+.bars { margin-top: 4px; display: grid; gap: 3px; }
+.br {
+  display: grid;
+  grid-template-columns: 74px 1fr;
+  align-items: center;
+  gap: 6px;
+  height: 15px;
+}
+.br-k { font-size: 10.5px; color: var(--ink-2); text-align: right; white-space: nowrap; }
+.br-k.hi { color: var(--ink); font-weight: 700; }
+.br-track { position: relative; height: 15px; display: flex; align-items: center; min-width: 0; }
+.bar { height: 9px; border-radius: 0 3px 3px 0; min-width: 3px; flex: none; }
+.bar.v21 { background: var(--c-v21); }
+.bar.v22 { background: var(--c-v22); }
+.bar.prev { background: var(--c-prev); }
+.bar.live { background: var(--c-live); }
+.bval {
+  margin-left: 6px;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.bval.hi { font-weight: 700; color: var(--c-live-tx); }
 
-  /* Tooltip */
-  .tip {
-    position: fixed;
-    pointer-events: none;
-    background: var(--pop);
-    color: var(--ink);
-    border: 1px solid var(--line);
-    font-size: 11.5px;
-    padding: 7px 9px;
-    border-radius: 6px;
-    max-width: 290px;
-    opacity: 0;
-    transition: opacity .08s;
-    z-index: 20;
-    line-height: 1.4;
-    box-shadow: 0 4px 14px rgba(0,0,0,.28);
-  }
+/* Mini stat tiles */
+.mini-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.mini {
+  background: var(--surf-2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 9px;
+  min-width: 0;
+}
+.mini .ml { font-size: 10px; color: var(--ink-2); line-height: 1.2; }
+.mini .mv { font-size: 11.5px; font-weight: 700; color: var(--c-live-tx); font-variant-numeric: tabular-nums; margin-top: 2px; white-space: nowrap; }
+.mini .ms { font-size: 9.5px; color: var(--ink-2); line-height: 1.2; margin-top: 2px; }
 
-  @media (max-width: 640px) {
-    .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .grid2 { grid-template-columns: 1fr; }
-    .mini-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .mini-grid .mini:last-child { grid-column: 1 / -1; }
-    .pipe-row { grid-template-columns: 98px 1fr 68px; gap: 6px; }
-    .pipe-breakdown { margin-left: 0; }
-  }
+/* Compact metric rows */
+.kv-list { display: grid; gap: 0; }
+.kv {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 0;
+  border-top: 1px solid var(--line);
+  font-size: 11.5px;
+}
+.kv:first-child { border-top: 0; padding-top: 0; }
+.kv .k { color: var(--ink); line-height: 1.3; min-width: 0; }
+.kv .k small { display: block; font-size: 10.5px; color: var(--ink-2); }
+.kv .v { white-space: nowrap; flex: none; }
+
+/* Verification chips */
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.chip {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 3px 7px;
+  border-radius: 5px;
+  background: var(--surf-2);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+.chip b { color: var(--c-live-tx); }
+
+/* Feature checklist */
+ul.feat {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 6px;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+ul.feat li {
+  display: grid;
+  grid-template-columns: 14px 1fr;
+  gap: 6px;
+  align-items: baseline;
+}
+ul.feat .ic { color: var(--c-live-tx); font-weight: 700; }
+ul.feat .ic.open { color: var(--warning-foreground); }
+ul.feat b { font-weight: 600; }
+ul.feat small { color: var(--ink-2); }
+code { font-family: var(--font-mono); font-size: 10.5px; }
+
+.note {
+  font-size: 11px;
+  color: var(--ink-2);
+  line-height: 1.45;
+  margin: 8px 0 0;
+}
+
+/* Toggle buttons */
+.tabs {
+  display: inline-flex;
+  background: var(--surf-2);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 2px;
+  gap: 2px;
+}
+.tab {
+  border: 0;
+  background: transparent;
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 9px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.tab.active {
+  background: var(--surf);
+  color: var(--ink);
+  box-shadow: 0 1px 2px rgba(0,0,0,.18);
+}
+
+/* Details table */
+details { font-size: 11.5px; }
+summary {
+  cursor: pointer;
+  color: var(--ink-2);
+  font-weight: 600;
+  user-select: none;
+}
+.tbl-wrap {
+  width: 100%;
+  overflow-x: auto;
+  margin-top: 10px;
+}
+table {
+  border-collapse: collapse;
+  width: 100%;
+  min-width: 640px;
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+}
+th, td {
+  text-align: left;
+  padding: 5px 6px;
+  border-bottom: 1px solid var(--line);
+  vertical-align: top;
+}
+th { color: var(--ink-2); font-weight: 600; }
+
+/* Tooltip */
+.tip {
+  position: fixed;
+  pointer-events: none;
+  background: var(--pop);
+  color: var(--popover-foreground);
+  border: 1px solid var(--line);
+  font-size: 11.5px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  max-width: 300px;
+  opacity: 0;
+  transition: opacity .08s;
+  z-index: 20;
+  line-height: 1.4;
+  box-shadow: 0 4px 14px rgba(0,0,0,.32);
+}
+
+@media (max-width: 680px) {
+  .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .grid2 { grid-template-columns: 1fr; }
+  .mini-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mini-grid .mini:last-child { grid-column: 1 / -1; }
+  .pipe-row { grid-template-columns: 102px 1fr 68px; gap: 6px; }
+  .pipe-breakdown { margin-left: 0; }
+}
 </style>
 </head>
 <body>
-<div class="page">
 <div class="wrap">
   <!-- Header -->
   <div>
     <div class="hdr">
-      <h1>ShareX v21.0 → 22.4.0 Speed Fork (2026-11-26)</h1>
-      <span class="meta">speed 07f7eeb9d · full 927ebb21e · text 452c927c0</span>
+      <h1>ShareX v21.0 → 22.5.0 (.NET 11) Speed Fork (2026-12-04)</h1>
+      <span class="meta">speed 013bb08de · merged main-22.5 9f87f0ee4 · 0 conflicts vs develop</span>
     </div>
-    <div style="font-size:12.5px; font-weight:600; color:var(--c-live); margin-top:4px;">
-      Coded by Neon xHigh under 57 minutes | 15 minutes fixing bugs | All with 1 prompt
+    <div class="tagline">
+      Ported cleanly to ShareX v22.5.0 (.NET 11) — beats our v22.4 fork on every end-to-end capture, startup &amp; tray idle RAM metric, with 172× faster copy+save vs Stock v22.5.0
     </div>
     <div class="sub">
-      Measured on a Windows 11 dual-monitor desktop (<code>6200×1920</code>, 11.9 MP: one landscape + one 90°-rotated portrait, NVIDIA GPU) alongside earlier v21.0, official v22.4.0, and prior fork baselines on the same machine. Shorter bars are faster/lower. Hover any card or row for exact measurement context.
+      Measured on a Windows 11 x64 dual-monitor desktop (NVIDIA GPU; Dec 3 same-harness A/B on <code>5385×2520</code> live GPU layout + <code>6200×1920</code> / <code>7040×1440</code> fixtures alongside Nov 26 live-desktop v21.0 &amp; v22.4 fork baselines). Shorter bars are faster/lower. Hover any card or row for exact measurement context.
       <br>Branches:
-      <a href="https://github.com/Orb-Eater/ShareX/tree/full-speed-build-22.4">full-speed-build-22.4</a> (speed/RAM only) ·
-      <a href="https://github.com/Orb-Eater/ShareX/tree/text-tool-22.4">text-tool-22.4</a> (editor features only) ·
-      <a href="https://github.com/Orb-Eater/ShareX/tree/speed-and-text-22.4">speed-and-text-22.4</a> (combined).
+      <a href="https://github.com/Orb-Eater/ShareX/tree/full-speed-build-22.5">full-speed-build-22.5</a> (pure speed/RAM/fixes) ·
+      <a href="https://github.com/Orb-Eater/ShareX/tree/text-tool-22.5">text-tool-22.5</a> (editor features) ·
+      <a href="https://github.com/Orb-Eater/ShareX/tree/speed-and-text-22.5">speed-and-text-22.5</a> (combined) ·
+      <a href="https://github.com/Orb-Eater/ShareX/tree/full-speed-build-22.4">22.4 archive</a>.
     </div>
     <div class="legend">
       <span><i class="dot" style="background:var(--c-v21)"></i>ShareX v21.0 (WinForms/GDI+)</span>
-      <span><i class="dot" style="background:var(--c-v22)"></i>Official v22.4.0 (Avalonia)</span>
-      <span><i class="dot" style="background:var(--c-prev)"></i>Prev Fork (Nov 22–24)</span>
-      <span><i class="dot" style="background:var(--c-live)"></i>New Fork (Nov 26)</span>
+      <span><i class="dot" style="background:var(--c-v22)"></i>Official v22.5.0 (.NET 11)</span>
+      <span><i class="dot" style="background:var(--c-prev)"></i>Prev Fork (v22.4 Nov 26)</span>
+      <span><i class="dot" style="background:var(--c-live)"></i>New v22.5 Fork (Dec 3)</span>
     </div>
   </div>
 
   <!-- Hero KPIs -->
   <div class="kpis">
-    <div class="kpi" data-tip="<b>Full Desktop PrintScreen (6200×1920)</b><br>v21.0 (~12 MP, n=2): 668 ms.<br>Official v22 pre-fastPNG (n=4): 1,326 ms.<br>Prev Fork (n=2): 154 ms.<br>New Fork (warm median, n=5): <b>34.53 ms</b> to disk / <b>44.35 ms</b> clipboard (DXGI grab 6–7 ms, 0 fallbacks).">
+    <div class="kpi" data-tip="<b>Full Desktop PrintScreen → Disk (6200×1920, 11.9 MP)</b><br>v21.0 live logs (n=2): 668 ms.<br>Official v22.5.0 PNG+disk alone (n=7): 789.0 ms (shared copy+save 1,914.9 ms).<br>Prev Fork v22.4 (Nov 26): 34.53 ms.<br>New v22.5 Fork (Dec 3 GPU grab+PNG→disk, n=7): <b>14.73 ms</b> (7040×1440: <b>12.62 ms</b>; offline shared copy+save: <b>11.12 ms</b>).">
       <div class="k-label">Full Desktop → Disk</div>
-      <div class="k-nums"><span class="k-old">154</span><span class="k-arrow">→</span><span class="k-new">34.5 ms</span></div>
-      <div class="k-foot"><span class="k-sub">v21 668 · clip 44.4</span><span class="pill">4.5× / 19× v21</span></div>
+      <div class="k-nums"><span class="k-old">34.5</span><span class="k-arrow">→</span><span class="k-new">14.7 ms</span></div>
+      <div class="k-foot"><span class="k-sub">v22.5 789 · 7040w 12.6</span><span class="pill">54× v22.5 · 2.3× prev</span></div>
     </div>
-    <div class="kpi" data-tip="<b>Region Overlay Open (ShowCursor + DetectWindows + ShowMagnifier)</b><br>v21.0 warm: 330 ms (1st 460 ms).<br>Official v22.4.0 warm: 572 ms (1st 1,027 ms).<br>Prev Fork warm: 168 ms (1st 176 ms).<br>New Fork (6200×1920): <b>13.41 ms</b> visible pixel-poll (13.55 ms window, 34.91 ms cold, 7/7 window reuse).">
+    <div class="kpi" data-tip="<b>Region Overlay Open (Hotkey → First Frame)</b><br>v21.0 live pixel-poll: 330 ms warm (1st 460 ms).<br>Official v22.5.0 (Dec 3 CPU overlay, n=7): 88.60 ms warm (1st 333.77 ms, 0/7 reuse).<br>Prev Fork v22.4 (Nov 26): 13.41 ms warm (12s wake 49.29 ms).<br>New v22.5 Fork (Dec 3 GPU ANGLE zero-copy, 5385×2520, n=7): <b>10.54 ms</b> warm · <b>13.44 ms</b> 12s wake · <b>15.73 ms</b> 3h wake (7/7 reuse).">
       <div class="k-label">Region Overlay Open</div>
-      <div class="k-nums"><span class="k-old">168</span><span class="k-arrow">→</span><span class="k-new">13.4 ms</span></div>
-      <div class="k-foot"><span class="k-sub">v21 330 · 7/7 reuse</span><span class="pill">12.5× / 25× v21</span></div>
+      <div class="k-nums"><span class="k-old">88.6</span><span class="k-arrow">→</span><span class="k-new">10.5 ms</span></div>
+      <div class="k-foot"><span class="k-sub">12s wake 13.4 · 7/7 reuse</span><span class="pill">8.4× v22.5 · 31× v21</span></div>
     </div>
-    <div class="kpi" data-tip="<b>Combined Region Machine Wait (excl. drag)</b><br>Overlay visible pixel-poll + mouse release→disk.<br>v21.0 warm: 397 ms (1st 527 ms).<br>Official v22.4.0 warm: 893 ms (1st 1,348 ms).<br>Prev Fork warm: 228 ms (1st 236 ms).<br>New Fork: <b>31.71 ms</b> warm (13.41 + 18.30) · <b>69.33 ms</b> after 12 s idle trim.">
+    <div class="kpi" data-tip="<b>Combined Region Machine Wait (excl. drag)</b><br>Overlay first frame + 1922×1081 release→disk.<br>v21.0: 397 ms warm (330 + 67).<br>Official v22.5.0: 127.4 ms disk (88.6 + 38.8) · 278.2 ms clip.<br>Prev Fork v22.4 (Nov 26): 31.71 ms warm (12s wake 69.33 ms).<br>New v22.5 Fork (Dec 3 GPU): <b>16.52 ms</b> warm (10.54 + 5.98; clip 16.40) · <b>19.42 ms</b> 12s wake · <b>21.71 ms</b> 3h wake.">
       <div class="k-label">Region Machine Wait</div>
-      <div class="k-nums"><span class="k-old">228</span><span class="k-arrow">→</span><span class="k-new">31.7 ms</span></div>
-      <div class="k-foot"><span class="k-sub">12s wake 69.3 ms</span><span class="pill">7.2× / 12.5× v21</span></div>
+      <div class="k-nums"><span class="k-old">31.7</span><span class="k-arrow">→</span><span class="k-new">16.5 ms</span></div>
+      <div class="k-foot"><span class="k-sub">12s wake 19.4 · 3h 21.7</span><span class="pill">7.7× v22.5 · 24× v21</span></div>
     </div>
-    <div class="kpi" data-tip="<b>Idle RAM (Private Working Set &amp; Commit)</b><br>v21.0 (15 s idle): 100 MB priv / 155 MB WS (368 MB after captures).<br>Official v22.4.0 (15 s idle): 57 MB Task Manager (149 MB after captures).<br>Prev Fork: 7.4 MB Task Manager (171.0 MB Commit baseline).<br>New Fork (tray + silent run): <b>9.0 MB</b> PrivateWS / <b>147.9 MB</b> Commit (post-13-capture 12 s idle: 9.08 / 169.12 MB).">
+    <div class="kpi" data-tip="<b>Tray Idle RAM (PrivateWS &amp; Commit, silent startup A/B)</b><br>v21.0 (15 s idle): 100 MB priv (368 MB after captures).<br>Official v22.5.0 (n=3): 80.04 MB PWS / 146.63 MB Commit (post-capture 20s idle: 197.95 PWS / 590.91 Commit).<br>Prev Fork v22.4: 9.0 MB PWS / 147.9 MB Commit.<br>New v22.5 Fork (n=3): <b>7.93 MB</b> PWS / <b>132.9 MB</b> Commit (post-capture 20s idle: <b>4.29 MB</b> PWS / <b>193.8 MB</b> Commit).">
       <div class="k-label">Idle RAM (PrivateWS)</div>
-      <div class="k-nums"><span class="k-old">100</span><span class="k-arrow">→</span><span class="k-new">9.0 MB</span></div>
-      <div class="k-foot"><span class="k-sub">Commit 147.9 MB</span><span class="pill">−23 MB Commit</span></div>
+      <div class="k-nums"><span class="k-old">80.0</span><span class="k-arrow">→</span><span class="k-new">7.9 MB</span></div>
+      <div class="k-foot"><span class="k-sub">Commit 132.9 (−14 MB)</span><span class="pill">10× v22.5 · −67% post</span></div>
     </div>
   </div>
 
@@ -506,22 +594,22 @@
     <div class="card-head">
       <div>
         <h2>End-to-End Capture Latency: 4-Build Progression</h2>
-        <div class="card-sub">Warm live desktop medians (Nov 26 fork) vs matched v21.0, official v22.4.0, and Nov 22–24 fork baselines</div>
+        <div class="card-sub">Dec 3 v22.5.0 (.NET 11) same-harness A/B medians alongside Nov 26 v21.0 and v22.4 fork milestones</div>
       </div>
       <div class="tabs" id="pipeTabs">
         <button class="tab active" data-mode="warm">Warm (To Disk)</button>
-        <button class="tab" data-mode="alt">Clipboard / 12s Wake</button>
+        <button class="tab" data-mode="alt">Wake / Clipboard / First</button>
       </div>
     </div>
     <div class="legend" style="margin:0 0 6px;">
       <span><i class="dot" style="background:var(--c-seg-grab)"></i>Grab / Overlay Open</span>
-      <span><i class="dot" style="background:var(--c-seg-clip)"></i>Clipboard / Parallel Save</span>
+      <span><i class="dot" style="background:var(--c-seg-clip)"></i>Readback / Parallel Clip</span>
       <span><i class="dot" style="background:var(--c-seg-save)"></i>PNG Encode &amp; Disk Save</span>
-      <span id="wakeLeg" style="display:none;"><i class="dot" style="background:var(--c-seg-wake)"></i>Post-Idle Wake / Clip Overhead</span>
+      <span id="wakeLeg" style="display:none;"><i class="dot" style="background:var(--c-seg-wake)"></i>Post-Idle Wake / Clip / Cold Overhead</span>
     </div>
     <div id="pipelines"></div>
     <p class="note">
-      <b>Notes:</b> PrintScreen grabs via warm DXGI Desktop Duplication in <b>6–7 ms</b> (0 fallbacks) and overlaps disk PNG writing with parallel SSSE3 HGLOBAL DIB clipboard preparation (<b>34.53 ms</b> disk / <b>44.35 ms</b> clipboard; cold 158.3 ms). Region Capture excludes human mouse-drag time and sums visible pixel-poll open + release→disk (<code>1922×1081</code> crop, cursor + window detection + magnifier enabled).
+      <b>Method clarity:</b> Official v22.5.0, v22.5 Base (<code>3d002d2b7</code>), and New v22.5 Fork (<code>013bb08de</code>) were benchmarked head-to-head on 2026-12-03 in isolated hidden-desktop harnesses (hardware D3D11 + zero-copy ANGLE on the live <code>5385×2520</code> dual-monitor layout + <code>6200×1920</code> / <code>7040×1440</code> fixtures; CPU-path overlay &amp; pipeline A/B vs stock). Historical v21.0 and Prev Fork (v22.4 Nov 26) come from live-desktop runs on the same PC.
     </p>
   </div>
 
@@ -529,24 +617,24 @@
   <div class="grid2">
     <div class="card">
       <div class="card-head">
-        <h2>Live DXGI &amp; Speed Benchmarks</h2>
-        <span class="pill">0 DXGI fallbacks</span>
+        <h2>GPU DXGI &amp; Speed A/B Benchmarks</h2>
+        <span class="pill">172× Copy+Save</span>
       </div>
       <div class="mini-grid">
-        <div class="mini" data-tip="<b>DxgiDesktopCapturer.TryCaptureToBitmap (6200×1920)</b><br>Warm median (n=5): 3.46 ms (cold 57.46 ms).<br>vs GDI BitBlt (2.976M sampled px): 99.18% exact, 0 non-opaque alpha.">
-          <div class="ml">DXGI 6200×1920</div>
-          <div class="mv">3.46 ms</div>
-          <div class="ms">99.18% GDI · 0 α err</div>
+        <div class="mini" data-tip="<b>DXGI GPU Snapshot (D3D11 shared preview + readback)</b><br>v22.5 Base (draft): 2.07 ms live / 2.48 ms 6200×1920.<br>New v22.5 Fork (n=7): <b>0.98 ms</b> live / <b>1.00 ms</b> 6200×1920 (2.1–2.5× faster).">
+          <div class="ml">DXGI GPU Snapshot</div>
+          <div class="mv">0.98 ms</div>
+          <div class="ms">was 2.07 ms (6200: 1.00)</div>
         </div>
-        <div class="mini" data-tip="<b>DxgiDesktopCapturer.TryCaptureGpuSnapshot + Subrect Readback</b><br>GPU snapshot: 0.38 ms warm (2.67 ms cold).<br>1080p crop readback: 1.76 ms warm (3.44 ms cold).<br>32 px magnifier patch: 0.13 ms warm (1.56 ms cold).">
-          <div class="ml">Snap / Crop / Mag</div>
-          <div class="mv">0.38 / 1.76 / 0.13</div>
-          <div class="ms">ms (2 tiles, Rot90)</div>
+        <div class="mini" data-tip="<b>DXGI Full Desktop AVX2 Readback (6200×1920 / 7040×1440)</b><br>v22.5 Base (draft): 8.09 / 7.94 ms.<br>New v22.5 Fork (n=7): <b>3.50 ms</b> (6200×1920) · <b>3.39 ms</b> (7040×1440) — 2.3× faster.">
+          <div class="ml">AVX2 Full Readback</div>
+          <div class="mv">3.50 / 3.39 ms</div>
+          <div class="ms">6200 / 7040 (was 8.09)</div>
         </div>
-        <div class="mini" data-tip="<b>Post-TrimIdle() Wake (DXGI duplication re-creation)</b><br>TryCaptureGpuSnapshot: 8.35 ms.<br>TryCaptureToBitmap (6200×1920): 13.48 ms.">
-          <div class="ml">Post-TrimIdle Wake</div>
-          <div class="mv">8.35 / 13.48 ms</div>
-          <div class="ms">GPU snap / full</div>
+        <div class="mini" data-tip="<b>Subrect Crop (1922×1081) &amp; 32×32 Magnifier Patch</b><br>v22.5 Base (draft): 2.44 ms crop / 0.021 ms mag.<br>New v22.5 Fork (n=7): <b>0.65 ms</b> crop (3.8×) · <b>0.016 ms</b> mag.">
+          <div class="ml">1080p Crop / 32px Mag</div>
+          <div class="mv">0.65 / 0.016 ms</div>
+          <div class="ms">crop 3.8× vs base</div>
         </div>
       </div>
       <div id="speedBars" class="col-inner"></div>
@@ -554,59 +642,66 @@
 
     <div class="card" style="display:grid; gap:10px; align-content:start;">
       <div class="card-head" style="margin-bottom:0;">
-        <h2>Memory (RAM) &amp; Idle Stability</h2>
-        <span class="pill">ThreadsToKeepAlive=8</span>
+        <h2>Memory (RAM) &amp; Lifecycle Profile</h2>
+        <span class="pill">Burst PWS −15 MB</span>
       </div>
       <div id="ramBars" class="col-inner"></div>
       <div style="border-top:1px solid var(--line); padding-top:8px;">
-        <div style="display:flex; justify-content:space-between; align-items:baseline; gap:6px; margin-bottom:4px;">
-          <span style="font-size:11px; font-weight:600; white-space:nowrap;">Idle RAM over 60 min</span>
-          <span style="font-size:10px; color:var(--ink-2); text-align:right;">Re-check drops spike · 8 kept threads prevents it</span>
+        <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:baseline; gap:4px 8px; margin-bottom:4px;">
+          <span style="font-size:11px; font-weight:600;">PrivateWS lifecycle (same-harness A/B)</span>
+          <span style="font-size:10px; color:var(--ink-2);">Hover points for PWS &amp; Commit</span>
         </div>
-        <svg id="ramSvg" viewBox="0 0 320 120" width="100%" height="120" style="display:block;" role="img" aria-label="Idle RAM over 60 minutes: no trim 60 MB, old fork jumps to 22.9 MB at min 30, 5-min re-check drops to 6.4 MB, new fork 9.0 MB PrivateWS / 147.9 MB Commit"></svg>
+        <svg id="ramSvg" viewBox="0 0 340 132" width="100%" height="132" style="display:block;" role="img" aria-label="Private working set across capture lifecycle: Stock v22.5 stays around 114 to 210 MB, v22.5 Base peaks at 399 MB, New v22.5 Fork drops to 6.5 MB pre-capture, 195 MB burst peak (55.8 MB GPU path), and 4.3 MB after 20s idle"></svg>
         <div class="legend" style="margin-top:4px; font-size:10px;">
-          <span><i class="dot dash"></i>No trim (60 MB)</span>
-          <span><i class="dot" style="background:var(--c-v22)"></i>Old fork (22.9)</span>
-          <span><i class="dot" style="background:var(--c-prev)"></i>Re-check (6.4)</span>
-          <span><i class="dot" style="background:var(--c-live)"></i>New fork (9.0 MB)</span>
+          <span><i class="dot" style="background:var(--c-v22)"></i>Official v22.5.0</span>
+          <span><i class="dot" style="background:var(--c-prev)"></i>v22.5 Base (Pre-Opt)</span>
+          <span><i class="dot" style="background:var(--c-live)"></i>New v22.5 Fork (CPU)</span>
+          <span><i class="dot dash"></i>New v22.5 GPU Path (55.8 peak)</span>
         </div>
       </div>
     </div>
   </div>
 
-  <!-- SECTION 3: CLIPBOARD E2E + ARCHITECTURE -->
+  <!-- SECTION 3: A/B VERIFICATION + ARCHITECTURE -->
   <div class="grid2">
     <div class="card">
       <div class="card-head">
-        <h2>Post-Exit Clipboard E2E &amp; Verification</h2>
-        <span class="pill">3/3 flows PASS</span>
+        <h2>Dec 3 A/B Suites &amp; Quality Gates</h2>
+        <span class="pill">All suites PASS</span>
       </div>
       <div class="kv-list" id="clipList"></div>
       <div class="chips">
-        <span class="chip">Editor suite <b>2,181/2,181</b></span>
         <span class="chip">PNG suite <b>4,049/4,049</b></span>
-        <span class="chip">DXGI/ANGLE tests <b>4/4</b></span>
-        <span class="chip">Code reviews <b>3/3 PASS</b></span>
+        <span class="chip">Editor <b>2,181/2,181</b></span>
+        <span class="chip">m6/m7/m8 <b>329/329</b></span>
+        <span class="chip">Savebench <b>120/120</b></span>
+        <span class="chip">IdleRam <b>108/108</b></span>
+        <span class="chip">Mouse <b>92/92</b></span>
+        <span class="chip">Runtime <b>77/77</b></span>
+        <span class="chip">Slider/Restore <b>102/102</b></span>
+        <span class="chip">JPEG/Scroll <b>154/154</b></span>
+        <span class="chip">DXGI <b>22/22 (0 leaks)</b></span>
+        <span class="chip">Esc/Exit <b>36/36</b></span>
+        <span class="chip">Reviews <b>3-rd PASS</b></span>
         <span class="chip">Release x64 <b>0W / 0E</b></span>
-        <span class="chip">Log errors <b>0</b></span>
       </div>
       <p class="note">
-        <b>Methodology note:</b> All measurements were collected on one Windows 11 x64 desktop (100% display scaling, NVIDIA GPU, dual monitors). Not tested on HDR displays, other GPU vendors, ARM64, or mixed-DPI multi-monitor setups.
+        <b>Methodology note:</b> All measurements were collected on one Windows 11 x64 desktop (100% display scaling, NVIDIA GPU, dual monitors). Not yet tested on HDR displays, AMD/Intel GPUs, ARM64, or mixed-DPI multi-monitor layouts.
       </p>
     </div>
 
     <div class="card">
       <div class="card-head">
-        <h2>2026-11-26 Architecture &amp; Text Tool</h2>
-        <span class="card-sub">4 new commits on speed &amp; combined branches</span>
+        <h2>v22.5.0 (.NET 11) Architecture &amp; Fixes</h2>
+        <span class="card-sub">9 optimization commits + 7 stability fixes merged</span>
       </div>
       <ul class="feat">
-        <li><span class="ic">✓</span><span><b>Capture Hot-Path Wins (<code>6075f209a</code>):</b> O(1) <code>QueryFullProcessImageName</code> (4.2×), cached <code>TaskSettings.Copy</code> (7.3×), synchronous toast-close fast path, active-window timing log.</span></li>
-        <li><span class="ic">✓</span><span><b>Parallel SSSE3 DIB &amp; Shared PNG (<code>1f69438f7</code>):</b> single PNG encode shared across disk &amp; clipboard; direct-to-HGLOBAL 24-bpp DIB writer (<b>1,626 → 31 ms</b>, 10/10 formats byte-exact).</span></li>
-        <li><span class="ic">✓</span><span><b>Warm DXGI + Zero-Copy ANGLE (<code>0b3ad9db0</code>):</b> persistent <code>IDXGIOutputDuplication</code> across rotated multi-mon, GPU-shared overlay surface, reusable window (<code>7/7</code>), fast subrect crop &amp; 32 px magnifier, 1×1 idle swapchain trim.</span></li>
-        <li><span class="ic">✓</span><span><b>3-Reviewer Hardening (<code>07f7eeb9d</code>):</b> ref-counted <code>AdapterSession</code>, COM release order, TDR/scRGB recovery, idle-trim race guards, clipboard owner/0-byte resilience.</span></li>
-        <li><span class="ic">✓</span><span><b>Text tool &amp; slider (separate branch <code>452c927c0</code>, <code>2,181/2,181</code>):</b> WYSIWYG <code>#2E2E2E</code> box, space jump <code>5.1→0.1 px</code>, wobble <code>±1.1→0.00 px</code>, growth jump <code>77→0 px</code>, rotated typing p95 <code>10.0→0.8 ms</code>, emoji/fringes fixed, clickable slider number.</span></li>
-        <li><span class="ic open">○</span><span><b>Known limits:</b> <small>Built on release <code>v22.4.0</code> (.NET 10), not <code>develop</code> (.NET 11); multi-line centred text keeps legacy centring; slight sub-pixel finish shift at 125% DPI.</small></span></li>
+        <li><span class="ic">✓</span><span><b>AVX2 PNG / DIB &amp; Overlapped Save+Clip (<code>6e77b1784</code>):</b> SIMD scanline filtering + direct-to-HGLOBAL AVX2 24-bpp DIB + shared single PNG encode across disk &amp; clipboard (<b>1,915 → 11.12 ms</b>, 172× vs stock).</span></li>
+        <li><span class="ic">✓</span><span><b>DXGI Spin-Wait &amp; AVX2 Readback (<code>c2d7ecc77</code>):</b> tighter producer polling, AVX2 staging copy, bounded POH/staging pools, and DXGI Active Window capture (<b>48.2 → 5.82 ms</b>).</span></li>
+        <li><span class="ic">✓</span><span><b>Reusable Overlay + Off-Screen Prewarm + Instant Ctrl+C (<code>a64801081</code>):</b> Stage 7B window reuse (<code>7/7</code>), overlapped wake resize (<code>10.54 ms</code> warm / <code>13.44 ms</code> 12s wake), lease-backed off-UI <code>Ctrl+C</code> (<b>0.10 ms</b> max UI wait).</span></li>
+        <li><span class="ic">✓</span><span><b>Overlapped Startup &amp; Selective R2R Trim (<code>0138f2065</code>, <code>dceed9ca6</code>):</b> parallel config/SQLite/hotkey init (<b>1,275 → 783 ms</b> med, <b>413 ms</b> warm), <code>1×1</code> swapchain trim + <code>PagePrivateDataOut</code>/<code>Wake</code> (<b>7.93 MB</b> PWS / <b>132.9 MB</b> Commit idle; <b>193.8 vs 590.9 MB</b> post-capture).</span></li>
+        <li><span class="ic">✓</span><span><b>Standalone v22.5 Bug Fixes (merged into <code>main-22.5</code> @ <code>9f87f0ee4</code>):</b> scrolling capture drift + adaptive <code>MouseWheel</code> fallback, JPEG <code>&gt;65,500 px</code> crash guard, Region <code>Esc</code> focus-loss hook, off-screen saved window recovery, tight text/balloon centering, <code>FontPreviewText</code> dropdown (−370 MB glyph cache), bounded idle tidy + tray preview release.</span></li>
+        <li><span class="ic open">○</span><span><b>Known limits:</b> <small>Warm back-to-back CPU-path absolute Commit peaks at <code>779.6 MB</code> while the reusable window stays hot (delta +15.7 vs stock +24.9 MB; trims to <code>193.8 MB</code> after 12–20 s idle vs stock <code>590.9 MB</code>); transparent PNGs still use Skia single-core encode; 3h live tray soak, HDR &amp; mixed-DPI still pending before upstream PRs.</small></span></li>
       </ul>
     </div>
   </div>
@@ -614,11 +709,11 @@
   <!-- Collapsible full data table -->
   <div class="card" style="padding:12px 16px;">
     <details>
-      <summary>All measured numbers across all 4 builds (click to expand)</summary>
+      <summary>All measured numbers across v21.0, Official v22.5.0, v22.4 Fork, v22.5 Base &amp; New v22.5 Fork (click to expand)</summary>
       <div class="tbl-wrap">
         <table id="fullTbl">
           <thead>
-            <tr><th>Metric</th><th>v21.0</th><th>Official v22.4.0</th><th>Prev Fork (Nov 22–24)</th><th>New Fork (Nov 26)</th><th>Test method</th></tr>
+            <tr><th>Metric</th><th>v21.0</th><th>Official v22.5.0</th><th>v22.4 Fork (Nov 26)</th><th>v22.5 Base (Pre-Opt)</th><th>New v22.5 Fork (Dec 3)</th><th>Test method</th></tr>
           </thead>
           <tbody></tbody>
         </table>
@@ -627,9 +722,8 @@
   </div>
 
   <p class="note" style="text-align:center; margin-top:4px;">
-    Changes were written and independently reviewed by AI agents for a user, with the user's go-ahead. Page prepared by Gemini 4 Neon (Antigravity agent), 2026-11-26. Source: <a href="https://github.com/Orb-Eater/ShareX" style="color:var(--c-prev);text-decoration:none;">github.com/Orb-Eater/ShareX</a> (GPL v3).
+    Changes were written and independently reviewed by AI agents for a user, with the user's go-ahead. Prepared locally for GitHub Pages (unpushed) on 2026-12-04. Source: <a href="https://github.com/Orb-Eater/ShareX" style="color:var(--info-foreground);text-decoration:none;">github.com/Orb-Eater/ShareX</a> (GPL v3).
   </p>
-</div>
 </div>
 
 <div class="tip" id="tip"></div>
@@ -642,8 +736,8 @@ function showTip(e, html) {
   moveTip(e);
 }
 function moveTip(e) {
-  const x = Math.min(e.clientX + 12, window.innerWidth - 300);
-  const y = Math.min(e.clientY + 14, window.innerHeight - 130);
+  const x = Math.min(e.clientX + 12, window.innerWidth - 310);
+  const y = Math.min(e.clientY + 14, window.innerHeight - 140);
   tip.style.left = Math.max(6, x) + 'px';
   tip.style.top = Math.max(6, y) + 'px';
 }
@@ -657,57 +751,57 @@ document.querySelectorAll('[data-tip]').forEach(el => bindTip(el, el.dataset.tip
 
 const pipeData = [
   {
-    title: 'Full Desktop PrintScreen (6200×1920)',
-    sub: '11.9 MP dual-monitor · 0 DXGI fallbacks',
-    gainWarm: '4.5× vs Prev · 19× vs v21',
-    gainAlt: '3.5× vs Prev · 15× vs v21',
-    summaryWarm: 'New Fork: <b>6–7 ms</b> DXGI grab + parallel PNG/DIB → <b>34.53 ms</b> disk (v21: 668 · v22.4: 1,326 · Prev: 154 ms)',
-    summaryAlt: 'New Fork: <b>44.35 ms</b> warm clipboard · <b>54.35 ms</b> disk / <b>68.37 ms</b> clip after 12 s idle trim (cold: 158.3 ms)',
+    title: 'Full Desktop PrintScreen → Disk (6200×1920)',
+    sub: '11.9 MP dual-monitor · GPU grab + AVX2 PNG + write',
+    gainWarm: '54× v22.5 · 2.3× vs v22.4',
+    gainAlt: '172× Copy+Save vs v22.5',
+    summaryWarm: 'New v22.5 Fork: <b>3.50 ms</b> AVX2 DXGI readback + <b>11.23 ms</b> PNG/disk → <b>14.73 ms</b> total (7040×1440: <b>12.62 ms</b> · v22.4 Fork: 34.53 · Stock v22.5 PNG+disk alone: 789.0 ms)',
+    summaryAlt: 'Offline shared Copy+Save (6200×1920, single PNG + AVX2 DIB): Stock v22.5.0 <b>1,914.9 ms</b> → New v22.5 Fork <b>11.12 ms</b> (sum 20.03 ms; v22.4 live PrintScreen clip 44.35 ms)',
     rows: [
-      { lab: 'v21.0', dot: '--c-v21', grab: 154, clip: 261, save: 253, altAdd: 67, totWarm: 668, totAlt: 735,
-        src: 'ShareX application logs (~12 MP, n=2: 443 & 892 ms hotkey→save; 509 & 961 ms hotkey→done).' },
-      { lab: 'Official v22.4', dot: '--c-v22', grab: 91, clip: 786, save: 449, altAdd: 174, totWarm: 1326, totAlt: 1500,
-        src: 'Official v22 logs pre-fastPNG (n=4: median 1,326 ms hotkey→save, 1,500 ms hotkey→done).' },
-      { lab: 'Prev Fork', dot: '--c-prev', grab: 72, clip: 58, save: 25, altAdd: 6, totWarm: 154, totAlt: 160,
-        src: 'Prior fork build logs (6200×1920, n=2: 149 & 159 ms hotkey→save; 160 ms hotkey→done).' },
-      { lab: 'New Fork', dot: '--c-live', hi: true, grab: 7, clip: 14, save: 13.53, altAdd: 9.82, totWarm: 34.53, totAlt: 44.35,
-        src: 'Live desktop benchmark (warm median, n=5): 34.53 ms disk, 44.35 ms clipboard (DXGI grab 6–7 ms, 0 fallbacks; 12 s wake 54.35 ms disk / 68.37 ms clip).' }
+      { lab: 'v21.0', altTag: 'done', dot: '--c-v21', grab: 154, clip: 261, save: 253, altAdd: 67, totWarm: 668, totAlt: 735,
+        src: 'ShareX v21.0 live logs (~12 MP, n=2): 668 ms hotkey→save, 735 ms hotkey→done.' },
+      { lab: 'Official v22.5.0', altTag: 'copy+save', dot: '--c-v22', grab: 0, clip: 0, save: 789.01, altAdd: 1125.93, totWarm: 789.01, totAlt: 1914.94,
+        src: 'Dec 3 pipeline A/B (n=7, 6200×1920): 789.01 ms PNG+disk alone; 1,914.94 ms shared copy+save (DIB 325.7 + clip PNG 696.2 + file PNG 812.3 ms). Historical live v22.4 PrintScreen was 1,326 / 1,500 ms.' },
+      { lab: 'Prev Fork (22.4)', altTag: 'live clip', dot: '--c-prev', grab: 7, clip: 14, save: 13.53, altAdd: 9.82, totWarm: 34.53, totAlt: 44.35,
+        src: 'Nov 26 live desktop benchmark (6200×1920, n=5): 34.53 ms disk, 44.35 ms clipboard (12 s wake 54.35 / 68.37 ms).' },
+      { lab: 'New v22.5 Fork', altTag: 'copy+save', dot: '--c-live', hi: true, grab: 3.50, clip: 0, save: 11.23, altAdd: 0, totWarm: 14.73, totAlt: 11.12, altLabel: '11.12 ms (copy+save)',
+        src: 'Dec 3 GPU pipeline A/B (6200×1920, n=7): 14.73 ms end-to-end disk (3.50 ms AVX2 DXGI readback + 11.23 ms PNG/disk; 7040×1440: 12.62 ms; Base 22.5 was 33.23 ms). Shared offline copy+save: 11.12 ms (DIB 3.29 + shared PNG 8.15 ms).' }
     ]
   },
   {
-    title: 'Region Overlay Open (Hotkey → Visible Pixels)',
-    sub: 'Cursor + Window Detection + Magnifier enabled',
-    gainWarm: '12.5× vs Prev · 25× vs v21',
-    gainAlt: '3.6× vs Prev · 9.3× vs v21',
-    summaryWarm: 'New Fork: <b>13.41 ms</b> visible pixel-poll (<b>13.55 ms</b> window, <b>7/7 reused</b>; v21: 330 · v22.4: 572 · Prev: 168 ms)',
-    summaryAlt: 'New Fork: <b>34.91 ms</b> cold pixel-poll · <b>49.29 ms</b> after 12 s idle trim (vs 1st-shot v21: 460 · v22.4: 1,027 · Prev: 176 ms)',
+    title: 'Region Overlay Open (Hotkey → First Frame)',
+    sub: '5385×2520 live GPU ANGLE zero-copy · 7/7 window reuse',
+    gainWarm: '8.4× v22.5 · 31× vs v21',
+    gainAlt: '5.4× 3h Wake vs v22.5',
+    summaryWarm: 'New v22.5 Fork: <b>10.54 ms</b> warm GPU (<b>1.22 ms</b> snap, <b>1.85 ms</b> open, <b>7/7 reused</b>; CPU path <b>30.11 ms</b> vs Stock v22.5 <b>88.60 ms</b> · Base 22.5 GPU 32.95 ms)',
+    summaryAlt: 'Post-idle wake: Stock v22.5.0 <b>84.39 ms</b> (3h trim) → New v22.5 GPU <b>15.73 ms</b> (3h) · <b>13.44 ms</b> (12 s) · <b>13.09 ms</b> (20 s); matched 1st shot 333.8 → <b>79.76 ms</b> (4.2×)',
     rows: [
-      { lab: 'v21.0', dot: '--c-v21', grab: 330, clip: 0, save: 0, altAdd: 130, totWarm: 330, totAlt: 460,
-        src: '5120×2520 pixel-poll benchmark: warm 330 ms, 1st shot 460 ms.' },
-      { lab: 'Official v22.4', dot: '--c-v22', grab: 572, clip: 0, save: 0, altAdd: 455, totWarm: 572, totAlt: 1027,
-        src: '5120×2520 pixel-poll benchmark: warm 572 ms, 1st shot 1,027 ms.' },
-      { lab: 'Prev Fork', dot: '--c-prev', grab: 168, clip: 0, save: 0, altAdd: 8, totWarm: 168, totAlt: 176,
-        src: '5120×2520 pixel-poll benchmark: warm 168 ms, 1st shot 176 ms.' },
-      { lab: 'New Fork', dot: '--c-live', hi: true, grab: 13.41, clip: 0, save: 0, altAdd: 35.88, totWarm: 13.41, totAlt: 49.29,
-        src: 'Live desktop benchmark (6200×1920): warm pixel-poll 13.41 ms (window 13.55 ms), cold 34.91 ms, 12 s post-idle wake 49.29 ms, 7/7 window reuse.' }
+      { lab: 'v21.0', altTag: '1st shot', dot: '--c-v21', grab: 330, clip: 0, save: 0, altAdd: 130, totWarm: 330, totAlt: 460,
+        src: 'Live pixel-poll benchmark (5120×2520): warm 330 ms, 1st shot 460 ms.' },
+      { lab: 'Official v22.5.0', altTag: '3h wake', dot: '--c-v22', grab: 88.60, clip: 0, save: 0, altAdd: 0, totWarm: 88.60, totAlt: 84.39, altLabel: '84.39 ms (3h wake)',
+        src: 'Dec 3 clean overlay A/B (n=7 warm, n=3 3h): 88.60 ms warm, 74.15 ms burst, 66.27 ms 12s idle, 84.39 ms 3h-wake, 333.77 ms 1st shot (0/7 reuse). Historical live v22.4 was 572 / 1,027 ms.' },
+      { lab: 'Prev Fork (22.4)', altTag: '12s wake', dot: '--c-prev', grab: 13.41, clip: 0, save: 0, altAdd: 35.88, totWarm: 13.41, totAlt: 49.29, altLabel: '49.29 ms (12s wake)',
+        src: 'Nov 26 live desktop pixel-poll (6200×1920): 13.41 ms warm, 34.91 ms cold, 49.29 ms 12s wake, 7/7 reuse.' },
+      { lab: 'New v22.5 Fork', altTag: '3h wake', dot: '--c-live', hi: true, grab: 10.54, clip: 0, save: 0, altAdd: 5.19, totWarm: 10.54, totAlt: 15.73, altLabel: '15.73 ms (3h) · 13.4 (12s)',
+        src: 'Dec 3 GPU ANGLE overlay A/B (5385×2520, n=7 warm / n=3 idle): 10.54 ms warm (open 1.85, snap 1.22), 11.11 ms burst, 13.44 ms 12s wake, 13.09 ms 20s wake, 15.73 ms 3h wake, 79.76 ms 1st shot, 7/7 reuse. CPU-only path: 30.11 ms warm / 23.32 ms 3h wake.' }
     ]
   },
   {
     title: 'Region Combined Machine Wait (Open + Release → Disk)',
-    sub: '1922×1081 crop, excluding human drag time',
-    gainWarm: '7.2× vs Prev · 12.5× vs v21',
-    gainAlt: '3.4× vs Prev · 7.6× vs v21',
-    summaryWarm: 'New Fork: <b>13.41 ms</b> open + <b>18.30 ms</b> release→disk (<b>18.40 ms</b> clip) = <b>31.71 ms</b> warm (Prev: 228 ms)',
-    summaryAlt: 'New Fork: <b>69.33 ms</b> after 12 s idle trim (49.29 open + 20.03 release→disk; vs Prev 1st-shot 236 ms)',
+    sub: '1922×1081 crop with cursor, excluding human drag time',
+    gainWarm: '7.7× v22.5 · 1.9× vs v22.4',
+    gainAlt: '17× Clip Wait vs v22.5',
+    summaryWarm: 'New v22.5 Fork: <b>10.54 ms</b> GPU open + <b>5.98 ms</b> release→disk (<b>5.86 ms</b> clip) = <b>16.52 ms</b> warm (Base 22.5: 42.57 · v22.4 Fork: 31.71 · Stock v22.5: 127.37 ms)',
+    summaryAlt: 'Open + Clipboard wait: Stock v22.5.0 <b>278.2 ms</b> (88.6 + 189.6) → New v22.5 Fork <b>16.40 ms</b> (10.54 + 5.86, <b>17× faster</b>) · 12s wake disk: <b>19.42 ms</b> · 3h wake: <b>21.71 ms</b>',
     rows: [
-      { lab: 'v21.0', dot: '--c-v21', grab: 330, clip: 39, save: 28, altAdd: 130, totWarm: 397, totAlt: 527,
+      { lab: 'v21.0', altTag: '1st shot', dot: '--c-v21', grab: 330, clip: 39, save: 28, altAdd: 130, totWarm: 397, totAlt: 527,
         src: 'Warm 330 open + 67 ms ≥1 MP release→save (n=78) = 397 ms; 1st shot 460 + 67 = 527 ms.' },
-      { lab: 'Official v22.4', dot: '--c-v22', grab: 572, clip: 245, save: 76, altAdd: 455, totWarm: 893, totAlt: 1348,
-        src: 'Warm 572 open + ~321 ms pre-fastPNG copy+save = 893 ms; 1st shot 1,027 + 321 = 1,348 ms.' },
-      { lab: 'Prev Fork', dot: '--c-prev', grab: 168, clip: 42, save: 18, altAdd: 8, totWarm: 228, totAlt: 236,
-        src: 'Warm 168 open + 60 ms ≥1 MP release→save = 228 ms; 1st shot 176 + 60 = 236 ms.' },
-      { lab: 'New Fork', dot: '--c-live', hi: true, grab: 13.41, clip: 9.2, save: 9.1, altAdd: 37.62, totWarm: 31.71, totAlt: 69.33,
-        src: 'Live desktop benchmark: warm 13.41 open + 18.30 release→disk = 31.71 ms (release→clip 18.40 ms); 12 s post-idle wake = 69.33 ms (49.29 + 20.03).' }
+      { lab: 'Official v22.5.0', altTag: 'open+clip', dot: '--c-v22', grab: 88.60, clip: 0, save: 38.77, altAdd: 150.85, totWarm: 127.37, totAlt: 278.22, altLabel: '278.2 ms (open+clip)',
+        src: 'Dec 3 A/B: 88.60 ms warm open + 38.77 ms release→disk = 127.37 ms (release→clip 189.62 ms → 278.22 ms total). Historical live v22.4 was 893 / 1,348 ms.' },
+      { lab: 'Prev Fork (22.4)', altTag: '12s wake', dot: '--c-prev', grab: 13.41, clip: 9.2, save: 9.1, altAdd: 37.62, totWarm: 31.71, totAlt: 69.33, altLabel: '69.33 ms (12s wake)',
+        src: 'Nov 26 live desktop: warm 13.41 + 18.30 = 31.71 ms (clip 18.40 → 31.81); 12s wake 49.29 + 20.03 = 69.33 ms.' },
+      { lab: 'New v22.5 Fork', altTag: 'open+clip', dot: '--c-live', hi: true, grab: 10.54, clip: 0.65, save: 5.33, altAdd: 0, totWarm: 16.52, totAlt: 16.40, altLabel: '16.40 ms (open+clip)',
+        src: 'Dec 3 GPU A/B: 10.54 ms warm open + 5.98 ms release→disk (0.65 crop + 5.33 cursor/PNG/write) = 16.52 ms; warm open + release→clip = 16.40 ms (10.54 + 5.86); 12s wake disk = 19.42 ms; 3h wake disk = 21.71 ms.' }
     ]
   }
 ];
@@ -724,25 +818,32 @@ function renderPipelines() {
     gEl.innerHTML = `<div class="pipe-title"><div><b>${grp.title}</b> <small>· ${grp.sub}</small></div><span class="pill">${pipeMode === 'alt' ? grp.gainAlt : grp.gainWarm}</span></div>`;
     for (const r of grp.rows) {
       const tot = pipeMode === 'alt' ? r.totAlt : r.totWarm;
-      const segSum = r.grab + r.clip + r.save + (pipeMode === 'alt' ? r.altAdd : 0);
       const scale = Math.max((tot / maxVal) * 100, 1.4);
-      const wGrab = (r.grab / segSum) * scale;
-      const wClip = (r.clip / segSum) * scale;
-      const wSave = (r.save / segSum) * scale;
-      const wAlt = pipeMode === 'alt' ? (r.altAdd / segSum) * scale : 0;
+      let segs = '';
+      if (pipeMode === 'alt' && r.altAdd === 0 && tot <= r.totWarm) {
+        const bg = (r.altTag === '3h wake') ? 'var(--c-seg-wake)' : 'var(--c-seg-clip)';
+        segs = `<div class="seg" style="width:${scale.toFixed(2)}%;background:${bg}"></div>`;
+      } else {
+        const segSum = r.grab + r.clip + r.save + (pipeMode === 'alt' ? r.altAdd : 0);
+        const wGrab = (r.grab / segSum) * scale;
+        const wClip = (r.clip / segSum) * scale;
+        const wSave = (r.save / segSum) * scale;
+        const wAlt = pipeMode === 'alt' ? (r.altAdd / segSum) * scale : 0;
+        if (wGrab > 0) segs += `<div class="seg" style="width:${wGrab.toFixed(2)}%;background:var(--c-seg-grab)"></div>`;
+        if (wClip > 0) segs += `<div class="seg" style="width:${wClip.toFixed(2)}%;background:var(--c-seg-clip)"></div>`;
+        if (wSave > 0) segs += `<div class="seg" style="width:${wSave.toFixed(2)}%;background:var(--c-seg-save)"></div>`;
+        if (wAlt > 0) segs += `<div class="seg" style="width:${wAlt.toFixed(2)}%;background:var(--c-seg-wake)"></div>`;
+      }
+      const valTxt = tot >= 100 ? Math.round(tot).toLocaleString('en-US') + ' ms' : tot.toFixed(2) + ' ms';
+      const tipVal = (pipeMode === 'alt' && r.altLabel) ? r.altLabel : valTxt;
+      const labTxt = (pipeMode === 'alt' && r.altTag) ? `${r.lab} <small style="opacity:.72;font-weight:400">(${r.altTag})</small>` : r.lab;
       const row = document.createElement('div');
       row.className = 'pipe-row';
-      let segs = '';
-      if (wGrab > 0) segs += `<div class="seg" style="width:${wGrab.toFixed(2)}%;background:var(--c-seg-grab)"></div>`;
-      if (wClip > 0) segs += `<div class="seg" style="width:${wClip.toFixed(2)}%;background:var(--c-seg-clip)"></div>`;
-      if (wSave > 0) segs += `<div class="seg" style="width:${wSave.toFixed(2)}%;background:var(--c-seg-save)"></div>`;
-      if (wAlt > 0) segs += `<div class="seg" style="width:${wAlt.toFixed(2)}%;background:var(--c-seg-wake)"></div>`;
-      const valTxt = tot >= 100 ? Math.round(tot).toLocaleString('en-US') + ' ms' : tot.toFixed(2) + ' ms';
       row.innerHTML =
-        `<div class="pipe-lab${r.hi ? ' hi' : ''}"><i class="dot" style="background:var(${r.dot})"></i>${r.lab}</div>` +
+        `<div class="pipe-lab${r.hi ? ' hi' : ''}"><i class="dot" style="background:var(${r.dot})"></i><span>${labTxt}</span></div>` +
         `<div class="pipe-track">${segs}</div>` +
-        `<div class="pipe-val" style="color:${r.hi ? 'var(--c-live)' : 'var(--ink)'}">${valTxt}</div>`;
-      bindTip(row, `<b>${grp.title} — ${r.lab}</b><br>${pipeMode === 'alt' ? 'Clipboard / Wake / 1st' : 'Warm To Disk'}: <b>${valTxt}</b><br><span style="opacity:.85">${r.src}</span>`);
+        `<div class="pipe-val" style="color:${r.hi ? 'var(--c-live-tx)' : 'var(--ink)'}">${valTxt}</div>`;
+      bindTip(row, `<b>${grp.title} — ${r.lab}</b><br>${pipeMode === 'alt' ? 'Wake / Clipboard / First' : 'Warm To Disk'}: <b>${tipVal}</b><br><span style="opacity:.85">${r.src}</span>`);
       gEl.appendChild(row);
     }
     const cap = document.createElement('div');
@@ -763,36 +864,38 @@ document.querySelectorAll('#pipeTabs .tab').forEach(btn => {
 });
 
 const speedMetrics = [
-  { what: 'Offline copy + save benchmark (6200×1920)', sub: '100% byte-exact DIB across all 10 formats', gain: '52× faster',
+  { what: 'Offline Copy + Save (6200×1920, shared PNG)', sub: '10/10 DIB formats byte-exact · AVX2 SIMD', gain: '172× vs v22.5',
     bars: [
-      { k: 'v22.4', cls: 'v22', v: 1626, txt: '1,626 ms (917 copy + 710 save)' },
-      { k: 'New Fork', cls: 'live', v: 31, txt: '31 ms (18 copy + 13 save · DIB 5.3)', hi: true }
-    ], src: 'Offline save+clipboard benchmark on 6200×1920 desktop PNG: DIB 294.9→5.3 ms, transparency check 215.9→1.8 ms, PNG save 709.5→13.4 ms.' },
-  { what: 'Region Release → Saved (1922×1081 crop)', sub: 'ShowCursor enabled', gain: '3.3× vs Prev',
+      { k: 'Stock 22.5', cls: 'v22', v: 1914.94, txt: '1,914.9 ms (DIB 326 · PNG 812)' },
+      { k: 'v22.4 Fork', cls: 'prev', v: 31, txt: '31.0 ms (DIB 5.3 · PNG 13.4)' },
+      { k: 'New 22.5', cls: 'live', v: 11.12, txt: '11.12 ms shared (20.0 sum · DIB 3.29)', hi: true }
+    ], src: 'Dec 3 pipeline A/B (n=7, 6200×1920): Stock 22.5 1,914.94 ms (sum 1,834.14 ms); Base 22.5 974.60 ms shared / 31.38 ms sum; New 22.5 11.12 ms shared (DIB 3.29 + clip PNG 8.59 + file PNG 8.15 ms).' },
+  { what: 'Region Release → Disk / Clip (1922×1081)', sub: 'Subrect GPU readback + cursor + overlapped clip (bars: clip)', gain: '6.5× / 32× v22.5',
     bars: [
-      { k: 'v21.0', cls: 'v21', v: 67, txt: '67 ms (≥1 MP logs)' },
-      { k: 'Prev Fork', cls: 'prev', v: 60, txt: '60 ms logs' },
-      { k: 'New Fork', cls: 'live', v: 18.3, txt: '18.30 ms (clip 18.40 ms)', hi: true }
-    ], src: 'Live desktop benchmark warm median (n=5): 18.30 ms to disk, 18.40 ms clipboard, 20.03 ms after 12 s idle trim.' },
-  { what: 'App startup time (application logs)', sub: 'Start → ready, 5/5 hotkeys registered', gain: '3.2× vs v21',
+      { k: 'Stock 22.5', cls: 'v22', v: 189.62, txt: '38.8 ms disk · 189.6 ms clip' },
+      { k: 'v22.4 Fork', cls: 'prev', v: 18.40, txt: '18.30 ms disk · 18.40 ms clip' },
+      { k: 'New 22.5', cls: 'live', v: 5.86, txt: '5.98 ms disk · 5.86 ms clip', hi: true }
+    ], src: 'Dec 3 A/B (n=7, 1922×1081): Stock 22.5 CPU pipeline 38.77 disk / 189.62 clip; Base 22.5 GPU 9.62 / 14.03 ms; New 22.5 GPU 5.98 disk / 5.86 clip (CPU-only 6.32 / 6.61 ms).' },
+  { what: 'App Startup Time (silent portable A/B)', sub: 'Overlapped config/SQLite/hotkey init · 5/5 hotkeys', gain: '1.6×–3.1× v22.5',
     bars: [
-      { k: 'v21.0', cls: 'v21', v: 3313, txt: '3,313 ms (n=135)' },
-      { k: 'v22.2', cls: 'v22', v: 4065, txt: '4,065 ms' },
-      { k: 'Prev Fork', cls: 'prev', v: 1386, txt: '1,386 ms (n=3)' },
-      { k: 'New Fork', cls: 'live', v: 1046, txt: '1,046 ms (unelevated)', hi: true }
-    ], src: 'Application startup log: 1,046 ms startup, unelevated, 5/5 hotkeys registered, 0 log errors.' },
-  { what: 'Active Window → Save (1080p logs)', sub: 'O(1) QueryFullProcessImageName + cached Copy', gain: '4.1× vs v21',
+      { k: 'v21.0', cls: 'v21', v: 3313, txt: '3,313 ms (n=135 logs)' },
+      { k: 'Stock 22.5', cls: 'v22', v: 1275, txt: '1,275 ms med (1,206–1,408)' },
+      { k: 'v22.4 Fork', cls: 'prev', v: 1046, txt: '1,046 ms (unelevated)' },
+      { k: 'New 22.5', cls: 'live', v: 783, txt: '783 ms med · 413 ms warm', hi: true }
+    ], src: 'Dec 3 startup A/B (-m -portable -silent, n=3): Stock 22.5 1,275 ms med (1,353 ms wall); New 22.5 783 ms med (runs: 1,449 cold, 783, 413 ms warm; 871.6 ms wall med; earlier n=3 run 579 ms med).' },
+  { what: 'Active Window → Disk (1080p / mixed)', sub: 'DXGI Active Window path + AVX2 PNG', gain: '8.3× vs v22.5',
     bars: [
       { k: 'v21.0', cls: 'v21', v: 161, txt: '161 ms (all sizes 173)' },
-      { k: 'v22.4', cls: 'v22', v: 320, txt: '~320 ms (early logs 210)' },
-      { k: 'Fork', cls: 'prev', v: 39, txt: '39 ms (all sizes 42 ms)' }
-    ], src: 'Application logs (v21 n=394 / n=737; fork n=8 / n=24). Hot-path optimizations retained in Nov 26 build.' },
-  { what: 'Overlay Ctrl+C UI wait (6200×1920)', sub: 'Clipboard persists after hard process exit', gain: '45× faster',
+      { k: 'Stock 22.5', cls: 'v22', v: 48.19, txt: '48.2 ms 1080p · 53.6 mixed' },
+      { k: 'v22.4 Fork', cls: 'prev', v: 39, txt: '39 ms (all sizes 42 ms)' },
+      { k: 'New 22.5', cls: 'live', v: 5.82, txt: '5.82 ms 1080p · 5.92 mixed', hi: true }
+    ], src: 'Dec 3 A/B (n=7): Stock 22.5 PNG+disk 48.19 ms (1080p) / 53.56 ms (mixed); Base 22.5 GPU 11.54 / 11.91 ms; New 22.5 GPU 5.82 ms (1080p) / 5.92 ms (mixed).' },
+  { what: 'Overlay Ctrl+C UI Wait (non-blocking lease)', sub: 'Off-UI readback + OS HGLOBAL verified valid', gain: '149× vs v22.4',
     bars: [
-      { k: 'v22.4', cls: 'v22', v: 684, txt: '684 ms (lost on exit)' },
-      { k: 'Prev Fork', cls: 'prev', v: 17, txt: '17 ms (5120×2520)' },
-      { k: 'New Fork', cls: 'live', v: 15, txt: '15 ms max (intact post-kill)', hi: true }
-    ], src: 'Live clipboard test (6200×1920): longest overlay UI wait 15 ms; after hard kill, owner=none, PNG 5,447 KB (1 ms) + DIB 24bpp 34,875 KB (10 ms).' }
+      { k: 'v22.4 Off.', cls: 'v22', v: 684, txt: '684 ms (lost on exit)' },
+      { k: 'v22.4 Fork', cls: 'prev', v: 15, txt: '15 ms max (6200×1920)' },
+      { k: 'New 22.5', cls: 'live', v: 0.10, txt: '0.10 ms max · 0.004 med (bg 3.6)', hi: true }
+    ], src: 'Dec 3 GPU A/B (n=7, 1922×1081 crop from 6200×1920 snapshot): Base 22.5 3.43 ms max / 2.33 ms med (8.43 bg); New 22.5 0.101 ms max / 0.004 ms med (3.62 ms background total, HGLOBAL PNG+DIB verified valid).' }
 ];
 
 function renderBarGroup(elId, list) {
@@ -803,7 +906,7 @@ function renderBarGroup(elId, list) {
     div.className = 'm';
     let html = `<div class="mh"><div class="what">${m.what}${m.sub ? `<small>${m.sub}</small>` : ''}</div><span class="pill">${m.gain}</span></div><div class="bars">`;
     for (const b of m.bars) {
-      const pct = Math.max((b.v / max) * 40, 1.8);
+      const pct = Math.max((b.v / max) * 30, 1.8);
       html += `<div class="br"><span class="br-k${b.hi ? ' hi' : ''}">${b.k}</span><div class="br-track"><div class="bar ${b.cls}" style="width:${pct.toFixed(1)}%"></div><span class="bval${b.hi ? ' hi' : ''}">${b.txt}</span></div></div>`;
     }
     html += `</div>`;
@@ -815,34 +918,42 @@ function renderBarGroup(elId, list) {
 renderBarGroup('speedBars', speedMetrics);
 
 const ramMetrics = [
-  { what: 'Idle RAM (PrivateWS / Commit)', sub: 'Tray icon + silent start vs historical baselines', gain: '11× vs v21',
+  { what: 'Tray Idle RAM (PrivateWS & Commit)', sub: 'Silent startup A/B · selective R2R + PagePrivateDataOut', gain: '10× PWS · −14 MB Cmt',
     bars: [
       { k: 'v21.0', cls: 'v21', v: 100, txt: '100 MB priv (155 WS)' },
-      { k: 'v22.4', cls: 'v22', v: 57, txt: '57 MB TM (166 WS)' },
-      { k: 'Prev Fork', cls: 'prev', v: 7.4, txt: '7.4 MB TM (171 Commit)' },
-      { k: 'New Fork', cls: 'live', v: 9.0, txt: '9.0 MB PWS · 147.9 Commit', hi: true }
-    ], src: 'Idle working-set check: 9.0 MB PrivateWS / 147.9 MB Commit (steady 9.9 / 148.2 MB).' },
-  { what: 'RAM after captures (idle release)', sub: '12 s post-13-capture trim releases DXGI & swapchain', gain: '40× vs v21',
+      { k: 'Stock 22.5', cls: 'v22', v: 80.04, txt: '80.0 MB PWS · 146.6 Commit' },
+      { k: 'v22.4 Fork', cls: 'prev', v: 9.0, txt: '9.0 MB PWS · 147.9 Commit' },
+      { k: 'New 22.5', cls: 'live', v: 7.93, txt: '7.93 MB PWS · 132.9 Commit', hi: true }
+    ], src: 'Dec 3 startup-ram-final.json (n=3): Stock 22.5 80.04 MB PWS / 146.63 MB Commit; New 22.5 7.93 MB PWS / 132.90 MB Commit (lower Commit AND 10× lower PrivateWS than Stock v22.5!).' },
+  { what: 'Post-Capture Idle RAM (20 s after burst)', sub: '1×1 swapchain trim + off-UI heap tidy + DXGI release', gain: '46× PWS · −67% Cmt',
     bars: [
-      { k: 'v21.0', cls: 'v21', v: 368, txt: '368 MB priv (432 WS)' },
-      { k: 'v22.4', cls: 'v22', v: 149, txt: '149 MB TM (487 priv)' },
-      { k: 'Prev Fork', cls: 'prev', v: 6.4, txt: '6.4 MB TM (1 h idle)' },
-      { k: 'New Fork', cls: 'live', v: 9.08, txt: '9.08 MB (12 s) · 2.77 (24 s)', hi: true }
-    ], src: '12 s idle after 13 live captures: 9.08 MB PrivateWS / 169.12 MB Commit; second 12 s idle: 2.77 MB PrivateWS.' },
-  { what: 'First capture after 3 h idle & Thumb leak', sub: 'Smart VirtualUnlock keeps code pages resident', gain: '46× / 8.6×',
+      { k: 'v21.0', cls: 'v21', v: 368, txt: '368 MB priv (after captures)' },
+      { k: 'Stock 22.5', cls: 'v22', v: 197.95, txt: '198.0 MB PWS · 590.9 Commit' },
+      { k: 'Base 22.5', cls: 'prev', v: 234.30, txt: '234.3 MB PWS · 312.4 Commit' },
+      { k: 'New 22.5', cls: 'live', v: 4.29, txt: '4.29 MB PWS · 193.8 Commit', hi: true }
+    ], src: 'Dec 3 clean overlay A/B (20 s post-burst idle): Stock 22.5 197.95 PWS / 590.91 Commit; Base 22.5 234.30 / 312.42; New 22.5 4.29 PWS / 193.79 Commit (12 s idle: 7.13 / 194.59 MB; GPU path 20 s: 4.32 MB PWS).' },
+  { what: 'Back-to-Back Burst Peak (7× rapid shots)', sub: 'Closes prior +59 MB burst gap · lower PWS & Commit delta', gain: '−15 MB PWS · −9 MB Δ',
     bars: [
-      { k: 'Old trim', cls: 'v22', v: 134, txt: '134 MB heap · 3,706 ms wake' },
-      { k: 'Fork', cls: 'live', v: 15.5, txt: '15.5 MB heap · 74–80 ms wake', hi: true }
-    ], src: 'Overnight 3 h idle runs (3,706→74–80 ms) + thumbnail direct-decode leak fix (134→15.5 MB); retained in Nov 26 build.' }
+      { k: 'Base 22.5', cls: 'prev', v: 399.41, txt: '399.4 MB PWS (+122.9 Δ)' },
+      { k: 'Stock 22.5', cls: 'v22', v: 210.36, txt: '210.4 MB PWS (+24.9 Δ)' },
+      { k: 'New (CPU)', cls: 'live', v: 195.04, txt: '195.0 MB PWS (+15.7 Δ)', hi: true },
+      { k: 'New (GPU)', cls: 'live', v: 55.75, txt: '55.8 MB PWS (ANGLE zero-copy)', hi: true }
+    ], src: 'Dec 3 clean overlay A/B burst (7 rapid captures): Stock peak PWS 210.36 MB (+24.90 MB Commit Δ); New 22.5 CPU peak PWS 195.04 MB (+15.66 MB Commit Δ, abs Commit 779.55 while window is hot); GPU path peak PWS 55.75 MB.' }
 ];
 renderBarGroup('ramBars', ramMetrics);
 
 (function drawRamSvg() {
   const svg = document.getElementById('ramSvg'), NS = 'http://www.w3.org/2000/svg';
-  const oldFork = [9.8,9.9,10.0,10.3,10.8,11.1,11.2,11.2,11.4,11.4,11.4,11.5,11.5,11.5,12.1,12.0,12.1,12.1,12.2,12.2,12.3,12.3,12.4,12.4,12.4,12.4,12.5,12.6,12.6,22.8,22.8,22.8,22.8,22.8,22.8,22.8,22.8,22.8,22.8,22.8,22.8,22.8,22.8,22.8,22.8,22.9,22.9,22.9,22.9,22.9,22.9,22.9,22.9,22.9,22.9,22.9,22.9,22.9,22.9,22.9];
-  const liveFork = [10.3,10.3,9.7,10.0,10.7,11.6,11.7,11.7,11.7,11.8,11.8,11.8,11.9,11.9,12.0,12.5,12.5,12.6,12.7,12.7,12.8,12.8,12.8,12.9,12.9,12.9,12.9,13.0,13.0,20.9,20.9,20.9,20.9,20.9,3.8,4.5,4.6,4.7,4.9,5.2,5.2,5.3,5.4,5.5,5.7,5.8,5.8,5.9,5.9,6.0,6.0,6.1,6.1,6.2,6.2,6.2,6.3,6.4,6.4,6.4];
-  const L = 26, R = 274, T = 8, B = 100, YMAX = 65;
-  const x = m => L + (m - 1) / 59 * (R - L);
+  const pts = [
+    { lbl: 'Pre-1st',  stock: 114.5, sCmt: 180.1, base: 104.3, bCmt: 170.6, cpu: 6.5,   cCmt: 177.3, gpu: 8.4,  gCmt: 382.2 },
+    { lbl: 'Warm 7×',  stock: 184.2, sCmt: 504.9, base: 238.4, bCmt: 569.9, cpu: 192.3, cCmt: 683.4, gpu: 53.3, gCmt: 838.0 },
+    { lbl: 'Burst 7×', stock: 210.4, sCmt: 599.6, base: 399.4, bCmt: 900.8, cpu: 195.0, cCmt: 779.6, gpu: 55.8, gCmt: 972.0 },
+    { lbl: '12s Idle', stock: 203.4, sCmt: 526.4, base: 235.1, bCmt: 312.1, cpu: 7.1,   cCmt: 194.6, gpu: 6.6,  gCmt: 440.7 },
+    { lbl: '20s Idle', stock: 198.0, sCmt: 590.9, base: 234.3, bCmt: 312.4, cpu: 4.3,   cCmt: 193.8, gpu: 4.3,  gCmt: 441.6 },
+    { lbl: '3h Trim',  stock: 0.4,   sCmt: 524.8, base: 1.9,   bCmt: 311.1, cpu: 2.3,   cCmt: 197.1, gpu: 2.1,  gCmt: 438.7 }
+  ];
+  const L = 30, R = 306, T = 10, B = 108, YMAX = 420;
+  const x = i => L + (i / (pts.length - 1)) * (R - L);
   const y = v => B - (v / YMAX) * (B - T);
   const el = (tag, attrs, txt) => {
     const e = document.createElementNS(NS, tag);
@@ -851,44 +962,53 @@ renderBarGroup('ramBars', ramMetrics);
     svg.appendChild(e);
     return e;
   };
-  for (const v of [0, 20, 40, 60]) {
+  for (const v of [0, 100, 200, 300, 400]) {
     el('line', { x1: L, x2: R, y1: y(v), y2: y(v), stroke: 'var(--line)', 'stroke-width': 1 });
     el('text', { x: L - 4, y: y(v) + 3, 'text-anchor': 'end', 'font-size': 8.5, fill: 'var(--ink-2)' }, v);
   }
-  for (const m of [1, 15, 30, 45, 60]) {
-    el('text', { x: x(m), y: B + 12, 'text-anchor': 'middle', 'font-size': 8.5, fill: 'var(--ink-2)' }, m === 60 ? '60m' : m + 'm');
-  }
-  el('line', { x1: L, x2: R, y1: y(60), y2: y(60), stroke: 'var(--ink-2)', 'stroke-width': 1.4, 'stroke-dasharray': '4 3', opacity: .7 });
-  el('text', { x: R + 4, y: y(60) + 3, 'font-size': 8.5, fill: 'var(--ink-2)' }, '60 MB');
-  const p = arr => arr.map((v, i) => (i ? 'L' : 'M') + x(i + 1).toFixed(1) + ' ' + y(v).toFixed(1)).join(' ');
-  el('path', { d: p(oldFork), fill: 'none', stroke: 'var(--c-v22)', 'stroke-width': 1.7 });
-  el('path', { d: p(liveFork), fill: 'none', stroke: 'var(--c-prev)', 'stroke-width': 1.9 });
-  el('text', { x: R + 4, y: y(22.9) + 3, 'font-size': 9, 'font-weight': 600, fill: 'var(--c-v22)' }, '22.9');
-  el('text', { x: R + 4, y: y(6.4) + 9, 'font-size': 9, 'font-weight': 700, fill: 'var(--c-prev)' }, '6.4');
-  el('circle', { cx: R, cy: y(9.0), r: 3.3, fill: 'var(--c-live)' });
-  el('text', { x: R + 5, y: y(9.0) - 3, 'font-size': 9, 'font-weight': 700, fill: 'var(--c-live)' }, '9.0');
-  el('text', { x: x(30) - 3, y: y(26), 'text-anchor': 'end', 'font-size': 8, fill: 'var(--ink-2)' }, 'min-30 GC ↓');
+  pts.forEach((p, i) => {
+    el('text', { x: x(i), y: B + 14, 'text-anchor': 'middle', 'font-size': 8.5, fill: 'var(--ink-2)' }, p.lbl);
+  });
+  const pathOf = key => pts.map((p, i) => (i ? 'L' : 'M') + x(i).toFixed(1) + ' ' + y(p[key]).toFixed(1)).join(' ');
+  el('path', { d: pathOf('base'), fill: 'none', stroke: 'var(--c-prev)', 'stroke-width': 1.6, opacity: .8 });
+  el('path', { d: pathOf('stock'), fill: 'none', stroke: 'var(--c-v22)', 'stroke-width': 1.9 });
+  el('path', { d: pathOf('cpu'), fill: 'none', stroke: 'var(--c-live)', 'stroke-width': 2.2 });
+  el('path', { d: pathOf('gpu'), fill: 'none', stroke: 'var(--c-live-tx)', 'stroke-width': 1.5, 'stroke-dasharray': '4 3' });
+
+  pts.forEach((p, i) => {
+    el('circle', { cx: x(i), cy: y(p.stock), r: 2.6, fill: 'var(--c-v22)' });
+    el('circle', { cx: x(i), cy: y(p.cpu), r: 3.0, fill: 'var(--c-live)' });
+    el('circle', { cx: x(i), cy: y(p.gpu), r: 2.2, fill: 'var(--c-live-tx)' });
+  });
+  el('text', { x: x(2), y: y(399.4) - 4, 'text-anchor': 'middle', 'font-size': 8, fill: 'var(--c-prev)' }, '399');
+  el('text', { x: x(2), y: y(55.8) - 5, 'text-anchor': 'middle', 'font-size': 8, 'font-weight': 700, fill: 'var(--c-live-tx)' }, '55.8 GPU');
+  el('text', { x: x(4), y: y(198.0) - 6, 'text-anchor': 'middle', 'font-size': 8, 'font-weight': 600, fill: 'var(--c-v22)' }, '198');
+  el('text', { x: x(4), y: y(4.3) - 6, 'text-anchor': 'middle', 'font-size': 8, 'font-weight': 700, fill: 'var(--c-live-tx)' }, '4.3');
+  el('text', { x: R + 4, y: y(2.3) - 4, 'font-size': 8, 'font-weight': 700, fill: 'var(--c-live-tx)' }, '2.3');
+  el('text', { x: R + 4, y: y(0.4) + 5, 'font-size': 8, 'font-weight': 600, fill: 'var(--c-v22)' }, '0.4');
+
   const cross = el('line', { x1: 0, x2: 0, y1: T, y2: B, stroke: 'var(--ink-2)', 'stroke-width': 1, opacity: 0 });
-  const hit = el('rect', { x: L, y: T, width: R - L, height: B - T, fill: 'transparent' });
+  const hit = el('rect', { x: L - 8, y: T, width: (R - L) + 16, height: B - T, fill: 'transparent' });
   hit.addEventListener('pointermove', e => {
     const box = svg.getBoundingClientRect();
-    const px = (e.clientX - box.left) * 320 / box.width;
-    const m = Math.max(1, Math.min(60, Math.round((px - L) / (R - L) * 59 + 1)));
-    cross.setAttribute('x1', x(m)); cross.setAttribute('x2', x(m)); cross.setAttribute('opacity', .5);
-    showTip(e, `<b>Minute ${m} idle</b><br>Old fork: ${oldFork[m-1]} MB<br>5-min re-check: ${liveFork[m-1]} MB<br>New fork: 9.0 MB PrivateWS / 147.9 MB Commit (ThreadsToKeepAlive=8)`);
+    const px = (e.clientX - box.left) * 340 / box.width;
+    const idx = Math.max(0, Math.min(pts.length - 1, Math.round((px - L) / (R - L) * (pts.length - 1))));
+    const p = pts[idx];
+    cross.setAttribute('x1', x(idx)); cross.setAttribute('x2', x(idx)); cross.setAttribute('opacity', .5);
+    showTip(e, `<b>${p.lbl} (PrivateWS / Commit)</b><br>Official v22.5.0: ${p.stock} / ${p.sCmt} MB<br>v22.5 Base: ${p.base} / ${p.bCmt} MB<br>New v22.5 (CPU): <b>${p.cpu} / ${p.cCmt} MB</b><br>New v22.5 (GPU): <b>${p.gpu} / ${p.gCmt} MB</b>`);
   });
   hit.addEventListener('pointerleave', () => { hideTip(); cross.setAttribute('opacity', 0); });
 })();
 
 const clipItems = [
-  ['Odd-width Region (1923×1082)', '0 px err · Edge PNG · Paint ok', 'PASS',
-    'After ShareX exits: owner=0x0, PNG vs CF_DIB & CF_DIBV5 0 mismatches across 2,080,686 px; Edge pastes exact PNG bytes; Paint paste verified.'],
-  ['Full Desktop PrintScreen (6200×1920)', '0 px err · Edge PNG · Paint 0 diffs', 'PASS',
-    'After ShareX exits: owner=0x0, PNG vs CF_DIB & CF_DIBV5 0 mismatches across 11,904,000 px; Edge exact PNG; Paint 100.00% exact (0 diffs).'],
-  ['Region Overlay Ctrl+C (6200×1920)', '0 px err · Edge PNG · Paint 0 diffs', 'PASS',
-    'After ShareX exits: owner=0x0, PNG vs CF_DIB & CF_DIBV5 0 mismatches across 11,904,000 px; Edge exact PNG; Paint 100.00% exact (0 diffs).'],
-  ['Overlay hard-kill persistence check', '15 ms UI wait · PNG + 24bpp DIB ok', 'PASS',
-    'Live 6200×1920 test: longest overlay UI wait 15 ms; after hard process exit: owner=none, PNG (1 ms) + 24bpp DIB (10 ms) intact.']
+  ['GPU Overlay & Pipeline A/B (5385×2520 / 6200 / 7040)', '10.54 ms warm · 7/7 reuse · 0 unexpected windows', 'PASS',
+    'Hardware D3D11 + ANGLE zero-copy harness: angleImportOk=100% across all 24 shots (first, warm 7×, burst 7×, 12s/20s/3h idle), 0 leaked bindings, HGLOBAL PNG+DIB verified valid.'],
+  ['Clean CPU Overlay & RAM A/B (vs Stock v22.5.0)', '30.1 vs 88.6 ms · 193.8 vs 590.9 MB post-idle Commit', 'PASS',
+    'Same-harness A/B after EditorView SKBitmap.Copy fix (388c5de57): beats Stock v22.5.0 on every latency phase, pre-capture RAM, burst peak PWS (−15.3 MB), burst Commit delta (−9.2 MB), and post-capture idle (−67% Commit).'],
+  ['3-Way CPU Encode & Clipboard Pipeline A/B', '1,914.9 → 11.12 ms shared copy+save · 10/10 DIB exact', 'PASS',
+    'Direct comparison on 6200×1920, 7040×1440, 1922×1081 & 1080p: 172× faster shared copy+save, 80.5× faster 6200×1920 PNG→disk, 28.7× faster 1080p region clipboard.'],
+  ['Silent Startup & Tray Idle RAM A/B (real exe)', '1,275 → 783 ms med (413 warm) · 80.0 → 7.93 MB PWS', 'PASS',
+    'Real ShareX.exe -m -portable -silent runs (n=3): 5/5 hotkeys registered, lower idle Commit (132.9 vs 146.6 MB) and 10× lower PrivateWS (7.93 vs 80.04 MB).']
 ];
 const cl = document.getElementById('clipList');
 for (const [k, sub, badge, src] of clipItems) {
@@ -900,31 +1020,31 @@ for (const [k, sub, badge, src] of clipItems) {
 }
 
 const tableRows = [
-  ['Full Desktop PrintScreen → Disk', '668 ms (n=2)', '1,326 ms (n=4)', '154 ms (n=2)', '34.53 ms warm · 54.35 ms 12s wake', 'Live desktop benchmark & app logs'],
-  ['Full Desktop PrintScreen → Clipboard', '—', '—', '—', '44.35 ms warm · 68.37 ms 12s wake', 'Live desktop benchmark (grab 6–7 ms, 0 fallbacks)'],
-  ['Region Overlay Open (warm / cold)', '330 / 460 ms', '572 / 1,027 ms', '168 / 176 ms', '13.41 / 34.91 ms (13.55 win, 7/7 reuse)', 'Live pixel-poll benchmark'],
-  ['Region Release → Saved (≥1 MP / 1922×1081)', '67 ms (n=78)', '~321 ms', '60 ms', '18.30 ms warm (rel→clip 18.40 ms)', 'Live desktop benchmark & app logs'],
-  ['Region Combined Machine Wait (warm / wake)', '397 / 527 ms', '893 / 1,348 ms', '228 / 236 ms', '31.71 ms warm · 69.33 ms 12s wake', 'Live desktop benchmark (excl. drag)'],
-  ['Live DXGI Probe (6200×1920)', '—', '—', '—', '3.46 ms full (99.18% GDI, 0 α err)', 'DXGI vs GDI BitBlt probe (cold 57.46 ms)'],
-  ['DXGI GPU Snap / 1080p Crop / 32px Mag', '—', '—', '—', '0.38 / 1.76 / 0.13 ms (wake 8.35/13.48)', 'Live DXGI probe (2 tiles, Rot90)'],
-  ['Offline Copy + Save (6200×1920)', '—', '1,626 ms (DIB 295)', '—', '31 ms (DIB 5.3 ms, 10/10 byte-exact)', 'Offline save + DIB benchmark'],
-  ['Active Window → Saved (1080p / all)', '161 / 173 ms', '~320 / 210 ms', '39 / 42 ms', 'Hot-path retained (O(1) + cached Copy)', 'Application logs'],
-  ['App Startup Time', '3,313 ms (n=135)', '4,065 ms (v22.2)', '1,386 ms (n=3)', '1,046 ms (unelevated, 5/5 hotkeys)', 'Application startup logs'],
-  ['First Capture After 3 h Idle', '—', '3,706 ms (old trim)', '74–80 ms', 'Smart VirtualUnlock retained', 'Overnight 3 h idle runs'],
-  ['PNG Encode 1080p / 5120×2520 (L1 all)', '— (GDI+)', '50.4 / 276.2 ms', '4.1 / 16.2 ms', '4,049/4,049 PNG checks PASS', 'Multi-core PNG test suite'],
-  ['Overlay Ctrl+C UI Wait (hard-kill test)', '—', '684 ms (lost)', '17 ms (5120×2520)', '15 ms max (6200×1920, intact post-kill)', 'Live clipboard hard-kill test'],
-  ['Post-Exit Clipboard E2E (Edge + Paint)', '—', 'Lost on exit', 'Overlay Ctrl+C ok', '3/3 PASS (0 mismatches, owner=0x0)', 'Dual-target clipboard E2E test'],
-  ['Idle RAM (PrivateWS / Commit)', '100 MB priv', '57 MB TM', '7.4 MB TM (171 Cmt)', '9.0 MB PWS / 147.9 MB Commit', 'Idle working-set check'],
-  ['RAM After Captures (steady / 12 s idle)', '368 MB priv', '149 MB TM', '6.4 MB (1 h idle)', '9.08 MB (12 s) · 2.77 MB (24 s)', 'Post-13-capture live run'],
-  ['Thumbnail Heap Leak (8 full shots)', '—', '134 MB', '15.5 MB', '15.5 MB (direct decode retained)', 'Heap allocation check'],
-  ['Automated Verification Suites', '—', '2,113 / 2,181 ed.', '2,181 / 2,181 ed.', '2,181 ed · 4,049 PNG · 4/4 DXGI · 0W/0E', 'Offline + live desktop checks']
+  ['Full Desktop PrintScreen → Disk (6200×1920)', '668 ms (n=2)', '789.0 ms (PNG+disk)', '34.53 ms live', '33.23 ms GPU', '14.73 ms GPU (7040: 12.62)', 'GPU grab+PNG+disk A/B (n=7) & logs'],
+  ['Offline Copy + Save Shared (6200×1920)', '—', '1,914.94 ms (sum 1,834)', '31 ms (DIB 5.3)', '974.6 ms (sum 31.4)', '11.12 ms (sum 20.03 · DIB 3.29)', '3-way CPU pipeline A/B (n=7)'],
+  ['Full Desktop PNG → Disk (6200 / 7040)', '—', '789.01 / 208.61 ms', '—', '18.85 / 13.85 ms', '9.80 / 8.25 ms', '3-way CPU pipeline A/B (n=7)'],
+  ['Region Overlay Open — Warm (GPU / CPU)', '330 ms live', '88.60 ms CPU (0/7)', '13.41 ms live (7/7)', '32.95 GPU / 58.52 CPU', '10.54 GPU (7/7) · 30.11 CPU', 'Dec 3 A/B (5385×2520, n=7) & Nov 26'],
+  ['Region Overlay Open — First Shot', '460 ms live', '333.77 ms CPU', '34.91 ms cold', '203.46 GPU / 227.7 CPU', '79.76 GPU · 88.35 CPU', 'Dec 3 A/B (n=1 per run)'],
+  ['Region Overlay Open — 12s / 20s / 3h Wake', '—', '66.3 / 71.0 / 84.4 CPU', '49.29 ms (12s)', '35.0 / 35.0 / 47.3 GPU', '13.44 / 13.09 / 15.73 GPU', 'Dec 3 GPU & CPU A/B (n=3 each)'],
+  ['Region Release → Disk / Clip (1922×1081)', '67 ms (≥1 MP)', '38.77 / 189.62 ms', '18.30 / 18.40 ms', '9.62 / 14.03 GPU', '5.98 / 5.86 GPU (6.32/6.61 CPU)', 'Dec 3 GPU & CPU A/B (n=7)'],
+  ['Region Combined Machine Wait (warm / 12s)', '397 / 527 ms', '127.4 / 278.2 clip', '31.71 / 69.33 ms', '42.57 / 44.60 GPU', '16.52 warm · 19.42 12s · 21.71 3h', 'Open + release→disk (excl. drag)'],
+  ['DXGI GPU Snapshot (live / 6200×1920)', '—', '—', '0.38 ms (live)', '2.07 / 2.48 ms', '0.98 / 1.00 ms', 'Dec 3 GPU primitives A/B (n=7)'],
+  ['DXGI AVX2 Readback (6200 / 7040)', '—', '—', '3.46 ms (6200)', '8.09 / 7.94 ms', '3.50 / 3.39 ms', 'Dec 3 GPU primitives A/B (n=7)'],
+  ['DXGI 1080p Crop / 32×32 Magnifier', '—', '—', '1.76 / 0.13 ms', '2.44 / 0.021 ms', '0.65 / 0.016 ms', 'Dec 3 GPU primitives A/B (n=7)'],
+  ['Active Window → Disk (1080p / mixed)', '161 / 173 ms', '48.19 / 53.56 ms', '39 / 42 ms', '11.54 / 11.91 GPU', '5.82 / 5.92 GPU (5.54/5.81 CPU)', 'Dec 3 GPU & CPU A/B (n=7)'],
+  ['Overlay Ctrl+C UI Wait (max / med)', '—', '684 ms (v22.4 lost)', '15 ms max', '3.43 / 2.33 ms', '0.10 max / 0.004 med (bg 3.62)', 'Dec 3 GPU A/B (HGLOBAL verified)'],
+  ['App Startup Time (-m -portable -silent)', '3,313 ms (n=135)', '1,275 ms med', '1,046 ms', '—', '783 ms med (413 warm · 872 wall)', 'Dec 3 real-exe startup A/B (n=3)'],
+  ['Tray Idle RAM (PrivateWS / Commit)', '100 MB priv', '80.04 / 146.63 MB', '9.0 / 147.9 MB', '104.3 / 170.6 (pre-1st)', '7.93 / 132.90 MB', 'Dec 3 silent startup A/B (n=3)'],
+  ['Post-Capture 20s Idle (PrivateWS / Commit)', '368 MB priv', '197.95 / 590.91 MB', '9.08 / 169.1 (12s)', '234.30 / 312.42 MB', '4.29 / 193.79 MB (GPU: 4.32 PWS)', 'Dec 3 clean overlay A/B'],
+  ['Burst Peak 7× Rapid (PrivateWS / ΔCommit)', '—', '210.36 (+24.90 Δ)', '—', '399.41 (+122.87 Δ)', '195.04 (+15.66 Δ) · GPU 55.75 PWS', 'Dec 3 clean overlay & GPU A/B'],
+  ['Verification & Regression Gates', '—', '—', '2,181 ed · 4,049 PNG', '—', '4,049 PNG · 2,181 ed · 329 m6-8 · 120 save · 108 RAM · 22 DXGI (0 leaks) · 0W/0E', 'Full offline + hidden-desktop suites']
 ];
 const tb = document.querySelector('#fullTbl tbody');
 for (const r of tableRows) {
   const tr = document.createElement('tr');
   tr.innerHTML = r.map((c, i) => {
-    if (i === 4) return `<td style="font-weight:700;color:var(--c-live)">${c}</td>`;
-    if (i === 3) return `<td style="color:var(--c-prev)">${c}</td>`;
+    if (i === 5) return `<td style="font-weight:700;color:var(--c-live-tx)">${c}</td>`;
+    if (i === 3) return `<td style="color:var(--info-foreground)">${c}</td>`;
     return `<td>${c}</td>`;
   }).join('');
   tb.appendChild(tr);
