@@ -38,7 +38,10 @@ namespace ShareX.AvaloniaUI.Imaging
     public static class BitmapConversionHelpers
     {
         /// <summary>Creates a preview that fits the requested pixel size without enlarging the source.</summary>
-        public static Bitmap CreatePreview(SKBitmap source, PixelSize maximumSize)
+        /// <param name="smooth">Shrink with mipmaps: no jagged stripes when a large capture becomes a small thumbnail,
+        /// but about 4 ms more for a 6200x1920 capture. For thumbnails made off the UI thread; the toast keeps the fast
+        /// filter.</param>
+        public static Bitmap CreatePreview(SKBitmap source, PixelSize maximumSize, bool smooth = false)
         {
             ArgumentNullException.ThrowIfNull(source);
             if (maximumSize.Width <= 0 || maximumSize.Height <= 0)
@@ -53,11 +56,19 @@ namespace ShareX.AvaloniaUI.Imaging
 
             // Resize the pixels before transferring them to Avalonia. Encoding a full-size
             // PNG for a small preview makes large captures slow and blocks notification UI.
+            // Only ever shrinks. A cubic filter reads only 4x4 source pixels per output pixel, so a 4K capture shrunk 19x
+            // turns to jagged stripes; linear with mipmaps (as Avalonia shrinks) averages them all.
             using SKBitmap resized = source.Resize(
                 new SKImageInfo(width, height, SKColorType.Bgra8888,
                     source.AlphaType == SKAlphaType.Opaque ? SKAlphaType.Opaque : SKAlphaType.Premul),
-                new SKSamplingOptions(SKCubicResampler.Mitchell)) ??
+                smooth ? new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear) : new SKSamplingOptions(SKCubicResampler.Mitchell)) ??
                 throw new InvalidOperationException("Unable to resize the image preview.");
+            if (smooth)
+            {
+                // Skia keeps the mipmaps it built (about 15 MB for a 6200x1920 capture) in its cache until something
+                // pushes them out; nothing reuses them, so let them go now. Entries in use elsewhere stay.
+                SKGraphics.PurgeResourceCache();
+            }
             return ToAvaloniBitmap(resized);
         }
 
