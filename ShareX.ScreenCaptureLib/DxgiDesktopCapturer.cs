@@ -34,7 +34,10 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Linq;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using System.Threading;
 using System.Threading.Tasks;
 using Vortice.Direct3D;
@@ -124,11 +127,14 @@ public static unsafe partial class DxgiDesktopCapturer
             top < outputBounds.Bottom && bottom > outputBounds.Top;
     }
 
-    // Keep a bounded pool of pinned buffers for repeated desktop sizes.
+    // Keep a bounded pool of pinned buffers for repeated desktop/crop sizes without inflating burst commit.
     private static readonly object PoolLock = new();
-    private static readonly Dictionary<int, Stack<byte[]>> _bufferPools = [];
+    private static readonly List<byte[]> _bufferPool = [];
+    private static long _totalPooledBytes;
     private static int _poolEpoch;
-    private const int MaxBuffersPerSize = 2;
+    private const int MaxPooledBuffers = 2;
+    private const long MaxTotalPooledBytes = 64L * 1024 * 1024;
+    private const long MaxCachedSubrectStagingPixels = 4_000_000;
 
     /// <summary>
     /// Creates the D3D11 devices ahead of the first capture.
@@ -142,7 +148,7 @@ public static unsafe partial class DxgiDesktopCapturer
             if (_shutdown) return;
             try
             {
-                EnsureTopologyLocked();
+                EnsureTopologyLocked(out _);
                 // Warm only distinct adapters with at least one non-HDR attached output so zero-output
                 // software adapters (Microsoft Basic Render Driver / WARP) and sleeping dGPUs stay untouched.
                 HashSet<AdapterSession> warmed = [];
@@ -181,10 +187,12 @@ public static unsafe partial class DxgiDesktopCapturer
             bool anyTileCopied = false;
             try
             {
-                if (!EnsureTopologyLocked() || _outputs.Count == 0) return null;
+                if (!EnsureTopologyLocked(out bool freshlyEnumerated) || _outputs.Count == 0) return null;
 
                 List<OutputSlot> intersecting = FindIntersectingOutputsLocked(rect);
-                if (!LiveLayoutMatchesLocked(rect, intersecting))
+                if (freshlyEnumerated
+                    ? !GdiMonitorInventoryMatches(rect, intersecting)
+                    : !LiveLayoutMatchesLocked(rect, intersecting))
                 {
                     DisposeAllLocked();
                     return null;
@@ -212,9 +220,9 @@ public static unsafe partial class DxgiDesktopCapturer
                     return null;
                 }
 
-                if (!FrozenLayoutMatchesLocked(rect, intersecting, generation))
+                if (generation != Volatile.Read(ref _generation) || _factory == null || !_factory.IsCurrent)
                 {
-                    cancelRequest = true;
+                    cancelRequest = !FrozenLayoutMatchesLocked(rect, intersecting, generation, allowStaleFactoryGdiFallback: true);
                     DisposeAllLocked();
                     return null;
                 }
@@ -272,11 +280,13 @@ public static unsafe partial class DxgiDesktopCapturer
 
             try
             {
-                if (!EnsureTopologyLocked() || _outputs.Count == 0) return null;
+                if (!EnsureTopologyLocked(out bool freshlyEnumerated) || _outputs.Count == 0) return null;
 
                 List<OutputSlot> intersecting = FindIntersectingOutputsLocked(rect);
                 if (intersecting.Count == 0) return null;
-                if (!LiveLayoutMatchesLocked(rect, intersecting))
+                if (freshlyEnumerated
+                    ? !GdiMonitorInventoryMatches(rect, intersecting)
+                    : !LiveLayoutMatchesLocked(rect, intersecting))
                 {
                     DisposeAllLocked();
                     return null;
@@ -302,9 +312,9 @@ public static unsafe partial class DxgiDesktopCapturer
                     return null;
                 }
 
-                if (!FrozenLayoutMatchesLocked(rect, intersecting, generation))
+                if (generation != Volatile.Read(ref _generation) || _factory == null || !_factory.IsCurrent)
                 {
-                    cancelRequest = true;
+                    cancelRequest = !FrozenLayoutMatchesLocked(rect, intersecting, generation, allowStaleFactoryGdiFallback: true);
                     DisposeAllLocked();
                     return null;
                 }
@@ -508,8 +518,10 @@ public static unsafe partial class DxgiDesktopCapturer
 
         int timeoutMs = ProducerEventTimeoutOverrideMs > 0 ? ProducerEventTimeoutOverrideMs : ProducerEventTimeoutMs;
         long startTicks = Stopwatch.GetTimestamp();
-        long deadlineTicks = startTicks + (long)(timeoutMs * (Stopwatch.Frequency / 1000.0));
-        int spinCount = 0;
+        double ticksPerMs = Stopwatch.Frequency / 1000.0;
+        long deadlineTicks = startTicks + (long)(timeoutMs * ticksPerMs);
+        long spinOnlyDeadlineTicks = startTicks + (long)(0.25 * ticksPerMs);
+        long yieldDeadlineTicks = Math.Min(deadlineTicks, startTicks + (long)(2.0 * ticksPerMs));
 
         while (pending.Count > 0)
         {
@@ -558,17 +570,17 @@ public static unsafe partial class DxgiDesktopCapturer
             }
 
             if (pending.Count == 0) return true;
-            if (Stopwatch.GetTimestamp() >= deadlineTicks) return false;
+            long now = Stopwatch.GetTimestamp();
+            if (now >= deadlineTicks) return false;
 
-            if (spinCount < 32)
+            // GPU CopyResource finishes in 0.2-1.5 ms; avoid dropping into a 15.6 ms OS Sleep(1) tick prematurely.
+            if (now < spinOnlyDeadlineTicks)
             {
                 Thread.SpinWait(64);
-                spinCount++;
             }
-            else if (spinCount < 64)
+            else if (now < yieldDeadlineTicks)
             {
                 Thread.Yield();
-                spinCount++;
             }
             else
             {
@@ -620,11 +632,13 @@ public static unsafe partial class DxgiDesktopCapturer
                 if (tile.IsDisposed) throw new ObjectDisposedException(nameof(DxgiGpuDesktopSnapshot));
             }
 
+            int byteCount = checked(stride * height);
             SKBitmap bitmap = RentPooledBitmap(width, height, out byte[] buffer);
+            List<ID3D11Texture2D>? transientStagings = null;
             try
             {
-                MemoryMarshal.Cast<byte, uint>(buffer).Fill(0xFF000000u);
                 List<ReadbackJob> jobs = new(tiles.Count);
+                long coveredPixels = 0;
 
                 foreach (DxgiGpuOutputTile tile in tiles)
                 {
@@ -646,22 +660,39 @@ public static unsafe partial class DxgiDesktopCapturer
                     if (boxW <= 0 || boxH <= 0) continue;
 
                     ValidateBox(srcBox, tile.ReadbackTexture.Description);
-                    ID3D11Texture2D staging = tile.Adapter.EnsureSubrectStagingTexture(jobs.Count, boxW, boxH);
+                    ID3D11Texture2D staging;
+                    if ((long)boxW * boxH <= MaxCachedSubrectStagingPixels)
+                    {
+                        staging = tile.Adapter.EnsureSubrectStagingTexture(jobs.Count, boxW, boxH);
+                    }
+                    else
+                    {
+                        // Avoid pinning a 30-50 MB full-desktop staging texture permanently in commit for one-off full readbacks.
+                        staging = tile.Adapter.CreateTransientStagingTexture(boxW, boxH);
+                        (transientStagings ??= []).Add(staging);
+                    }
                     Box mappedBox = new(0, 0, 0, boxW, boxH, 1);
                     ValidateBox(mappedBox, staging.Description);
 
                     // Readback exclusively from the private immutable readback texture (never the ANGLE-bound preview texture).
                     tile.Adapter.Context.CopySubresourceRegion(staging, 0, 0, 0, 0, tile.ReadbackTexture, 0, srcBox);
                     Interlocked.Increment(ref _readbackTextureReadCount);
+                    coveredPixels += (long)inter.Width * inter.Height;
 
                     jobs.Add(new ReadbackJob(tile.Adapter.Context, staging, mappedBox,
                         inter.X - captureRect.X, inter.Y - captureRect.Y,
                         inter.Width, inter.Height, tile.Rotation));
                 }
 
+                // Tiles are already verified disjoint inside captureRect; only pre-fill black when dead corners/gaps exist.
+                if (coveredPixels < (long)width * height)
+                {
+                    MemoryMarshal.Cast<byte, uint>(buffer.AsSpan(0, byteCount)).Fill(0xFF000000u);
+                }
+
                 fixed (byte* dstPtr = buffer)
                 {
-                    ExecuteMappedReadbackJobs(jobs, (IntPtr)dstPtr, stride, buffer.Length);
+                    ExecuteMappedReadbackJobs(jobs, (IntPtr)dstPtr, stride, byteCount);
                 }
 
                 bitmap.NotifyPixelsChanged();
@@ -671,6 +702,16 @@ public static unsafe partial class DxgiDesktopCapturer
             {
                 bitmap.Dispose();
                 throw;
+            }
+            finally
+            {
+                if (transientStagings != null)
+                {
+                    foreach (ID3D11Texture2D tex in transientStagings)
+                    {
+                        tex.Dispose();
+                    }
+                }
             }
         }
     }
@@ -914,8 +955,9 @@ public static unsafe partial class DxgiDesktopCapturer
 
     private static void OnProcessExit(object? sender, EventArgs args) => Shutdown();
 
-    private static bool EnsureTopologyLocked()
+    private static bool EnsureTopologyLocked(out bool freshlyEnumerated)
     {
+        freshlyEnumerated = false;
         if (!_listening)
         {
             SystemEvents.SessionSwitch += Invalidate;
@@ -931,6 +973,7 @@ public static unsafe partial class DxgiDesktopCapturer
         }
 
         DisposeAllLocked();
+        freshlyEnumerated = true;
 
         _factory = DXGI.CreateDXGIFactory1<IDXGIFactory1>();
         for (uint ai = 0; ; ai++)
@@ -1245,12 +1288,13 @@ public static unsafe partial class DxgiDesktopCapturer
         int width = captureRect.Width;
         int height = captureRect.Height;
         int stride = checked(width * 4);
+        int byteCount = checked(stride * height);
 
         SKBitmap bitmap = RentPooledBitmap(width, height, out byte[] buffer);
         try
         {
-            MemoryMarshal.Cast<byte, uint>(buffer).Fill(0xFF000000u);
             List<ReadbackJob> jobs = new(slots.Count);
+            long coveredPixels = 0;
 
             foreach (OutputSlot slot in slots)
             {
@@ -1267,15 +1311,22 @@ public static unsafe partial class DxgiDesktopCapturer
                 ValidateBox(srcBox, staging.Description);
                 slot.Adapter.Context!.CopySubresourceRegion(staging, 0, (uint)srcBox.Left, (uint)srcBox.Top,
                     0, slot.LastFrameTexture, 0, srcBox);
+                coveredPixels += (long)inter.Width * inter.Height;
 
                 jobs.Add(new ReadbackJob(slot.Adapter.Context!, staging, srcBox, inter.X - captureRect.X, inter.Y - captureRect.Y,
                     inter.Width, inter.Height, slot.Rotation));
             }
 
+            // Slots are already verified disjoint inside captureRect; only pre-fill black when dead corners/gaps exist.
+            if (coveredPixels < (long)width * height)
+            {
+                MemoryMarshal.Cast<byte, uint>(buffer.AsSpan(0, byteCount)).Fill(0xFF000000u);
+            }
+
             fixed (byte* dstPtr = buffer)
             {
                 IntPtr dstBaseInt = (IntPtr)dstPtr;
-                ExecuteMappedReadbackJobs(jobs, dstBaseInt, stride, buffer.Length);
+                ExecuteMappedReadbackJobs(jobs, dstBaseInt, stride, byteCount);
             }
 
             bitmap.NotifyPixelsChanged();
@@ -1339,25 +1390,14 @@ public static unsafe partial class DxgiDesktopCapturer
                 ValidateMapping(job, mapped, dstBaseInt, dstStride, dstLength);
             }
 
-            // Copy + rotate + set alpha=255 across all monitors and bands in parallel!
-            if (mappedList.Count == 1)
+            // Copy + rotate + set alpha=255 across all monitors sequentially per tile (each tile runs flat work-stealing bands, avoiding nested Parallel.For).
+            for (int i = 0; i < mappedList.Count; i++)
             {
-                var (job, mapped) = mappedList[0];
+                var (job, mapped) = mappedList[i];
                 CopyRotatedSubrect(
                     (byte*)mapped.DataPointer, (int)mapped.RowPitch,
                     job.SrcBox.Left, job.SrcBox.Top, job.SrcBox.Right - job.SrcBox.Left, job.SrcBox.Bottom - job.SrcBox.Top,
                     (byte*)dstBaseInt, dstStride, job.DstX, job.DstY, job.Rotation, parallel: true);
-            }
-            else
-            {
-                Parallel.For(0, mappedList.Count, i =>
-                {
-                    var (job, mapped) = mappedList[i];
-                    CopyRotatedSubrect(
-                        (byte*)mapped.DataPointer, (int)mapped.RowPitch,
-                        job.SrcBox.Left, job.SrcBox.Top, job.SrcBox.Right - job.SrcBox.Left, job.SrcBox.Bottom - job.SrcBox.Top,
-                        (byte*)dstBaseInt, dstStride, job.DstX, job.DstY, job.Rotation, parallel: true);
-                });
             }
         }
         finally
@@ -1389,10 +1429,66 @@ public static unsafe partial class DxgiDesktopCapturer
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void DispatchWorkStealing(int itemCount, Action<int> body)
+    {
+        if (itemCount <= 1)
+        {
+            if (itemCount == 1) body(0);
+            return;
+        }
+
+        int workers = Math.Min(itemCount, Environment.ProcessorCount);
+        int next = -1, pending = itemCount;
+        Exception? failure = null;
+        object completion = new();
+
+        void Work()
+        {
+            int idx;
+            while ((idx = Interlocked.Increment(ref next)) < itemCount)
+            {
+                try
+                {
+                    body(idx);
+                }
+                catch (Exception ex)
+                {
+                    Interlocked.CompareExchange(ref failure, ex, null);
+                }
+
+                if (Interlocked.Decrement(ref pending) == 0)
+                {
+                    lock (completion) Monitor.Pulse(completion);
+                }
+            }
+        }
+
+        Action work = Work;
+        try
+        {
+            for (int i = 1; i < workers; i++)
+            {
+                ThreadPool.UnsafeQueueUserWorkItem(static state => state(), work, preferLocal: false);
+            }
+        }
+        finally
+        {
+            Work();
+            lock (completion)
+            {
+                while (Volatile.Read(ref pending) != 0) Monitor.Wait(completion);
+            }
+        }
+
+        if (failure != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
+    }
+
     /// <summary>
     /// Copies a sub-rectangle from a mapped BGRA texture into the destination virtual desktop buffer, applying
     /// clockwise DXGI ModeRotation and forcing every pixel's alpha byte to 255 in a single pass.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void CopyRotatedSubrect(byte* srcBase, int srcPitch, int srcX0, int srcY0, int srcW, int srcH,
         byte* dstBase, int dstStride, int dstX0, int dstY0, ModeRotation rotation, bool parallel)
     {
@@ -1400,18 +1496,42 @@ public static unsafe partial class DxgiDesktopCapturer
 
         IntPtr srcBaseInt = (IntPtr)srcBase;
         IntPtr dstBaseInt = (IntPtr)dstBase;
-        bool useParallel = parallel && (long)srcW * srcH >= 250_000;
+        bool useParallel = parallel && (long)srcW * srcH >= 200_000;
 
         if (rotation is ModeRotation.Identity or ModeRotation.Unspecified)
         {
-            int bands = useParallel ? Math.Min(8, Math.Max(1, srcH / 64)) : 1;
+            int bands = useParallel ? Math.Min(Environment.ProcessorCount, Math.Max(1, srcH / 48)) : 1;
             void CopyBand(int y0, int y1)
             {
                 byte* sb = (byte*)srcBaseInt;
                 byte* db = (byte*)dstBaseInt;
+
+                if (Avx2.IsSupported)
+                {
+                    Vector256<uint> alpha256 = Vector256.Create(0xFF000000u);
+                    for (int y = y0; y < y1; y++)
+                    {
+                        uint* s = (uint*)(sb + (long)(srcY0 + y) * srcPitch) + srcX0;
+                        uint* d = (uint*)(db + (long)(dstY0 + y) * dstStride) + dstX0;
+                        int x = 0;
+                        for (; x <= srcW - 32; x += 32)
+                        {
+                            Avx.Store(d + x, Avx2.Or(Avx.LoadVector256(s + x), alpha256));
+                            Avx.Store(d + x + 8, Avx2.Or(Avx.LoadVector256(s + x + 8), alpha256));
+                            Avx.Store(d + x + 16, Avx2.Or(Avx.LoadVector256(s + x + 16), alpha256));
+                            Avx.Store(d + x + 24, Avx2.Or(Avx.LoadVector256(s + x + 24), alpha256));
+                        }
+                        for (; x <= srcW - 8; x += 8)
+                        {
+                            Avx.Store(d + x, Avx2.Or(Avx.LoadVector256(s + x), alpha256));
+                        }
+                        for (; x < srcW; x++) d[x] = s[x] | 0xFF000000u;
+                    }
+                    return;
+                }
+
                 Vector<uint> alpha = new(0xFF000000u);
                 int vecLen = Vector<uint>.Count;
-
                 for (int y = y0; y < y1; y++)
                 {
                     uint* s = (uint*)(sb + (long)(srcY0 + y) * srcPitch) + srcX0;
@@ -1427,13 +1547,13 @@ public static unsafe partial class DxgiDesktopCapturer
             }
 
             if (bands <= 1) CopyBand(0, srcH);
-            else Parallel.For(0, bands, b => CopyBand(srcH * b / bands, srcH * (b + 1) / bands));
+            else DispatchWorkStealing(bands, b => CopyBand((int)((long)srcH * b / bands), (int)((long)srcH * (b + 1) / bands)));
             return;
         }
 
         if (rotation == ModeRotation.Rotate180)
         {
-            int bands = useParallel ? Math.Min(8, Math.Max(1, srcH / 64)) : 1;
+            int bands = useParallel ? Math.Min(Environment.ProcessorCount, Math.Max(1, srcH / 48)) : 1;
             void CopyBand180(int y0, int y1)
             {
                 byte* sb = (byte*)srcBaseInt;
@@ -1450,7 +1570,7 @@ public static unsafe partial class DxgiDesktopCapturer
             }
 
             if (bands <= 1) CopyBand180(0, srcH);
-            else Parallel.For(0, bands, b => CopyBand180(srcH * b / bands, srcH * (b + 1) / bands));
+            else DispatchWorkStealing(bands, b => CopyBand180((int)((long)srcH * b / bands), (int)((long)srcH * (b + 1) / bands)));
             return;
         }
 
@@ -1501,7 +1621,7 @@ public static unsafe partial class DxgiDesktopCapturer
         }
         else
         {
-            Parallel.For(0, tileRows, CopyTileRow);
+            DispatchWorkStealing(tileRows, CopyTileRow);
         }
     }
 
@@ -1510,13 +1630,28 @@ public static unsafe partial class DxgiDesktopCapturer
         int stride = checked(width * 4);
         int byteCount = checked(stride * height);
         int epoch;
+        long maxReuseBytes = byteCount + (byteCount >> 2); // best-fit reuse within 1.25x avoids POH churn across varying crops
 
         lock (PoolLock)
         {
             epoch = _poolEpoch;
-            if (_bufferPools.TryGetValue(byteCount, out Stack<byte[]>? stack) && stack.Count > 0)
+            int bestIndex = -1;
+            int bestLength = int.MaxValue;
+            for (int i = 0; i < _bufferPool.Count; i++)
             {
-                buffer = stack.Pop();
+                int len = _bufferPool[i].Length;
+                if (len >= byteCount && len <= maxReuseBytes && len < bestLength)
+                {
+                    bestLength = len;
+                    bestIndex = i;
+                }
+            }
+
+            if (bestIndex >= 0)
+            {
+                buffer = _bufferPool[bestIndex];
+                _bufferPool.RemoveAt(bestIndex);
+                _totalPooledBytes -= buffer.Length;
             }
             else
             {
@@ -1534,7 +1669,7 @@ public static unsafe partial class DxgiDesktopCapturer
         {
             if (Interlocked.Exchange(ref released, 1) == 0)
             {
-                ReturnPooledBuffer(capturedBuffer, byteCount, epoch);
+                ReturnPooledBuffer(capturedBuffer, epoch);
             }
         }
 
@@ -1555,21 +1690,18 @@ public static unsafe partial class DxgiDesktopCapturer
         }
     }
 
-    private static void ReturnPooledBuffer(byte[] buffer, int byteCount, int epoch)
+    private static void ReturnPooledBuffer(byte[] buffer, int epoch)
     {
         lock (PoolLock)
         {
             if (epoch != _poolEpoch) return;
-            if (!_bufferPools.TryGetValue(byteCount, out Stack<byte[]>? stack))
+            if (buffer.Length > MaxTotalPooledBytes) return;
+            if (_bufferPool.Count >= MaxPooledBuffers || _totalPooledBytes + buffer.Length > MaxTotalPooledBytes)
             {
-                if (_bufferPools.Count >= 2) return;
-                stack = new Stack<byte[]>(MaxBuffersPerSize);
-                _bufferPools[byteCount] = stack;
+                return;
             }
-            if (stack.Count < MaxBuffersPerSize)
-            {
-                stack.Push(buffer);
-            }
+            _bufferPool.Add(buffer);
+            _totalPooledBytes += buffer.Length;
         }
     }
 
@@ -1578,7 +1710,8 @@ public static unsafe partial class DxgiDesktopCapturer
         lock (PoolLock)
         {
             _poolEpoch++;
-            _bufferPools.Clear();
+            _bufferPool.Clear();
+            _totalPooledBytes = 0;
         }
     }
 
@@ -1681,6 +1814,29 @@ public static unsafe partial class DxgiDesktopCapturer
         public ID3D11Query EnsureEventQuery()
         {
             return _eventQuery ??= Device!.CreateQuery(new QueryDescription(QueryType.Event));
+        }
+
+        public ID3D11Texture2D CreateTransientStagingTexture(int width, int height)
+        {
+            if (width <= 0 || height <= 0)
+            {
+                throw new ArgumentOutOfRangeException(width <= 0 ? nameof(width) : nameof(height),
+                    "Staging texture dimensions must be positive.");
+            }
+
+            return Device!.CreateTexture2D(new Texture2DDescription
+            {
+                Width = checked((uint)width),
+                Height = checked((uint)height),
+                MipLevels = 1,
+                ArraySize = 1,
+                Format = Format.B8G8R8A8_UNorm,
+                SampleDescription = new SampleDescription(1, 0),
+                Usage = ResourceUsage.Staging,
+                BindFlags = BindFlags.None,
+                CPUAccessFlags = CpuAccessFlags.Read,
+                MiscFlags = ResourceOptionFlags.None
+            });
         }
 
         public ID3D11Texture2D EnsureSubrectStagingTexture(int slotIndex, int width, int height)

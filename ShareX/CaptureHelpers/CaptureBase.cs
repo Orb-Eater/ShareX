@@ -161,19 +161,28 @@ namespace ShareX
 
         protected TaskMetadata CreateMetadata()
         {
-            return CreateMetadata(Rectangle.Empty, null);
+            return CreateMetadata(NativeMethods.GetForegroundWindow(), Rectangle.Empty, null);
+        }
+
+        protected TaskMetadata CreateMetadata(IntPtr handle)
+        {
+            return CreateMetadata(handle, Rectangle.Empty, null);
         }
 
         protected TaskMetadata CreateMetadata(Rectangle insideRect)
         {
-            return CreateMetadata(insideRect, "explorer");
+            return CreateMetadata(NativeMethods.GetForegroundWindow(), insideRect, "explorer");
         }
 
         protected TaskMetadata CreateMetadata(Rectangle insideRect, string ignoreProcess)
         {
+            return CreateMetadata(NativeMethods.GetForegroundWindow(), insideRect, ignoreProcess);
+        }
+
+        protected TaskMetadata CreateMetadata(IntPtr handle, Rectangle insideRect, string ignoreProcess)
+        {
             TaskMetadata metadata = new TaskMetadata();
 
-            IntPtr handle = NativeMethods.GetForegroundWindow();
             WindowInfo windowInfo = new WindowInfo(handle);
 
             if ((ignoreProcess == null || !windowInfo.ProcessName.Equals(ignoreProcess, StringComparison.OrdinalIgnoreCase)) &&

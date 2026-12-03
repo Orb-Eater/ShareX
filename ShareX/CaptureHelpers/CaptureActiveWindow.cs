@@ -23,21 +23,25 @@
 
 #endregion License Information (GPL v3)
 
+using ShareX.HelpersLib;
+using System;
+
 namespace ShareX
 {
     public class CaptureActiveWindow : CaptureBase
     {
         protected override TaskMetadata Execute(TaskSettings taskSettings)
         {
-            TaskMetadata metadata = CreateMetadata();
+            IntPtr handle = NativeMethods.GetForegroundWindow();
+            TaskMetadata metadata = CreateMetadata(handle);
 
             if (taskSettings.CaptureSettings.CaptureTransparent && !taskSettings.CaptureSettings.CaptureClientArea)
             {
-                metadata.Image = TaskHelpers.GetScreenshot(taskSettings).CaptureActiveWindowTransparent();
+                metadata.Image = TaskHelpers.GetScreenshot(taskSettings).CaptureWindowTransparent(handle);
             }
             else
             {
-                metadata.Image = TaskHelpers.GetScreenshot(taskSettings).CaptureActiveWindow();
+                metadata.Image = TaskHelpers.GetScreenshot(taskSettings).CaptureWindow(handle);
             }
 
             return metadata;
