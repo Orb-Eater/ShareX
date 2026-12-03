@@ -68,7 +68,8 @@ internal static class IdleMemoryCoordinator
     /// after one are ~14 ms slower (M8 AB/BA with a forced tidy: 41.8 -> 55.6 ms; the GC restarts from small budgets, so
     /// an extra full collection lands during those captures).
     /// </summary>
-    internal const long DefaultTidyAllocationThresholdBytes = 64L * 1024 * 1024;
+    internal const long DefaultTidyAllocationThresholdBytes = 16L * 1024 * 1024;
+    private const int IdleRecheckMilliseconds = 5 * 60 * 1000;
 
     private const int JanitorOffscreenMinCoord = -32000;
     private const int JanitorOffscreenMaxCoord = 32000;
@@ -87,7 +88,9 @@ internal static class IdleMemoryCoordinator
     private static bool _initialized;
     private static CancellationTokenSource? _delayCts;
     private static CancellationTokenSource? _tidyRetryCts;
+    private static CancellationTokenSource? _driftCts;
     private static Window? _activeJanitorWindow;
+    private static MemoryRange[]? _pagedOut;
 
     private static bool _tidyDeferred;
     private static bool _tidyDeferredByMouseHook;
@@ -142,20 +145,36 @@ internal static class IdleMemoryCoordinator
         LowLevelMouseHooks.AllRemoved += OnMouseHooksCleared;
     }
 
+    /// <summary>
+    /// Prefetches any previously unlocked private pages back into working set in bulk on a worker thread so
+    /// hotkeys, captures, and long-idle wakes never stall on one-page-at-a-time soft faults.
+    /// </summary>
+    internal static void Wake()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        MemoryRange[]? ranges = Interlocked.Exchange(ref _pagedOut, null);
+        if (ranges != null) Prefetch(ranges);
+    }
+
     internal static void NotifyActivity()
     {
+        Wake();
         CancellationTokenSource? previous;
         CancellationTokenSource? previousRetry;
+        CancellationTokenSource? previousDrift;
         lock (Sync)
         {
             Interlocked.Increment(ref _ticket);
             previous = _delayCts;
             _delayCts = null;
             previousRetry = ClearDeferredTidyLocked();
+            previousDrift = _driftCts;
+            _driftCts = null;
         }
 
         CancelQuietly(previous);
         CancelQuietly(previousRetry);
+        CancelQuietly(previousDrift);
     }
 
     internal static void Schedule()
@@ -168,6 +187,7 @@ internal static class IdleMemoryCoordinator
         CancellationTokenSource cts = new();
         CancellationTokenSource? previous;
         CancellationTokenSource? previousRetry;
+        CancellationTokenSource? previousDrift;
         long ticket;
         lock (Sync)
         {
@@ -181,10 +201,13 @@ internal static class IdleMemoryCoordinator
             previous = _delayCts;
             _delayCts = cts;
             previousRetry = ClearDeferredTidyLocked();
+            previousDrift = _driftCts;
+            _driftCts = null;
         }
 
         CancelQuietly(previous);
         CancelQuietly(previousRetry);
+        CancelQuietly(previousDrift);
         _ = RunWhenQuietAsync(ticket, cts, Math.Max(0, QuietDelayMilliseconds));
     }
 
@@ -192,6 +215,7 @@ internal static class IdleMemoryCoordinator
     {
         CancellationTokenSource? previous;
         CancellationTokenSource? previousRetry;
+        CancellationTokenSource? previousDrift;
         lock (Sync)
         {
             Volatile.Write(ref _shutdown, 1);
@@ -199,10 +223,14 @@ internal static class IdleMemoryCoordinator
             previous = _delayCts;
             _delayCts = null;
             previousRetry = ClearDeferredTidyLocked();
+            previousDrift = _driftCts;
+            _driftCts = null;
         }
 
         CancelQuietly(previous);
         CancelQuietly(previousRetry);
+        CancelQuietly(previousDrift);
+        Interlocked.Exchange(ref _pagedOut, null);
 
         if (Dispatcher.UIThread.CheckAccess())
         {
@@ -218,6 +246,7 @@ internal static class IdleMemoryCoordinator
     {
         CancellationTokenSource? previous;
         CancellationTokenSource? previousRetry;
+        CancellationTokenSource? previousDrift;
         lock (Sync)
         {
             Volatile.Write(ref _shutdown, 0);
@@ -225,10 +254,14 @@ internal static class IdleMemoryCoordinator
             previous = _delayCts;
             _delayCts = null;
             previousRetry = ClearDeferredTidyLocked();
+            previousDrift = _driftCts;
+            _driftCts = null;
         }
 
         CancelQuietly(previous);
         CancelQuietly(previousRetry);
+        CancelQuietly(previousDrift);
+        Interlocked.Exchange(ref _pagedOut, null);
         Volatile.Write(ref _releaseCompletedCount, 0);
         Volatile.Write(ref _releaseSkippedCount, 0);
         Volatile.Write(ref _heapTidyCount, 0);
@@ -348,6 +381,14 @@ internal static class IdleMemoryCoordinator
                 return;
             }
 
+            // Shrink any parked reusable overlay swapchain from full desktop size down to 1x1 off-screen first.
+            await RegionCaptureIntegration.TrimParkedWindowForIdleAsync();
+            if (!CanReleaseOnUi(ticket, token))
+            {
+                Interlocked.Increment(ref _releaseSkippedCount);
+                return;
+            }
+
             // Flush Skia and trim ANGLE's D3D11 device via a nonactivating offscreen 1x1 janitor frame when
             // placement strictly outside all displays is verified.
             await RenderJanitorTrimFrameAsync(ticket, token);
@@ -425,6 +466,20 @@ internal static class IdleMemoryCoordinator
 
                 await Task.Run(() =>
                     GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true));
+            }
+
+            // Unlock resident non-shareable private pages into Windows standby/compressed RAM while leaving
+            // R2R shared DLL mappings resident, so idle PrivateWS drops below 9 MB and Wake() prefetches in bulk.
+            if (OperatingSystem.IsWindows() &&
+                !deferTidy &&
+                CanReleaseOnUi(ticket, token) &&
+                !AnyWindowActive() &&
+                !ShareX.Tools.MouseHighlighterManager.IsManuallyActive &&
+                !TryGetTidyWaitReason(out _, out _))
+            {
+                Volatile.Write(ref _pagedOut, PagePrivateDataOut());
+                int gen0AtTrim = GC.CollectionCount(0);
+                StartIdleDriftMonitor(ticket, gen0AtTrim);
             }
 
             Interlocked.Increment(ref _releaseCompletedCount);
@@ -964,6 +1019,14 @@ internal static class IdleMemoryCoordinator
         // compacting collection freed the heap but kept the room committed (probe: heap 1049 -> 363 MB, committed
         // stayed at 1010 MB), so the process's memory did not go down.
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+        if (!LowLevelMouseHooks.AnyInstalled)
+        {
+            GC.WaitForPendingFinalizers();
+            if (!LowLevelMouseHooks.AnyInstalled)
+            {
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+            }
+        }
         NoteFullCollection(GC.CollectionCount(GC.MaxGeneration));
         Interlocked.Increment(ref _heapTidyCount);
 
@@ -1315,6 +1378,235 @@ internal static class IdleMemoryCoordinator
         public NativeRect rcWork;
         public uint dwFlags;
     }
+
+    private static bool AnyWindowActive()
+    {
+        if (Application.Current?.ApplicationLifetime is not IClassicDesktopStyleApplicationLifetime desktop)
+        {
+            return false;
+        }
+
+        foreach (Window window in desktop.Windows)
+        {
+            if (window.IsActive) return true;
+        }
+
+        return false;
+    }
+
+    private static void StartIdleDriftMonitor(long ticket, int collectionsAtTrim)
+    {
+        CancellationTokenSource driftCts = new();
+        CancellationTokenSource? previous;
+        lock (Sync)
+        {
+            if (Volatile.Read(ref _shutdown) != 0 || ApplicationLifecycle.IsClosing || ticket != Volatile.Read(ref _ticket))
+            {
+                driftCts.Dispose();
+                return;
+            }
+            previous = _driftCts;
+            _driftCts = driftCts;
+        }
+
+        CancelQuietly(previous);
+        _ = MonitorIdleDriftAsync(ticket, collectionsAtTrim, driftCts);
+    }
+
+    private static async Task MonitorIdleDriftAsync(long ticket, int collectionsAtTrim, CancellationTokenSource cts)
+    {
+        CancellationToken token = cts.Token;
+        int collections = collectionsAtTrim;
+        try
+        {
+            while (Volatile.Read(ref _pagedOut) != null &&
+                   !token.IsCancellationRequested &&
+                   Volatile.Read(ref _shutdown) == 0 &&
+                   !ApplicationLifecycle.IsClosing &&
+                   ticket == Volatile.Read(ref _ticket))
+            {
+                await Task.Delay(IdleRecheckMilliseconds, token).ConfigureAwait(false);
+                if (token.IsCancellationRequested ||
+                    Volatile.Read(ref _shutdown) != 0 ||
+                    ApplicationLifecycle.IsClosing ||
+                    ticket != Volatile.Read(ref _ticket) ||
+                    Volatile.Read(ref _pagedOut) == null)
+                {
+                    return;
+                }
+
+                int currentGen0 = GC.CollectionCount(0);
+                if (currentGen0 == collections) continue;
+
+                await Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    if (!CanReleaseOnUi(ticket, token) || AnyWindowActive() ||
+                        ShareX.Tools.MouseHighlighterManager.IsManuallyActive ||
+                        TryGetTidyWaitReason(out _, out _))
+                    {
+                        return;
+                    }
+
+                    PageOutAgain();
+                    collections = GC.CollectionCount(0);
+                });
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            DebugHelper.WriteException(ex, "Idle memory drift check failed.");
+        }
+        finally
+        {
+            lock (Sync)
+            {
+                if (ReferenceEquals(_driftCts, cts))
+                {
+                    _driftCts = null;
+                }
+            }
+            cts.Dispose();
+        }
+    }
+
+    private static void PageOutAgain()
+    {
+        Dispatcher.UIThread.VerifyAccess();
+        MemoryRange[]? earlier = Volatile.Read(ref _pagedOut);
+        if (earlier == null) return;
+        MemoryRange[] again = PagePrivateDataOut();
+        if (again.Length == 0) return;
+        if (Interlocked.CompareExchange(ref _pagedOut, UnionRanges(earlier, again), earlier) != earlier)
+        {
+            Prefetch(again);
+        }
+    }
+
+    private static MemoryRange[] UnionRanges(MemoryRange[] a, MemoryRange[] b)
+    {
+        MemoryRange[] all = [.. a, .. b];
+        Array.Sort(all, static (x, y) => ((long)x.VirtualAddress).CompareTo((long)y.VirtualAddress));
+        List<MemoryRange> joined = new(all.Length);
+        foreach (MemoryRange range in all)
+        {
+            long start = (long)range.VirtualAddress;
+            long end = start + (long)range.NumberOfBytes;
+            if (joined.Count > 0 && start < (long)joined[^1].VirtualAddress + (long)joined[^1].NumberOfBytes)
+            {
+                long lastStart = (long)joined[^1].VirtualAddress;
+                long lastEnd = Math.Max(lastStart + (long)joined[^1].NumberOfBytes, end);
+                joined[^1] = new MemoryRange { VirtualAddress = (IntPtr)lastStart, NumberOfBytes = (IntPtr)(lastEnd - lastStart) };
+            }
+            else
+            {
+                joined.Add(range);
+            }
+        }
+        return joined.ToArray();
+    }
+
+    private static void Prefetch(MemoryRange[] ranges)
+    {
+        if (ranges.Length == 0) return;
+        ThreadPool.UnsafeQueueUserWorkItem(
+            static r => PrefetchVirtualMemory(GetCurrentProcess(), (UIntPtr)r.Length, r, 0),
+            ranges,
+            preferLocal: false);
+    }
+
+    private static MemoryRange[] PagePrivateDataOut()
+    {
+        const long pageSize = 4096;
+        const ulong resident = 1;
+        const ulong leaveAlone = (1UL << 15) | (1UL << 22) | (1UL << 23); // shareable, locked, large page
+        const uint memCommit = 0x1000;
+        const uint pageUnreadable = 0x01 | 0x100; // PAGE_NOACCESS | PAGE_GUARD
+
+        List<MemoryRange> ranges = [];
+        int infoSize = Marshal.SizeOf<MemoryBasicInformation>();
+        int pageInfoSize = Marshal.SizeOf<WorkingSetPage>();
+        IntPtr process = GetCurrentProcess();
+        WorkingSetPage[] pages = new WorkingSetPage[4096];
+
+        for (long address = 0; VirtualQuery((IntPtr)address, out MemoryBasicInformation region, (IntPtr)infoSize) != IntPtr.Zero;)
+        {
+            if (region.State == memCommit && (region.Protect & pageUnreadable) == 0)
+            {
+                long end = (long)region.BaseAddress + (long)region.RegionSize;
+                for (long batch = (long)region.BaseAddress; batch < end; batch += pages.Length * pageSize)
+                {
+                    int count = (int)Math.Min(pages.Length, (end - batch) / pageSize);
+                    for (int i = 0; i < count; i++) pages[i] = new WorkingSetPage { VirtualAddress = (IntPtr)(batch + i * pageSize) };
+                    if (!QueryWorkingSetEx(process, pages, count * pageInfoSize)) continue;
+
+                    long runStart = 0;
+                    for (int i = 0; i <= count; i++)
+                    {
+                        bool counted = i < count && (pages[i].Attributes & resident) != 0 && (pages[i].Attributes & leaveAlone) == 0;
+                        long page = batch + i * pageSize;
+                        if (counted && runStart == 0)
+                        {
+                            runStart = page;
+                        }
+                        else if (!counted && runStart != 0)
+                        {
+                            VirtualUnlock((IntPtr)runStart, (IntPtr)(page - runStart));
+                            ranges.Add(new MemoryRange { VirtualAddress = (IntPtr)runStart, NumberOfBytes = (IntPtr)(page - runStart) });
+                            runStart = 0;
+                        }
+                    }
+                }
+            }
+
+            long next = (long)region.BaseAddress + (long)region.RegionSize;
+            if (next <= address) break;
+            address = next;
+        }
+
+        return ranges.ToArray();
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MemoryBasicInformation
+    {
+        public IntPtr BaseAddress, AllocationBase;
+        public uint AllocationProtect;
+        public ushort PartitionId;
+        public IntPtr RegionSize;
+        public uint State, Protect, Type;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WorkingSetPage
+    {
+        public IntPtr VirtualAddress;
+        public ulong Attributes;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MemoryRange
+    {
+        public IntPtr VirtualAddress;
+        public IntPtr NumberOfBytes;
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr VirtualQuery(IntPtr address, out MemoryBasicInformation buffer, IntPtr length);
+
+    [DllImport("kernel32.dll", EntryPoint = "K32QueryWorkingSetEx")]
+    private static extern bool QueryWorkingSetEx(IntPtr process, [In, Out] WorkingSetPage[] pages, int length);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool VirtualUnlock(IntPtr address, IntPtr size);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool PrefetchVirtualMemory(IntPtr process, UIntPtr count, MemoryRange[] ranges, uint flags);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
 
     [DllImport("shell32.dll")]
     private static extern int SHQueryUserNotificationState(out int pquns);
