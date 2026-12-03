@@ -86,7 +86,7 @@ namespace ShareX.ScreenCaptureLib
                         isTaskbarHide = NativeMethods.SetTaskbarVisibilityIfIntersect(false, rect);
                     }
 
-                    return CaptureRectangle(rect, allowDxgi: false);
+                    return CaptureRectangle(rect, allowDxgi: !isTaskbarHide);
                 }
                 finally
                 {
