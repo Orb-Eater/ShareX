@@ -1116,6 +1116,10 @@ namespace ShareX.ImageEditor.Presentation.Views
             _workspaceDisposed = true;
             _pendingAutoCopyImageVersion++;
             _cancelPendingImageInsertion?.Invoke();
+            _pendingAutoExpandAnnotations.Clear();
+            ReleaseCanvasHold();
+            _inputController.DismissActiveCreationTextEditor();
+            _selectionController.DismissActiveTextEditors();
             DetachParentWindow();
             DetachViewModel();
             UnhookAnnotationToolbarEvents();
