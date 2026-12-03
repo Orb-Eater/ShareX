@@ -61,6 +61,18 @@ namespace ShareX.ImageEditor.Integration
 
         public static void Initialize()
         {
+            if (Dispatcher.UIThread.CheckAccess())
+            {
+                InitializeOnUiThread();
+            }
+            else
+            {
+                Dispatcher.UIThread.Invoke(InitializeOnUiThread);
+            }
+        }
+
+        private static void InitializeOnUiThread()
+        {
             Avalonia.Application application = Avalonia.Application.Current ??
                 throw new InvalidOperationException("Avalonia must be initialized before the image editor integration.");
 
@@ -98,12 +110,11 @@ namespace ShareX.ImageEditor.Integration
         private static SKBitmap? ShowEditorDialogCore(SKBitmap? imageBitmap, ImageEditorOptions options, ImageEditorCallbacks? events,
             bool taskMode, string? imageFilePath, bool openBackgroundPanel)
         {
-            Initialize();
-
             TaskCompletionSource<SKBitmap?> tcs = new TaskCompletionSource<SKBitmap?>();
 
             Dispatcher.UIThread.Post(() =>
             {
+                InitializeOnUiThread();
                 EditorWindow window = new EditorWindow(options);
 
                 if (imageBitmap != null)

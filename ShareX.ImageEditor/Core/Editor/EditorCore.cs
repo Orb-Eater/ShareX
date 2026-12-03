@@ -248,6 +248,13 @@ public class EditorCore : IDisposable
     /// </summary>
     public void ClearForReuse()
     {
+        foreach (Annotation annotation in _annotations)
+        {
+            if (annotation is IDisposable disposable)
+            {
+                disposable.Dispose();
+            }
+        }
         _liveExpandOriginal?.Dispose();
         _liveExpandOriginal = null;
         SourceImage?.Dispose();

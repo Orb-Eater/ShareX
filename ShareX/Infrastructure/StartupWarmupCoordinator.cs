@@ -130,12 +130,15 @@ internal static class StartupWarmupCoordinator
 
             await ExecuteWarmupAsync(token).ConfigureAwait(false);
 
-            // Reclaim one-time startup/prewarm temporary heaps once off-UI so idle commit stays compact.
-            if (!ShouldSkipOffUi(token) && !LowLevelMouseHooks.AnyInstalled)
+            // Reclaim one-time startup/prewarm temporary heaps once off the UI thread so idle commit stays compact.
+            await Task.Run(() =>
             {
-                System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
-                GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-            }
+                if (!ShouldSkipOffUi(token) && !IdleMemoryCoordinator.IsBusyForStartupTidy())
+                {
+                    System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+                    GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                }
+            }, CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception e)
         {

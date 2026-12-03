@@ -179,7 +179,13 @@ namespace ShareX.ImageEditor.Presentation.Views
 
             if (_editorCore.Annotations.Count == 0 &&
                 (DataContext is not MainViewModel vmFast ||
-                 (vmFast.SmartPaddingThickness == default && vmFast.CanvasPadding == default)))
+                 (!vmFast.AreBackgroundEffectsActive &&
+                  vmFast.SmartPaddingThickness == default &&
+                  vmFast.CanvasPadding == default &&
+                  vmFast.CanvasCornerRadius <= 0 &&
+                  vmFast.CanvasShadow == default &&
+                  (_editorCore.SourceImage.AlphaType == SkiaSharp.SKAlphaType.Opaque ||
+                   ReferenceEquals(vmFast.EffectiveCanvasBackground, Avalonia.Media.Brushes.Transparent)))))
             {
                 return CloneBitmapClean(_editorCore.SourceImage);
             }
