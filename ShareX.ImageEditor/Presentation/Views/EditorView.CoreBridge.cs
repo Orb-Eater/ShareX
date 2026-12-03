@@ -129,6 +129,13 @@ namespace ShareX.ImageEditor.Presentation.Views
             EnsureWorkspaceReadyForEdit();
             if (_editorCore.SourceImage == null) return null;
 
+            if (_editorCore.Annotations.Count == 0 &&
+                (DataContext is not MainViewModel vmFast ||
+                 (vmFast.SmartPaddingThickness == default && vmFast.CanvasPadding == default)))
+            {
+                return _editorCore.SourceImage.Copy();
+            }
+
             var previewFrame = this.FindControl<Border>("PreviewFrame");
             var canvasContainer = this.FindControl<Grid>("CanvasContainer");
             var overlayCanvas = this.FindControl<Canvas>("OverlayCanvas");

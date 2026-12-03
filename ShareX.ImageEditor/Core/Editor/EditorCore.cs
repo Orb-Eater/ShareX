@@ -244,6 +244,19 @@ public class EditorCore : IDisposable
     }
 
     /// <summary>
+    /// Releases the current image, history, and annotations so a reusable fullscreen capture host can park cleanly.
+    /// </summary>
+    public void ClearForReuse()
+    {
+        _liveExpandOriginal?.Dispose();
+        _liveExpandOriginal = null;
+        SourceImage?.Dispose();
+        SourceImage = null;
+        CanvasSize = new SKSize(1, 1);
+        ClearAll(resetHistory: true);
+    }
+
+    /// <summary>
     /// Applies an image mutation and records it in the unified core history stack.
     /// </summary>
     /// <param name="operation">Operation that takes current source image and returns the mutated image.</param>

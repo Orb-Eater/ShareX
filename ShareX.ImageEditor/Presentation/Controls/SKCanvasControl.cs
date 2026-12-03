@@ -153,6 +153,42 @@ public class SKCanvasControl : Control, IDisposable
     }
 
     /// <summary>
+    /// Immediately clears and disposes CPU direct/bitmap sources without the 1-second compositor delay.
+    /// Only call once the host window is already hidden so no frame can draw the cleared sources.
+    /// Does not dispose any detached <see cref="IDirectSurfaceSource"/> (the caller owns its EGL teardown).
+    /// </summary>
+    public void ClearSourceImmediate()
+    {
+        DirectSource? oldDirect;
+        WriteableBitmap? oldBitmap;
+        PendingSurfaceRetirement[]? pending = null;
+
+        lock (_lock)
+        {
+            oldDirect = _direct;
+            _direct = null;
+            _directSurface = null;
+            oldBitmap = _bitmap;
+            _bitmap = null;
+            if (_pendingSurfaceRetirements.Count > 0)
+            {
+                pending = _pendingSurfaceRetirements.ToArray();
+                _pendingSurfaceRetirements.Clear();
+            }
+        }
+
+        oldDirect?.Dispose();
+        oldBitmap?.Dispose();
+        if (pending != null)
+        {
+            foreach (PendingSurfaceRetirement item in pending)
+            {
+                item.Completed.TrySetResult(true);
+            }
+        }
+    }
+
+    /// <summary>
     /// Initializes or resizes the backing store.
     /// </summary>
     public void Initialize(int width, int height)
