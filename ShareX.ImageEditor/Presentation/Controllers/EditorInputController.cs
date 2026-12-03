@@ -1854,7 +1854,10 @@ public class EditorInputController
         {
             if (dismissed) return;
             dismissed = true;
-            _activeCreationTextEditorDismissers.Remove(dismissSelf);
+            if (dismissSelf != null)
+            {
+                _activeCreationTextEditorDismissers.Remove(dismissSelf);
+            }
             textBox.LostFocus -= OnCreationLostFocus;
             textBox.PropertyChanged -= OnCreationTextBoxPropertyChanged;
             (textBox.Parent as Panel)?.Children.Remove(textBox);
