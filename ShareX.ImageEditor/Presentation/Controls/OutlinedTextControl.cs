@@ -104,7 +104,6 @@ namespace ShareX.ImageEditor.Presentation.Controls
 
             double strokePadding = Annotation.StrokeWidth;
             double horizontalPadding = TextPadding + strokePadding;
-            double verticalPadding = TextPadding + strokePadding;
             double maxTextWidth = Math.Max(0, Bounds.Width - (horizontalPadding * 2));
 
             var formattedText = new FormattedText(
@@ -122,12 +121,12 @@ namespace ShareX.ImageEditor.Presentation.Controls
 
             formattedText.TextAlignment = TextHorizontalAlignmentHelper.ToAvaloniaTextAlignment(Annotation.HorizontalAlignment);
 
-            double textWidth = formattedText.Width;
             double textHeight = formattedText.Height;
             double originX = horizontalPadding;
-            double originY = Math.Max(verticalPadding, (Bounds.Height - textHeight) / 2.0);
-
-            originY = Math.Min(originY, Math.Max(verticalPadding, Bounds.Height - textHeight - verticalPadding));
+            // Centre vertically inside the box, shrinking top and bottom space evenly when the box is shorter than
+            // text + padding (pinning to verticalPadding pushed the letters downward). Clamp at 0 when the text
+            // itself is taller than the box so the first line stays at the top edge.
+            double originY = Math.Max(0, (Bounds.Height - textHeight) / 2.0);
 
             var textGeometry = formattedText.BuildGeometry(new Point(originX, originY));
             if (textGeometry == null) return;
