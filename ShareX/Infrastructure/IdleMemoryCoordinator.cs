@@ -68,7 +68,7 @@ internal static class IdleMemoryCoordinator
     /// after one are ~14 ms slower (M8 AB/BA with a forced tidy: 41.8 -> 55.6 ms; the GC restarts from small budgets, so
     /// an extra full collection lands during those captures).
     /// </summary>
-    internal const long DefaultTidyAllocationThresholdBytes = 16L * 1024 * 1024;
+    internal const long DefaultTidyAllocationThresholdBytes = 64L * 1024 * 1024;
     private const int IdleRecheckMilliseconds = 5 * 60 * 1000;
 
     private const int JanitorOffscreenMinCoord = -32000;
@@ -1070,21 +1070,29 @@ internal static class IdleMemoryCoordinator
         return true;
     }
 
-    internal static bool HoldsImage(Window window) => window.GetType().Name is
-        "RegionCaptureWindow" or
-        "ScrollingCaptureWindow" or
-        "ScrollingCaptureRegionWindow" or
-        "EditorWindow" or
-        "PhotoEditorWindow" or
-        "PixelEditorWindow" or
-        "ImageViewerWindow" or
-        "ImageEffectsWindow" or
-        "ImageEffectsConfirmationWindow" or
-        "ImageHistoryWindow" or
-        "NotificationWindow" or
-        "AfterCaptureWindow" or
-        "BeforeUploadWindow" or
-        "PinToScreenWindow";
+    internal static bool HoldsImage(Window window)
+    {
+        if (RegionCaptureIntegration.IsParkedOrMaintenanceWindow(window))
+        {
+            return false;
+        }
+
+        return window.GetType().Name is
+            "RegionCaptureWindow" or
+            "ScrollingCaptureWindow" or
+            "ScrollingCaptureRegionWindow" or
+            "EditorWindow" or
+            "PhotoEditorWindow" or
+            "PixelEditorWindow" or
+            "ImageViewerWindow" or
+            "ImageEffectsWindow" or
+            "ImageEffectsConfirmationWindow" or
+            "ImageHistoryWindow" or
+            "NotificationWindow" or
+            "AfterCaptureWindow" or
+            "BeforeUploadWindow" or
+            "PinToScreenWindow";
+    }
 
     internal static bool TrySelectOffscreenPosition(
         IReadOnlyList<PixelRect>? screenBounds,
@@ -1388,7 +1396,10 @@ internal static class IdleMemoryCoordinator
 
         foreach (Window window in desktop.Windows)
         {
-            if (window.IsActive) return true;
+            if (window.IsVisible && window.IsActive && !RegionCaptureIntegration.IsParkedOrMaintenanceWindow(window))
+            {
+                return true;
+            }
         }
 
         return false;

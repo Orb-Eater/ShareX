@@ -252,7 +252,6 @@ public class EditorCore : IDisposable
         _liveExpandOriginal = null;
         SourceImage?.Dispose();
         SourceImage = null;
-        CanvasSize = new SKSize(1, 1);
         ClearAll(resetHistory: true);
     }
 

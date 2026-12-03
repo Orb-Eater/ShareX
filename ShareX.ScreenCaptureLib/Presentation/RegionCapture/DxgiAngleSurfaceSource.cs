@@ -1225,6 +1225,10 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
                     {
                         ownerContext.GlInterface.Finish();
                         DestroyEglAndGlObjects(ownerContext, displayCache, bindings);
+                        if (ownerGrContext != null && !ownerGrContext.IsAbandoned)
+                        {
+                            try { ownerGrContext.PurgeUnusedResources(0); } catch { }
+                        }
                     }
                     finally
                     {
