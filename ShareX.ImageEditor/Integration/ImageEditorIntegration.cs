@@ -114,59 +114,66 @@ namespace ShareX.ImageEditor.Integration
 
             Dispatcher.UIThread.Post(() =>
             {
-                InitializeOnUiThread();
-                EditorWindow window = new EditorWindow(options);
-
-                if (imageBitmap != null)
+                try
                 {
-                    window.LoadImage(imageBitmap);
-                }
+                    InitializeOnUiThread();
+                    EditorWindow window = new EditorWindow(options);
 
-                if (window.DataContext is MainViewModel vm)
-                {
-                    string? filePath = imageFilePath ?? events?.ImageFilePath;
-
-                    if (!string.IsNullOrEmpty(filePath))
+                    if (imageBitmap != null)
                     {
-                        vm.ImageFilePath = filePath;
+                        window.LoadImage(imageBitmap);
                     }
-
-                    vm.ShowFileMenu = true;
-                    vm.ShowTaskButtons = true;
-                    vm.UseContinueWorkflow = taskMode;
-                    vm.ShowBottomToolbar = true;
-                    vm.ShowStartScreen = !taskMode;
-
-                    if (openBackgroundPanel)
-                    {
-                        vm.IsSettingsPanelOpen = true;
-                    }
-                }
-
-                SetupEvents(window, events);
-
-                window.Closed += (s, a) =>
-                {
-                    SKBitmap? result = null;
 
                     if (window.DataContext is MainViewModel vm)
                     {
-                        switch (vm.TaskResult)
+                        string? filePath = imageFilePath ?? events?.ImageFilePath;
+
+                        if (!string.IsNullOrEmpty(filePath))
                         {
-                            case MainViewModel.EditorTaskResult.Continue:
-                                result = window.GetResultBitmap();
-                                break;
-                            case MainViewModel.EditorTaskResult.ContinueNoSave:
-                                result = window.GetSourceBitmap();
-                                break;
+                            vm.ImageFilePath = filePath;
+                        }
+
+                        vm.ShowFileMenu = true;
+                        vm.ShowTaskButtons = true;
+                        vm.UseContinueWorkflow = taskMode;
+                        vm.ShowBottomToolbar = true;
+                        vm.ShowStartScreen = !taskMode;
+
+                        if (openBackgroundPanel)
+                        {
+                            vm.IsSettingsPanelOpen = true;
                         }
                     }
 
-                    tcs.SetResult(result);
-                };
+                    SetupEvents(window, events);
 
-                DesktopServices.PlaceOnMainWindowScreen(window);
-                window.Show();
+                    window.Closed += (s, a) =>
+                    {
+                        SKBitmap? result = null;
+
+                        if (window.DataContext is MainViewModel vm)
+                        {
+                            switch (vm.TaskResult)
+                            {
+                                case MainViewModel.EditorTaskResult.Continue:
+                                    result = window.GetResultBitmap();
+                                    break;
+                                case MainViewModel.EditorTaskResult.ContinueNoSave:
+                                    result = window.GetSourceBitmap();
+                                    break;
+                            }
+                        }
+
+                        tcs.TrySetResult(result);
+                    };
+
+                    DesktopServices.PlaceOnMainWindowScreen(window);
+                    window.Show();
+                }
+                catch (Exception ex)
+                {
+                    tcs.TrySetException(ex);
+                }
             });
 
             return tcs.Task.ConfigureAwait(false).GetAwaiter().GetResult();

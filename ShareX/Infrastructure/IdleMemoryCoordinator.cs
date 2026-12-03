@@ -158,7 +158,6 @@ internal static class IdleMemoryCoordinator
 
     internal static void NotifyActivity()
     {
-        Wake();
         CancellationTokenSource? previous;
         CancellationTokenSource? previousRetry;
         CancellationTokenSource? previousDrift;
@@ -172,6 +171,9 @@ internal static class IdleMemoryCoordinator
             _driftCts = null;
         }
 
+        // Run Wake() AFTER incrementing _ticket under Sync so a concurrent PagePrivateDataOut() either
+        // sees the new ticket and prefetches its own ranges, or already published them for Wake() to prefetch.
+        Wake();
         CancelQuietly(previous);
         CancelQuietly(previousRetry);
         CancelQuietly(previousDrift);
@@ -495,7 +497,7 @@ internal static class IdleMemoryCoordinator
                     int gen0AtTrim = GC.CollectionCount(0);
                     StartIdleDriftMonitor(ticket, gen0AtTrim);
                 }
-                else if (pagedRanges != null)
+                else if (pagedRanges != null && Volatile.Read(ref _shutdown) == 0)
                 {
                     Prefetch(pagedRanges);
                 }

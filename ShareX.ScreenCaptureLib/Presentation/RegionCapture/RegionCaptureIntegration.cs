@@ -820,6 +820,7 @@ public static class RegionCaptureIntegration
             }
 
             // Detach while trimming so an incoming capture never rebinds a mid-trim 1x1 visible window.
+            int activityBefore = Volatile.Read(ref _userCaptureActivityCount);
             _parkedWindow = null;
             _inFlightMaintenanceWindow = parked;
             try
@@ -834,6 +835,7 @@ public static class RegionCaptureIntegration
                 }
 
                 if (Volatile.Read(ref _shutdown) == 0 &&
+                    Volatile.Read(ref _userCaptureActivityCount) == activityBefore &&
                     !parked.IsDisposed &&
                     parked.IsParkedForReuse &&
                     parked.AllowReuse &&
