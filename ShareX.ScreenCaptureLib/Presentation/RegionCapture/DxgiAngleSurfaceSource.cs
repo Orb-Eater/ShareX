@@ -1221,18 +1221,25 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
 
                 if (!ownerContext.IsLost && !ownerContext.Display.IsLost)
                 {
+                    bool textureStateReset = false;
                     try
                     {
                         ownerContext.GlInterface.Finish();
                         DestroyEglAndGlObjects(ownerContext, displayCache, bindings);
                         if (ownerGrContext != null && !ownerGrContext.IsAbandoned)
                         {
+                            try
+                            {
+                                ownerGrContext.ResetContext(GRGlBackendState.TextureBinding);
+                                textureStateReset = true;
+                            }
+                            catch { }
                             try { ownerGrContext.PurgeUnusedResources(0); } catch { }
                         }
                     }
                     finally
                     {
-                        if (ownerGrContext != null && !ownerGrContext.IsAbandoned)
+                        if (!textureStateReset && ownerGrContext != null && !ownerGrContext.IsAbandoned)
                         {
                             try { ownerGrContext.ResetContext(GRGlBackendState.TextureBinding); } catch { }
                         }

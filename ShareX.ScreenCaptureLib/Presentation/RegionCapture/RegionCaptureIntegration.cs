@@ -61,8 +61,9 @@ public static class RegionCaptureIntegration
     private static int _inFlightCaptureCount;
     private static int _reusedWindowCount;
 
-    // Stage 7B reusable parked overlay window (UI-thread owned, never in ActiveWindows while parked).
+    // Reusable parked overlay window (UI-thread owned, never in ActiveWindows while parked).
     private static RegionCaptureWindow? _parkedWindow;
+    private static RegionCaptureWindow? _inFlightMaintenanceWindow;
     private static Rectangle _parkedBounds;
     private static uint _parkedAnchorDpi;
     private static bool _parkedHasAnchorDpi;
@@ -407,7 +408,7 @@ public static class RegionCaptureIntegration
             ActiveWindows.CopyTo(windows);
         }
 
-        if (windows.Length == 0 && _parkedWindow == null)
+        if (windows.Length == 0 && _parkedWindow == null && _inFlightMaintenanceWindow == null)
         {
             StopEscapeHook(lingerForEscapeRelease: false);
             return;
@@ -415,6 +416,21 @@ public static class RegionCaptureIntegration
 
         void RetireAllOnUiThread()
         {
+            RegionCaptureWindow? maint = _inFlightMaintenanceWindow;
+            _inFlightMaintenanceWindow = null;
+            if (maint != null && !maint.IsDisposed)
+            {
+                try
+                {
+                    maint.AllowReuse = false;
+                    maint.ForceCloseForShutdown();
+                }
+                catch (Exception ex)
+                {
+                    DebugHelper.WriteException(ex, "Region capture maintenance window shutdown failed.");
+                }
+            }
+
             RegionCaptureWindow? parked = _parkedWindow;
             _parkedWindow = null;
             if (parked != null && !parked.IsDisposed)
@@ -758,6 +774,7 @@ public static class RegionCaptureIntegration
     {
         RegionCaptureWindow? parked = _parkedWindow;
         if (parked == null || parked.IsDisposed || !parked.IsParkedForReuse || !parked.WasTrimmedForIdle ||
+            !parked.HasVerifiedFullDesktopSession || parked.IsInternalMaintenanceShow || parked.IsVisible ||
             ActiveWindowCount > 0 || HasGeometryTestOverrides() || _parkedBounds != bounds)
         {
             return;
@@ -796,12 +813,44 @@ public static class RegionCaptureIntegration
             }
 
             RegionCaptureWindow? parked = _parkedWindow;
-            if (parked == null || parked.IsDisposed || !parked.IsParkedForReuse || parked.WasTrimmedForIdle)
+            if (parked == null || parked.IsDisposed || !parked.IsParkedForReuse ||
+                parked.WasTrimmedForIdle || parked.IsInternalMaintenanceShow || parked.IsVisible)
             {
                 return;
             }
 
-            await parked.TrimSwapchainForIdleAsync();
+            // Detach while trimming so an incoming capture never rebinds a mid-trim 1x1 visible window.
+            _parkedWindow = null;
+            _inFlightMaintenanceWindow = parked;
+            try
+            {
+                await parked.TrimSwapchainForIdleAsync();
+            }
+            finally
+            {
+                if (ReferenceEquals(_inFlightMaintenanceWindow, parked))
+                {
+                    _inFlightMaintenanceWindow = null;
+                }
+
+                if (Volatile.Read(ref _shutdown) == 0 &&
+                    !parked.IsDisposed &&
+                    parked.IsParkedForReuse &&
+                    parked.AllowReuse &&
+                    !parked.IsVisible &&
+                    !parked.IsInternalMaintenanceShow &&
+                    _parkedWindow == null &&
+                    ActiveWindowCount == 0 &&
+                    !IsCaptureInFlight)
+                {
+                    _parkedWindow = parked;
+                }
+                else if (!parked.IsDisposed)
+                {
+                    parked.AllowReuse = false;
+                    try { parked.ForceCloseForShutdown(); } catch { }
+                }
+            }
         }, DispatcherPriority.Background);
     }
 
@@ -955,6 +1004,8 @@ public static class RegionCaptureIntegration
                             !parked.IsDisposed &&
                             parked.HasOpenedOnce &&
                             parked.IsParkedForReuse &&
+                            !parked.IsInternalMaintenanceShow &&
+                            !parked.IsVisible &&
                             parked.TryGetPlatformHandle() != null &&
                             _parkedBounds == request.ScreenBounds &&
                             _parkedHasAnchorDpi == currentAnchor.HasExpectedDpi &&
@@ -999,7 +1050,22 @@ public static class RegionCaptureIntegration
                         return;
                     }
 
-                    AvaloniaRegionCaptureResult? result = await window!.CaptureAsync();
+                    AvaloniaRegionCaptureResult? result;
+                    if (request.Prewarm)
+                    {
+                        _inFlightMaintenanceWindow = window;
+                    }
+                    try
+                    {
+                        result = await window!.CaptureAsync();
+                    }
+                    finally
+                    {
+                        if (request.Prewarm && ReferenceEquals(_inFlightMaintenanceWindow, window))
+                        {
+                            _inFlightMaintenanceWindow = null;
+                        }
+                    }
                     if (window.GeometryRetryRequested && canRetry)
                     {
                         if (Volatile.Read(ref _shutdown) != 0)

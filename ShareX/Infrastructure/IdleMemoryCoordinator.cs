@@ -477,9 +477,28 @@ internal static class IdleMemoryCoordinator
                 !ShareX.Tools.MouseHighlighterManager.IsManuallyActive &&
                 !TryGetTidyWaitReason(out _, out _))
             {
-                Volatile.Write(ref _pagedOut, PagePrivateDataOut());
-                int gen0AtTrim = GC.CollectionCount(0);
-                StartIdleDriftMonitor(ticket, gen0AtTrim);
+                var pagedRanges = PagePrivateDataOut();
+                bool stillQuiet;
+                lock (Sync)
+                {
+                    stillQuiet = ticket == Volatile.Read(ref _ticket) &&
+                        !token.IsCancellationRequested &&
+                        Volatile.Read(ref _shutdown) == 0;
+                    if (stillQuiet)
+                    {
+                        Volatile.Write(ref _pagedOut, pagedRanges);
+                    }
+                }
+
+                if (stillQuiet)
+                {
+                    int gen0AtTrim = GC.CollectionCount(0);
+                    StartIdleDriftMonitor(ticket, gen0AtTrim);
+                }
+                else if (pagedRanges != null)
+                {
+                    Prefetch(pagedRanges);
+                }
             }
 
             Interlocked.Increment(ref _releaseCompletedCount);
@@ -845,6 +864,8 @@ internal static class IdleMemoryCoordinator
     // highlighter), and while one is installed Windows holds every mouse event on the PC until it answers. So the tidy
     // waits while one is installed, or while a real fullscreen app (a game or fullscreen video) is in front, then
     // retries on a bounded cooldown without running another janitor frame.
+    internal static bool IsBusyForStartupTidy() => TryGetTidyWaitReason(out _, out _);
+
     private static bool TryGetTidyWaitReason(out string? reason, out bool byMouseHook)
     {
         if (LowLevelMouseHooks.AnyInstalled)

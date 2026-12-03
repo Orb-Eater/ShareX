@@ -36,11 +36,8 @@ namespace ShareX.AvaloniaUI.Integration;
 public static class DesktopServices
 {
     private static Window? _serviceWindow;
-    private static nint _serviceWindowHandle;
     private static IClassicDesktopStyleApplicationLifetime? _exitHookedLifetime;
     private static bool _exiting;
-
-    public static IntPtr TryGetCachedServiceWindowHandle() => _exiting ? IntPtr.Zero : Volatile.Read(ref _serviceWindowHandle);
 
     // Call on the UI thread. A hidden top level supplies clipboard, screens and pickers
     // while ShareX is running only in the notification area.
@@ -71,7 +68,6 @@ public static class DesktopServices
             lifetime.Exit += (_, _) =>
             {
                 _exiting = true;
-                Volatile.Write(ref _serviceWindowHandle, 0);
                 _serviceWindow?.Close();
                 _serviceWindow = null;
             };
@@ -83,11 +79,6 @@ public static class DesktopServices
         }
 
         _serviceWindow ??= new Window { ShowInTaskbar = false, Title = "ShareX" };
-        IntPtr handle = _serviceWindow.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
-        if (handle != IntPtr.Zero)
-        {
-            Volatile.Write(ref _serviceWindowHandle, handle);
-        }
         return _serviceWindow;
     }
 
