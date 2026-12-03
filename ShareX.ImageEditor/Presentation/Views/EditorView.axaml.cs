@@ -1341,6 +1341,10 @@ namespace ShareX.ImageEditor.Presentation.Views
             ReleaseAnnotationDisplayBitmaps();
             _editorContextMenu?.Close();
 
+            _pendingAutoExpandAnnotations.Clear();
+            ReleaseCanvasHold();
+            _selectionController.DismissActiveTextEditors();
+
             if (this.FindControl<Canvas>("AnnotationCanvas") is { } annotationCanvas)
             {
                 annotationCanvas.Children.Clear();
