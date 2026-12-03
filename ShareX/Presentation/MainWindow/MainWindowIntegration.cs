@@ -86,6 +86,7 @@ public static class MainWindowIntegration
 
     public static void Activate()
     {
+        IdleMemoryCoordinator.Wake();
         RunOnUiThread(() =>
         {
             _window?.ShowAndActivate();
@@ -124,7 +125,11 @@ public static class MainWindowIntegration
 
     public static void SetTrayIcon(byte[] iconBytes) => RunOnUiThread(() => _trayIconService?.SetIcon(iconBytes));
 
-    public static void ShowTrayMenu() => RunOnUiThread(() => _window?.ShowTrayMenu());
+    public static void ShowTrayMenu()
+    {
+        IdleMemoryCoordinator.Wake();
+        RunOnUiThread(() => _window?.ShowTrayMenu());
+    }
 
     public static void RefreshMenus() => RunOnUiThread(() => _window?.RefreshMenus());
 

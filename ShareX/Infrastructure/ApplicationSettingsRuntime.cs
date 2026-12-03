@@ -41,7 +41,7 @@ internal static class ApplicationSettingsRuntime
     {
         ArgumentNullException.ThrowIfNull(hotkeyHost);
         _hotkeyHost = hotkeyHost;
-        await ReloadCoreAsync();
+        await ReloadCoreAsync(isInitialStartup: true);
     }
 
     internal static Task ReloadAsync()
@@ -51,17 +51,17 @@ internal static class ApplicationSettingsRuntime
             throw new InvalidOperationException("The application runtime has not been initialized.");
         }
 
-        return ReloadCoreAsync();
+        return ReloadCoreAsync(isInitialStartup: false);
     }
 
-    internal static void Apply() => ApplyCore(refreshMenus: true);
+    internal static void Apply() => ApplyCore(refreshMenus: true, skipTrayIconUpdate: false);
 
     internal static void UpdateTrayIcon()
     {
         _hotkeyHost?.UpdateTrayIcon();
     }
 
-    private static void ApplyCore(bool refreshMenus)
+    private static void ApplyCore(bool refreshMenus, bool skipTrayIconUpdate)
     {
         ApplicationConfig settings = ApplicationState.Settings;
 
@@ -83,7 +83,10 @@ internal static class ApplicationSettingsRuntime
 
         TaskManager.RecentManager.MaxCount = settings.RecentTasksMaxCount;
         _hotkeyHost?.ApplyHotkeySettings();
-        _hotkeyHost?.UpdateTrayIcon();
+        if (!skipTrayIconUpdate)
+        {
+            _hotkeyHost?.UpdateTrayIcon();
+        }
 
         ApplicationState.UpdateManager.AllowAutoUpdate = !SystemOptions.DisableUpdateCheck && settings.AutoCheckUpdate;
         ApplicationState.UpdateManager.UpdateChannel = settings.UpdateChannel;
@@ -97,7 +100,7 @@ internal static class ApplicationSettingsRuntime
         }
     }
 
-    private static async Task ReloadCoreAsync()
+    private static async Task ReloadCoreAsync(bool isInitialStartup)
     {
         MainForm hotkeyHost = _hotkeyHost ??
             throw new InvalidOperationException("The application runtime has not been initialized.");
@@ -105,17 +108,22 @@ internal static class ApplicationSettingsRuntime
 
         try
         {
+            // Register hotkeys first so global capture shortcuts are live as early as possible.
+            await hotkeyHost.UpdateHotkeysAsync();
+
             TaskManager.RecentManager.InitItems();
             TaskbarManager.Enabled = ApplicationState.Settings.TaskbarProgressEnabled;
 
-            ApplyCore(refreshMenus: false);
-            await hotkeyHost.UpdateHotkeysAsync();
+            ApplyCore(refreshMenus: false, skipTrayIconUpdate: isInitialStartup);
 
             ApplicationState.WatchFolderManager ??= new WatchFolderManager();
             ApplicationState.WatchFolderManager.UpdateWatchFolders();
             DebugHelper.WriteLine("WatchFolderManager started.");
 
-            MainWindowIntegration.RefreshMenus();
+            if (!isInitialStartup)
+            {
+                MainWindowIntegration.RefreshMenus();
+            }
         }
         finally
         {
