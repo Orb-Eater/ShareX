@@ -113,12 +113,60 @@ namespace ShareX.ImageEditor.Presentation.Views
             }, Avalonia.Threading.DispatcherPriority.Render);
         }
 
+        private static unsafe SkiaSharp.SKBitmap CloneBitmapClean(SkiaSharp.SKBitmap source)
+        {
+            IntPtr srcPtr = source.GetPixels();
+            if (srcPtr == IntPtr.Zero || source.Width <= 0 || source.Height <= 0)
+            {
+                return source.Copy();
+            }
+
+            SkiaSharp.SKBitmap dst = new(source.Info);
+            IntPtr dstPtr = dst.GetPixels();
+            if (dstPtr == IntPtr.Zero)
+            {
+                dst.Dispose();
+                return source.Copy();
+            }
+
+            try
+            {
+                int srcStride = source.RowBytes;
+                int dstStride = dst.RowBytes;
+                int copyRowBytes = Math.Min(srcStride, dstStride);
+                if (srcStride == dstStride)
+                {
+                    long totalBytes = (long)srcStride * source.Height;
+                    Buffer.MemoryCopy((void*)srcPtr, (void*)dstPtr, totalBytes, totalBytes);
+                }
+                else
+                {
+                    byte* s = (byte*)srcPtr;
+                    byte* d = (byte*)dstPtr;
+                    for (int y = 0; y < source.Height; y++)
+                    {
+                        Buffer.MemoryCopy(s + (long)y * srcStride, d + (long)y * dstStride, copyRowBytes, copyRowBytes);
+                    }
+                }
+
+                dst.NotifyPixelsChanged();
+                GC.KeepAlive(source);
+                GC.KeepAlive(dst);
+                return dst;
+            }
+            catch
+            {
+                dst.Dispose();
+                throw;
+            }
+        }
+
         public SkiaSharp.SKBitmap? GetSource()
         {
             EnsureCpuWorkspaceImage();
             if (_editorCore.SourceImage != null)
             {
-                return _editorCore.SourceImage.Copy();
+                return CloneBitmapClean(_editorCore.SourceImage);
             }
 
             return null;
@@ -133,7 +181,7 @@ namespace ShareX.ImageEditor.Presentation.Views
                 (DataContext is not MainViewModel vmFast ||
                  (vmFast.SmartPaddingThickness == default && vmFast.CanvasPadding == default)))
             {
-                return _editorCore.SourceImage.Copy();
+                return CloneBitmapClean(_editorCore.SourceImage);
             }
 
             var previewFrame = this.FindControl<Border>("PreviewFrame");
