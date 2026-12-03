@@ -213,6 +213,40 @@ namespace ShareX.HelpersLib
 
         public static T Load(string filePath, string backupFolder = null, bool fallbackSupport = true)
         {
+            T setting = TryLoadFile(filePath);
+
+            if (setting == null)
+            {
+                List<string> fallbackFilePaths = BuildFallbackFilePaths(filePath, backupFolder, fallbackSupport);
+                foreach (string fallbackPath in fallbackFilePaths)
+                {
+                    setting = TryLoadFile(fallbackPath);
+                    if (setting != null)
+                    {
+                        break;
+                    }
+                }
+
+                if (setting == null)
+                {
+                    DebugHelper.WriteLine($"Loading new {typeof(T).Name} instance.");
+                    setting = new T();
+                }
+            }
+
+            if (setting != null)
+            {
+                setting.FilePath = filePath;
+                setting.IsFirstTimeRun = string.IsNullOrEmpty(setting.ApplicationVersion);
+                setting.IsUpgrade = !setting.IsFirstTimeRun && Helpers.CompareApplicationVersion(setting.ApplicationVersion) < 0;
+                setting.BackupFolder = backupFolder;
+            }
+
+            return setting;
+        }
+
+        private static List<string> BuildFallbackFilePaths(string filePath, string backupFolder, bool fallbackSupport)
+        {
             List<string> fallbackFilePaths = new List<string>();
 
             if (fallbackSupport && !string.IsNullOrEmpty(filePath))
@@ -245,20 +279,10 @@ namespace ShareX.HelpersLib
                 }
             }
 
-            T setting = LoadInternal(filePath, fallbackFilePaths);
-
-            if (setting != null)
-            {
-                setting.FilePath = filePath;
-                setting.IsFirstTimeRun = string.IsNullOrEmpty(setting.ApplicationVersion);
-                setting.IsUpgrade = !setting.IsFirstTimeRun && Helpers.CompareApplicationVersion(setting.ApplicationVersion) < 0;
-                setting.BackupFolder = backupFolder;
-            }
-
-            return setting;
+            return fallbackFilePaths;
         }
 
-        private static T LoadInternal(string filePath, List<string> fallbackFilePaths = null)
+        private static T TryLoadFile(string filePath)
         {
             string typeName = typeof(T).Name;
 
@@ -311,16 +335,7 @@ namespace ShareX.HelpersLib
                 DebugHelper.WriteLine($"{typeName} file does not exist: {filePath}");
             }
 
-            if (fallbackFilePaths != null && fallbackFilePaths.Count > 0)
-            {
-                filePath = fallbackFilePaths[0];
-                fallbackFilePaths.RemoveAt(0);
-                return LoadInternal(filePath, fallbackFilePaths);
-            }
-
-            DebugHelper.WriteLine($"Loading new {typeName} instance.");
-
-            return new T();
+            return null;
         }
 
         private static void Serializer_Error(object sender, Newtonsoft.Json.Serialization.ErrorEventArgs e)

@@ -114,18 +114,36 @@ namespace ShareX
 
         private static ManualResetEvent uploadersConfigResetEvent = new ManualResetEvent(false);
         private static ManualResetEvent hotkeysConfigResetEvent = new ManualResetEvent(false);
+        private static Task<ApplicationConfig> preloadedAppConfigTask;
+        private static readonly object historyInitLock = new object();
+        private static Task historyInitTask = Task.CompletedTask;
+
+        /// <summary>
+        /// Starts JSON deserialization of ApplicationConfig on a worker thread before Avalonia initializes so
+        /// settings I/O overlaps with Avalonia startup instead of running serially after it.
+        /// </summary>
+        public static void StartBackgroundApplicationConfigLoad()
+        {
+            string filePath = ApplicationConfigFilePath;
+            string backupFolder = BackupFolder;
+            preloadedAppConfigTask = Task.Run(() => ApplicationConfig.Load(filePath, backupFolder, fallbackSupport: true));
+        }
 
         public static void LoadInitialSettings()
         {
-            LoadApplicationConfig();
+            LoadApplicationConfig(deferHistoryConnect: true);
+
+            // Load HotkeysConfig and UploadersConfig in parallel (hotkeys first so hotkey registration never waits on UploadersConfig).
+            Task.Run(() =>
+            {
+                LoadHotkeysConfig();
+                hotkeysConfigResetEvent.Set();
+            });
 
             Task.Run(() =>
             {
                 LoadUploadersConfig();
                 uploadersConfigResetEvent.Set();
-
-                LoadHotkeysConfig();
-                hotkeysConfigResetEvent.Set();
             });
         }
 
@@ -145,9 +163,22 @@ namespace ShareX
             }
         }
 
-        public static void LoadApplicationConfig(bool fallbackSupport = true)
+        public static void WaitHistoryReady()
         {
-            Settings = ApplicationConfig.Load(ApplicationConfigFilePath, BackupFolder, fallbackSupport);
+            Task task;
+            lock (historyInitLock)
+            {
+                task = historyInitTask;
+            }
+            task.GetAwaiter().GetResult();
+        }
+
+        public static void LoadApplicationConfig(bool fallbackSupport = true, bool deferHistoryConnect = false)
+        {
+            Task<ApplicationConfig> preloaded = Interlocked.Exchange(ref preloadedAppConfigTask, null);
+            Settings = (preloaded != null && fallbackSupport)
+                ? preloaded.GetAwaiter().GetResult()
+                : ApplicationConfig.Load(ApplicationConfigFilePath, BackupFolder, fallbackSupport);
             Settings.CreateBackup = true;
             Settings.CreateWeeklyBackup = true;
             Settings.SettingsSaveFailed += Settings_SettingsSaveFailed;
@@ -155,8 +186,24 @@ namespace ShareX
             ApplicationConfigBackwardCompatibilityTasks();
             Settings.ThemeOptions ??= new ApplicationThemeOptions();
             ThemeManager.Configure(Settings.ThemeOptions);
-            MigrateHistoryFile();
-            HistoryConnect();
+
+            if (deferHistoryConnect)
+            {
+                lock (historyInitLock)
+                {
+                    historyInitTask = Task.Run(() =>
+                    {
+                        MigrateHistoryFile();
+                        HistoryConnectCore();
+                    });
+                }
+            }
+            else
+            {
+                WaitHistoryReady();
+                MigrateHistoryFile();
+                HistoryConnectCore();
+            }
         }
 
         private static void Settings_SettingsSaveFailed(Exception e)
@@ -271,11 +318,29 @@ namespace ShareX
 
         public static void HistoryConnect()
         {
-            HistoryClose();
-            ApplicationState.HistoryManager = new HistoryManagerSQLite(AppPaths.HistoryFilePath);
+            WaitHistoryReady();
+            HistoryConnectCore();
+        }
+
+        private static void HistoryConnectCore()
+        {
+            lock (historyInitLock)
+            {
+                HistoryCloseCore();
+                ApplicationState.HistoryManager = new HistoryManagerSQLite(AppPaths.HistoryFilePath);
+            }
         }
 
         public static void HistoryClose()
+        {
+            WaitHistoryReady();
+            lock (historyInitLock)
+            {
+                HistoryCloseCore();
+            }
+        }
+
+        private static void HistoryCloseCore()
         {
             if (ApplicationState.HistoryManager != null)
             {

@@ -534,6 +534,7 @@ namespace ShareX
 
                 try
                 {
+                    SettingManager.WaitHistoryReady();
                     ApplicationState.HistoryManager.AppendHistoryItem(historyItem);
                 }
                 catch (Exception e)

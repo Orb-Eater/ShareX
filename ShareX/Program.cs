@@ -102,7 +102,7 @@ internal static class Program
         StartupOptions.IgnoreHotkeyWarning = ApplicationCommandLine.IsCommandPresent("NoHotkeys");
 
         PersonalPathManager.CreateApplicationFolders();
-        FileTypeRegistration.RegisterMissingExtensions();
+        SettingManager.StartBackgroundApplicationConfigLoad();
         ApplicationDiagnostics.WriteStartupFlags();
 
         DebugHelper.WriteLine("Avalonia application initializing.");
@@ -211,7 +211,6 @@ internal static class Program
     private static async Task StartApplicationAsync()
     {
         ConnectImageEditorLog();
-        ImageEditorIntegration.Initialize();
 
         if (ApplicationState.Settings.ShowStartScreen && !StartupOptions.Sandbox)
         {
@@ -233,6 +232,7 @@ internal static class Program
         MainWindowIntegration.Initialize(hotkeyHost.TrayIconService, showMainWindow);
         SingleInstanceCommandRouter.MarkReady();
         IdleMemoryCoordinator.Initialize();
+        _ = Task.Run(FileTypeRegistration.RegisterMissingExtensions);
         if (ApplicationState.Settings.PrewarmRegionCapture)
         {
             StartupWarmupCoordinator.Schedule();
@@ -240,11 +240,6 @@ internal static class Program
 
         ShareX.Tools.MouseHighlighterManager.ActivateOnStartup(
             ApplicationState.DefaultTaskSettings.ToolsSettings.MouseHighlighterOptions);
-
-        if (showMainWindow)
-        {
-            MainWindowIntegration.Activate();
-        }
 
         IconPackPromptWindow.ShowOnceWithMainWindow();
 

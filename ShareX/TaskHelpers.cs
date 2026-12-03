@@ -988,6 +988,7 @@ namespace ShareX
 
         public static void OpenHistory()
         {
+            SettingManager.WaitHistoryReady();
             HistoryIntegration.ShowHistoryWindow(ApplicationState.HistoryManager, ApplicationState.Settings.HistorySettings,
                 new HistoryWindowServices
                 {
@@ -1005,6 +1006,7 @@ namespace ShareX
 
         public static void OpenImageHistory()
         {
+            SettingManager.WaitHistoryReady();
             HistoryIntegration.ShowImageHistoryWindow(ApplicationState.HistoryManager, ApplicationState.Settings.ImageHistorySettings,
                 new HistoryWindowServices
                 {
@@ -1022,6 +1024,7 @@ namespace ShareX
 
         public static void OpenStats()
         {
+            SettingManager.WaitHistoryReady();
             HistoryIntegration.ShowStatsWindow(ApplicationState.HistoryManager,
                 image => UploadManager.RunImageTask(new TaskMetadata(image) { ProcessName = "ShareX" }, TaskSettings.GetDefaultTaskSettings()));
         }
