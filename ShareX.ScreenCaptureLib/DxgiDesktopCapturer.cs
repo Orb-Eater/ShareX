@@ -2170,7 +2170,6 @@ internal sealed class DxgiGpuOutputTile : IDisposable
             }
             PreviewTexture.Dispose();
             ReadbackTexture.Dispose();
-            try { Adapter.Context?.Flush(); } catch { }
             Adapter.Release();
         }
     }
