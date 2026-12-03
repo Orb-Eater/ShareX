@@ -154,9 +154,14 @@ public partial class NotificationWindow : Window
 
     public static Task CloseActiveWindowAsync()
     {
-        if (Application.Current == null ||
-            (Dispatcher.UIThread.CheckAccess() && _instance == null && Volatile.Read(ref _pendingShows) == 0))
+        if (Application.Current == null)
         {
+            return Task.CompletedTask;
+        }
+
+        if (Dispatcher.UIThread.CheckAccess() && Volatile.Read(ref _pendingShows) == 0)
+        {
+            _instance?.Close();
             return Task.CompletedTask;
         }
 

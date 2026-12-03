@@ -109,21 +109,33 @@ namespace ShareX.HelpersLib
             {
                 FileHelpers.CreateDirectoryFromFilePath(filePath);
 
-                using (FileStream fileStream = new FileStream(filePath, FileMode.Create, FileAccess.Write, FileShare.Read))
+                if (stream.GetType() == typeof(MemoryStream) && ((MemoryStream)stream).TryGetBuffer(out ArraySegment<byte> segment))
                 {
-                    if (stream.GetType() == typeof(MemoryStream) && ((MemoryStream)stream).TryGetBuffer(out ArraySegment<byte> segment))
+                    using (FileStream fileStream = new FileStream(filePath, FileMode.Create, FileAccess.Write, FileShare.Read, bufferSize: 1))
                     {
-                        // Match CopyStreamTo's read-before-write position, including a rejected block.
-                        stream.Position = 0;
-                        for (int offset = 0; offset < segment.Count;)
+                        try
                         {
-                            int count = Math.Min(DefaultBufferSize, segment.Count - offset);
-                            stream.Position = offset + count;
-                            fileStream.Write(segment.Array, segment.Offset + offset, count);
-                            offset += count;
+                            fileStream.Write(segment.Array, segment.Offset, segment.Count);
+                            stream.Position = segment.Count;
+                        }
+                        catch (IOException)
+                        {
+                            // Preserve exact 4096-byte partial-write & stream.Position semantics on locked/failing targets.
+                            fileStream.SetLength(0);
+                            fileStream.Position = 0;
+                            for (int written = 0; written < segment.Count;)
+                            {
+                                int count = Math.Min(DefaultBufferSize, segment.Count - written);
+                                stream.Position = written + count;
+                                fileStream.Write(segment.Array, segment.Offset + written, count);
+                                written += count;
+                            }
                         }
                     }
-                    else
+                }
+                else
+                {
+                    using (FileStream fileStream = new FileStream(filePath, FileMode.Create, FileAccess.Write, FileShare.Read))
                     {
                         stream.CopyStreamTo(fileStream);
                     }
