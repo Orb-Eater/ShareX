@@ -1343,6 +1343,7 @@ namespace ShareX.ImageEditor.Presentation.Views
 
             _pendingAutoExpandAnnotations.Clear();
             ReleaseCanvasHold();
+            _inputController.DismissActiveCreationTextEditor();
             _selectionController.DismissActiveTextEditors();
 
             if (this.FindControl<Canvas>("AnnotationCanvas") is { } annotationCanvas)

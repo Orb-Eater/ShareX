@@ -108,6 +108,10 @@ internal static class ApplicationSettingsRuntime
 
         try
         {
+            // Apply hotkey host limits (fullscreen suppression, repeat limit) before registering hotkeys
+            // so mouse hooks and any failed-hotkey dialog see the current settings immediately.
+            hotkeyHost.ApplyHotkeySettings();
+
             // Register hotkeys first so global capture shortcuts are live as early as possible.
             await hotkeyHost.UpdateHotkeysAsync();
 
