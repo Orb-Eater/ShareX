@@ -45,7 +45,7 @@ namespace ShareX;
 /// </summary>
 internal static class StartupWarmupCoordinator
 {
-    private static readonly TimeSpan StartupDelay = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan StartupDelay = TimeSpan.FromSeconds(1);
     private static readonly object Sync = new();
     private static CancellationTokenSource? _cts;
     private static bool _scheduled;
@@ -201,7 +201,7 @@ internal static class StartupWarmupCoordinator
 
         try
         {
-            await Dispatcher.UIThread.InvokeAsync(() =>
+            await Dispatcher.UIThread.InvokeAsync(async () =>
             {
                 if (ShouldSkipOnUi(token))
                 {
@@ -209,8 +209,9 @@ internal static class StartupWarmupCoordinator
                     return;
                 }
 
-                // Stock disposable 64x64 default-options workspace warmup; closed and disposed immediately (zero retained windows).
-                RegionCaptureIntegration.WarmUp();
+                // Off-screen 64x64 ANGLE prewarm parks a tiny 1x1 hidden window with ActiveWindowCount == 0
+                // so Capture #1 avoids cold EGL/shader/XAML/JIT overhead without inflating idle RAM.
+                await RegionCaptureIntegration.WarmUpParkedAsync(token);
                 Interlocked.Increment(ref _warmupCompletedCount);
                 DebugHelper.WriteLine($"Region capture warm-up: {Stopwatch.GetElapsedTime(start).TotalMilliseconds:0} ms");
                 IdleMemoryCoordinator.Schedule();
@@ -223,17 +224,15 @@ internal static class StartupWarmupCoordinator
     }
 
     /// <summary>
-    /// Exercises both <see cref="SkiaImageHelpers.IsImageTransparent"/> and <see cref="FastPngWriter.WriteOpaque"/>
-    /// once with a tiny inert premultiplied opaque bitmap without touching settings, clipboard, or disk.
+    /// Exercises multi-band Adaptive/Sub RGBA/RGB PNG encoding, SIMD filters, Adler-32, CRC-32,
+    /// <see cref="SkiaImageHelpers.IsImageTransparent"/>, and direct-to-HGLOBAL DIB creation with a tiny
+    /// inert non-solid gradient bitmap without touching settings, clipboard, or disk.
     /// </summary>
     internal static void WarmUpPngEncoderInert()
     {
         try
         {
-            using SKBitmap inert = new(new SKImageInfo(64, 64, SKColorType.Bgra8888, SKAlphaType.Premul));
-            inert.Erase(new SKColor(48, 96, 144, 255));
-            using MemoryStream ms = new(2048);
-            SkiaImageHelpers.SavePNG(inert, ms, PNGBitDepth.Default, long.MaxValue);
+            FastPngWriter.WarmUp();
         }
         catch (Exception e)
         {

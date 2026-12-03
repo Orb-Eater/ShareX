@@ -25,8 +25,10 @@
 
 #nullable enable
 
+using Avalonia.Styling;
 using Avalonia.Threading;
 using ShareX.AvaloniaUI.Integration;
+using ShareX.AvaloniaUI.Theming;
 using ShareX.HelpersLib;
 using ShareX.ImageEditor.Integration;
 using SkiaSharp;
@@ -34,7 +36,9 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -55,6 +59,16 @@ public static class RegionCaptureIntegration
     private static int _userCaptureActivityCount;
     private static int _geometryRetryCount;
     private static int _inFlightCaptureCount;
+    private static int _reusedWindowCount;
+
+    // Stage 7B reusable parked overlay window (UI-thread owned, never in ActiveWindows while parked).
+    private static RegionCaptureWindow? _parkedWindow;
+    private static Rectangle _parkedBounds;
+    private static uint _parkedAnchorDpi;
+    private static bool _parkedHasAnchorDpi;
+    private static string? _parkedScreenSetup;
+    private static CultureInfo? _parkedCulture;
+    private static ThemeVariant? _parkedTheme;
 
     public static event Action? CaptureStarted;
     public static event Action? CaptureEnded;
@@ -62,6 +76,7 @@ public static class RegionCaptureIntegration
     public static bool HasUserCaptureActivity => Volatile.Read(ref _userCaptureActivityCount) > 0;
     public static bool IsCaptureInFlight => Volatile.Read(ref _inFlightCaptureCount) > 0;
     internal static int GeometryRetryCount => Volatile.Read(ref _geometryRetryCount);
+    internal static int ReusedWindowCount => Volatile.Read(ref _reusedWindowCount);
 
     private static void BeginInFlightCapture()
     {
@@ -99,6 +114,7 @@ public static class RegionCaptureIntegration
     {
         Volatile.Write(ref _userCaptureActivityCount, 0);
         Volatile.Write(ref _geometryRetryCount, 0);
+        Volatile.Write(ref _reusedWindowCount, 0);
     }
 
     /// <summary>Bounds of the last captured region, or of all regions when several were captured.</summary>
@@ -301,18 +317,52 @@ public static class RegionCaptureIntegration
         Volatile.Write(ref _escapeWindowHandle, 0);
         Volatile.Write(ref _escapeHookArmed, false);
 
-        oldLingering?.Dispose();
+        bool synchronous = Volatile.Read(ref _shutdown) != 0;
 
-        if (hookToStop != null)
+        if (hookToStop != null && !lingerForEscapeRelease)
         {
-            if (lingerForEscapeRelease)
+            hookToStop.UpdateState(0, false);
+        }
+
+        if (synchronous)
+        {
+            oldLingering?.Dispose();
+            if (hookToStop != null)
             {
-                hookToStop.BeginLingerStop(triggeredByEscape: true);
+                if (lingerForEscapeRelease)
+                {
+                    hookToStop.BeginLingerStop(triggeredByEscape: true);
+                }
+                else
+                {
+                    hookToStop.Dispose();
+                }
             }
-            else
+            return;
+        }
+
+        if (oldLingering != null || hookToStop != null)
+        {
+            // Keep thread.Join off the UI thread so closing or parking an overlay never stalls capture completion.
+            _ = Task.Run(() =>
             {
-                hookToStop.Dispose();
-            }
+                try { oldLingering?.Dispose(); } catch { }
+                if (hookToStop != null)
+                {
+                    try
+                    {
+                        if (lingerForEscapeRelease)
+                        {
+                            hookToStop.BeginLingerStop(triggeredByEscape: true);
+                        }
+                        else
+                        {
+                            hookToStop.Dispose();
+                        }
+                    }
+                    catch { }
+                }
+            });
         }
     }
 
@@ -354,7 +404,7 @@ public static class RegionCaptureIntegration
             ActiveWindows.CopyTo(windows);
         }
 
-        if (windows.Length == 0)
+        if (windows.Length == 0 && _parkedWindow == null)
         {
             StopEscapeHook(lingerForEscapeRelease: false);
             return;
@@ -362,10 +412,26 @@ public static class RegionCaptureIntegration
 
         void RetireAllOnUiThread()
         {
+            RegionCaptureWindow? parked = _parkedWindow;
+            _parkedWindow = null;
+            if (parked != null && !parked.IsDisposed)
+            {
+                try
+                {
+                    parked.AllowReuse = false;
+                    parked.ForceCloseForShutdown();
+                }
+                catch (Exception ex)
+                {
+                    DebugHelper.WriteException(ex, "Region capture parked window shutdown failed.");
+                }
+            }
+
             foreach (RegionCaptureWindow window in windows)
             {
                 try
                 {
+                    window.AllowReuse = false;
                     window.ForceCloseForShutdown();
                 }
                 catch (Exception ex)
@@ -430,6 +496,12 @@ public static class RegionCaptureIntegration
             screenshot.CaptureCursor = false;
             // Capture the exact bounds used for all subsequent image-local coordinates.
             screenshot.RemoveOutsideScreenArea = false;
+
+            // Overlap hidden parked-window wake/resize on the UI thread with DXGI acquisition on the worker thread.
+            if (OperatingSystem.IsWindows() && _parkedWindow != null)
+            {
+                Dispatcher.UIThread.Post(() => PrepareParkedWindowForIncomingCapture(bounds), DispatcherPriority.Send);
+            }
 
             // Perform DXGI/GDI acquisition and producer D3D11_QUERY_EVENT polling off the UI/render thread.
             AvaloniaRegionCaptureRequest? request = await Task.Run(() =>
@@ -676,6 +748,113 @@ public static class RegionCaptureIntegration
         return Size.Empty;
     }
 
+    private static bool HasGeometryTestOverrides() =>
+        RegionCaptureFixedScale.ResolveAnchorOverride != null || RegionCaptureFixedScale.NativeGeometryOverride != null;
+
+    private static void PrepareParkedWindowForIncomingCapture(Rectangle bounds)
+    {
+        RegionCaptureWindow? parked = _parkedWindow;
+        if (parked == null || parked.IsDisposed || !parked.IsParkedForReuse || !parked.WasTrimmedForIdle ||
+            ActiveWindowCount > 0 || HasGeometryTestOverrides() || _parkedBounds != bounds)
+        {
+            return;
+        }
+
+        parked.PreResizeFromIdleTrim(bounds);
+    }
+
+    private static void DisposeParkedWindowOnUi()
+    {
+        RegionCaptureWindow? parked = _parkedWindow;
+        _parkedWindow = null;
+        if (parked != null && !parked.IsDisposed)
+        {
+            parked.AllowReuse = false;
+            try { parked.ForceCloseForShutdown(); } catch { }
+        }
+    }
+
+    /// <summary>
+    /// Shrinks the parked hidden overlay window's ANGLE swapchain down to 1x1 off-screen while idle so
+    /// idle commit stays minimal while keeping XAML, EditorView, and the DPI-locked HWND warm.
+    /// </summary>
+    public static Task TrimParkedWindowForIdleAsync()
+    {
+        if (!OperatingSystem.IsWindows() || Volatile.Read(ref _shutdown) != 0 || _parkedWindow == null)
+        {
+            return Task.CompletedTask;
+        }
+
+        return Dispatcher.UIThread.InvokeAsync(async () =>
+        {
+            if (Volatile.Read(ref _shutdown) != 0 || ActiveWindowCount > 0 || IsCaptureInFlight)
+            {
+                return;
+            }
+
+            RegionCaptureWindow? parked = _parkedWindow;
+            if (parked == null || parked.IsDisposed || !parked.IsParkedForReuse || parked.WasTrimmedForIdle)
+            {
+                return;
+            }
+
+            await parked.TrimSwapchainForIdleAsync();
+        }, DispatcherPriority.Background);
+    }
+
+    private static string GetScreenSetup()
+    {
+        if (!OperatingSystem.IsWindows()) return string.Empty;
+
+        StringBuilder setup = new();
+        EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (IntPtr monitor, IntPtr _, IntPtr _, IntPtr _) =>
+        {
+            try
+            {
+                MONITORINFO info = new() { cbSize = Marshal.SizeOf<MONITORINFO>() };
+                GetMonitorInfo(monitor, ref info);
+                if (GetDpiForMonitor(monitor, 0, out uint dpiX, out uint dpiY) != 0) dpiX = dpiY = 0;
+                setup.Append(info.rcMonitor.left).Append(',').Append(info.rcMonitor.top).Append(',')
+                    .Append(info.rcMonitor.right).Append(',').Append(info.rcMonitor.bottom).Append('@')
+                    .Append(dpiX).Append(',').Append(dpiY).Append(';');
+                return true;
+            }
+            catch
+            {
+                setup.Append("error;");
+                return false;
+            }
+        }, IntPtr.Zero);
+
+        return setup.ToString();
+    }
+
+    private delegate bool MonitorEnumProc(IntPtr monitor, IntPtr dc, IntPtr rect, IntPtr data);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT
+    {
+        public int left, top, right, bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MONITORINFO
+    {
+        public int cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumDisplayMonitors(IntPtr dc, IntPtr clip, MonitorEnumProc callback, IntPtr data);
+
+    [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW")]
+    private static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO info);
+
+    [DllImport("shcore.dll")]
+    private static extern int GetDpiForMonitor(IntPtr monitor, int dpiType, out uint dpiX, out uint dpiY);
+
     public static Task<AvaloniaRegionCaptureResult?> CaptureAsync(AvaloniaRegionCaptureRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -686,7 +865,10 @@ public static class RegionCaptureIntegration
             throw new ArgumentException("Either Screenshot or GpuSnapshot must be provided.", nameof(request));
         }
 
-        NotifyUserCaptureStarted();
+        if (!request.Prewarm)
+        {
+            NotifyUserCaptureStarted();
+        }
 
         if (Volatile.Read(ref _shutdown) != 0)
         {
@@ -711,8 +893,11 @@ public static class RegionCaptureIntegration
         bool inFlightStarted = false;
         try
         {
-            BeginInFlightCapture();
-            inFlightStarted = true;
+            if (!request.Prewarm)
+            {
+                BeginInFlightCapture();
+                inFlightStarted = true;
+            }
             request.Diagnostics?.RecordDispatchPosted();
 
             Dispatcher.UIThread.Post(async () =>
@@ -733,6 +918,12 @@ public static class RegionCaptureIntegration
                 request.Diagnostics?.RecordUiThreadStart();
                 ImageEditorIntegration.Initialize();
 
+                bool allowReuseForCapture = OperatingSystem.IsWindows() && !HasGeometryTestOverrides() && ActiveWindowCount == 0;
+                DpiAnchorInfo currentAnchor = allowReuseForCapture ? RegionCaptureFixedScale.ResolveAnchor(request.ScreenBounds) : default;
+                string currentScreens = allowReuseForCapture ? GetScreenSetup() : string.Empty;
+                CultureInfo currentCulture = CultureInfo.CurrentUICulture;
+                ThemeVariant currentTheme = ThemeManager.GetCurrentTheme();
+
                 for (int attempt = 0; attempt < MaxAttempts; attempt++)
                 {
                     if (Volatile.Read(ref _shutdown) != 0)
@@ -744,23 +935,68 @@ public static class RegionCaptureIntegration
                         return;
                     }
 
-                    bool canRetry = attempt == 0;
+                    bool canRetry = attempt == 0 && !request.Prewarm;
                     if (attempt > 0)
                     {
                         request.Diagnostics?.ResetForRetry();
                     }
                     request.Diagnostics?.RecordWindowCtorStart();
 
-                    window = new RegionCaptureWindow(request, canRetryGeometryMismatch: canRetry, retryGpuReplacements);
-                    retryGpuReplacements = null;
-                    if (!TryRegisterWindow(window))
+                    bool reused = false;
+                    if (attempt == 0 && allowReuseForCapture && !request.Prewarm && _parkedWindow != null)
                     {
+                        RegionCaptureWindow parked = _parkedWindow;
+                        _parkedWindow = null;
+
+                        bool fingerprintMatches =
+                            !parked.IsDisposed &&
+                            parked.HasOpenedOnce &&
+                            parked.IsParkedForReuse &&
+                            parked.TryGetPlatformHandle() != null &&
+                            _parkedBounds == request.ScreenBounds &&
+                            _parkedHasAnchorDpi == currentAnchor.HasExpectedDpi &&
+                            _parkedAnchorDpi == currentAnchor.ExpectedDpi &&
+                            _parkedScreenSetup == currentScreens &&
+                            Equals(_parkedCulture, currentCulture) &&
+                            Equals(_parkedTheme, currentTheme);
+
+                        if (fingerprintMatches)
+                        {
+                            window = parked;
+                            window.AllowReuse = true;
+                            window.RebindForReuse(request, canRetryGeometryMismatch: canRetry);
+                            reused = true;
+                            Interlocked.Increment(ref _reusedWindowCount);
+                        }
+                        else
+                        {
+                            parked.AllowReuse = false;
+                            try { parked.ForceCloseForShutdown(); } catch { }
+                        }
+                    }
+                    else if (attempt == 0 && !allowReuseForCapture && _parkedWindow != null)
+                    {
+                        DisposeParkedWindowOnUi();
+                    }
+
+                    if (!reused)
+                    {
+                        window = new RegionCaptureWindow(request, canRetryGeometryMismatch: canRetry, retryGpuReplacements)
+                        {
+                            AllowReuse = allowReuseForCapture
+                        };
+                        retryGpuReplacements = null;
+                    }
+
+                    if (!request.Prewarm && !TryRegisterWindow(window!))
+                    {
+                        window!.AllowReuse = false;
                         try { window.ForceCloseForShutdown(); } catch { }
                         completion.TrySetResult(null);
                         return;
                     }
 
-                    AvaloniaRegionCaptureResult? result = await window.CaptureAsync();
+                    AvaloniaRegionCaptureResult? result = await window!.CaptureAsync();
                     if (window.GeometryRetryRequested && canRetry)
                     {
                         if (Volatile.Read(ref _shutdown) != 0)
@@ -832,7 +1068,32 @@ public static class RegionCaptureIntegration
                         continue;
                     }
 
-                    LogCaptureEnd(window.EndReason, result, start);
+                    if (!request.Prewarm)
+                    {
+                        LogCaptureEnd(window.EndReason, result, start, reused);
+                    }
+
+                    if (allowReuseForCapture &&
+                        Volatile.Read(ref _shutdown) == 0 &&
+                        window.IsParkedForReuse &&
+                        !window.IsDisposed &&
+                        window.TryGetPlatformHandle() != null &&
+                        _parkedWindow == null)
+                    {
+                        _parkedWindow = window;
+                        _parkedBounds = request.ScreenBounds;
+                        _parkedAnchorDpi = currentAnchor.ExpectedDpi;
+                        _parkedHasAnchorDpi = currentAnchor.HasExpectedDpi;
+                        _parkedScreenSetup = currentScreens;
+                        _parkedCulture = currentCulture;
+                        _parkedTheme = currentTheme;
+                    }
+                    else if (!window.IsDisposed)
+                    {
+                        window.AllowReuse = false;
+                        try { window.ForceCloseForShutdown(); } catch { }
+                    }
+
                     completion.TrySetResult(result);
                     return;
                 }
@@ -843,8 +1104,11 @@ public static class RegionCaptureIntegration
             }
             catch (Exception ex)
             {
-                try { DebugHelper.WriteLine($"Region capture ended: failed after {ElapsedMilliseconds(start)} ms ({ex.GetType().Name}: {ex.Message})."); }
-                catch { } // Logging only: the failure below must still reach the caller.
+                if (!request.Prewarm)
+                {
+                    try { DebugHelper.WriteLine($"Region capture ended: failed after {ElapsedMilliseconds(start)} ms ({ex.GetType().Name}: {ex.Message})."); }
+                    catch { } // Logging only: the failure below must still reach the caller.
+                }
 
                 DxgiAngleSurfaceSource.DisposePreviewResources(retryGpuReplacements);
                 if (window == null)
@@ -854,6 +1118,7 @@ public static class RegionCaptureIntegration
                 else
                 {
                     UnregisterWindow(window);
+                    window.AllowReuse = false;
                     try { window.ForceCloseForShutdown(); } catch { }
                     if (window.PreservedRequestResourcesForRetry)
                     {
@@ -865,7 +1130,10 @@ public static class RegionCaptureIntegration
             }
             finally
             {
-                EndInFlightCapture();
+                if (inFlightStarted)
+                {
+                    EndInFlightCapture();
+                }
             }
         });
         }
@@ -881,21 +1149,22 @@ public static class RegionCaptureIntegration
 
     // One line per capture, so the log shows whether a capture was taken or cancelled and why. The warm-up does
     // not come here. It must never turn a good capture into a failed one, so nothing it does may throw.
-    private static void LogCaptureEnd(string reason, AvaloniaRegionCaptureResult? result, long start)
+    private static void LogCaptureEnd(string reason, AvaloniaRegionCaptureResult? result, long start, bool reusedWindow = false)
     {
         try
         {
             long elapsed = ElapsedMilliseconds(start);
+            string reuseTag = reusedWindow ? ", reused" : "";
 
             if (result == null)
             {
-                DebugHelper.WriteLine($"Region capture ended: {reason}, nothing captured, open {elapsed} ms.");
+                DebugHelper.WriteLine($"Region capture ended: {reason}, nothing captured, open {elapsed} ms{reuseTag}.");
                 return;
             }
 
             Rectangle area = result.ScreenRectangle;
             string annotated = result.ImageModified ? ", with annotations" : "";
-            DebugHelper.WriteLine($"Region capture ended: {reason}, captured {result.Image.Width}x{result.Image.Height} at {area.X},{area.Y}{annotated}, open {elapsed} ms.");
+            DebugHelper.WriteLine($"Region capture ended: {reason}, captured {result.Image.Width}x{result.Image.Height} at {area.X},{area.Y}{annotated}, open {elapsed} ms{reuseTag}.");
         }
         catch
         {
@@ -904,6 +1173,58 @@ public static class RegionCaptureIntegration
     }
 
     private static long ElapsedMilliseconds(long start) => (long)System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+
+    /// <summary>
+    /// Opens a tiny 64x64 off-screen prewarm overlay once on Windows (at y=-32000, non-activated, never on user monitors)
+    /// to initialize ANGLE EGL, Skia GrContext, shaders, XAML, and DPI locking, then parks the hidden 1x1 window so the
+    /// very first user capture hits the warm reusable path with zero idle ActiveWindowCount.
+    /// </summary>
+    public static async Task WarmUpParkedAsync(CancellationToken token = default)
+    {
+        if (token.IsCancellationRequested || Volatile.Read(ref _shutdown) != 0 ||
+            HasUserCaptureActivity || IsCaptureInFlight || ActiveWindowCount > 0)
+        {
+            return;
+        }
+
+        if (!OperatingSystem.IsWindows() || HasGeometryTestOverrides())
+        {
+            WarmUp();
+            return;
+        }
+
+        Rectangle screenBounds = CaptureHelpers.GetScreenBounds();
+        if (screenBounds.Width <= 0 || screenBounds.Height <= 0 || screenBounds.Y < -31900)
+        {
+            WarmUp();
+            return;
+        }
+
+        SKBitmap tiny = new(new SKImageInfo(64, 64, SKColorType.Bgra8888, SKAlphaType.Premul));
+        tiny.Erase(new SKColor(32, 32, 32, 255));
+        AvaloniaRegionCaptureRequest prewarmRequest = new()
+        {
+            Screenshot = tiny,
+            ScreenshotIsOpaque = true,
+            ScreenBounds = screenBounds,
+            RegionCaptureOptions = new RegionCaptureOptions { DetectWindows = false, ShowMagnifier = false, ShowInfo = false },
+            ImageEditorOptions = new ImageEditorOptions(),
+            EnableAnnotations = true,
+            AllowMultipleRegions = false,
+            Prewarm = true
+        };
+
+        try
+        {
+            AvaloniaRegionCaptureResult? res = await CaptureAsync(prewarmRequest);
+            res?.Image.Dispose();
+        }
+        catch (Exception e)
+        {
+            DebugHelper.WriteException(e, "Region capture off-screen prewarm failed; falling back to hidden warm-up.");
+            WarmUp();
+        }
+    }
 
     /// <summary>
     /// Builds a region capture window once without showing it, so the first capture after startup does not pay

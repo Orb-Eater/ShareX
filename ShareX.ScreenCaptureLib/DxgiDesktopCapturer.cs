@@ -129,9 +129,10 @@ public static unsafe partial class DxgiDesktopCapturer
 
     // Keep a bounded pool of pinned buffers for repeated desktop/crop sizes without inflating burst commit.
     private static readonly object PoolLock = new();
-    private static readonly List<byte[]> _bufferPool = [];
+    private static readonly Dictionary<int, Stack<byte[]>> _bufferPools = [];
     private static long _totalPooledBytes;
     private static int _poolEpoch;
+    private const int MaxBuffersPerSize = 1;
     private const int MaxPooledBuffers = 2;
     private const long MaxTotalPooledBytes = 64L * 1024 * 1024;
     private const long MaxCachedSubrectStagingPixels = 4_000_000;
@@ -1635,27 +1636,35 @@ public static unsafe partial class DxgiDesktopCapturer
         lock (PoolLock)
         {
             epoch = _poolEpoch;
-            int bestIndex = -1;
-            int bestLength = int.MaxValue;
-            for (int i = 0; i < _bufferPool.Count; i++)
+            if (_bufferPools.TryGetValue(byteCount, out Stack<byte[]>? exactStack) && exactStack.Count > 0)
             {
-                int len = _bufferPool[i].Length;
-                if (len >= byteCount && len <= maxReuseBytes && len < bestLength)
-                {
-                    bestLength = len;
-                    bestIndex = i;
-                }
-            }
-
-            if (bestIndex >= 0)
-            {
-                buffer = _bufferPool[bestIndex];
-                _bufferPool.RemoveAt(bestIndex);
+                buffer = exactStack.Pop();
                 _totalPooledBytes -= buffer.Length;
+                if (exactStack.Count == 0) _bufferPools.Remove(byteCount);
             }
             else
             {
-                buffer = GC.AllocateUninitializedArray<byte>(byteCount, pinned: true);
+                int bestKey = -1;
+                foreach (KeyValuePair<int, Stack<byte[]>> kv in _bufferPools)
+                {
+                    if (kv.Value.Count > 0 && kv.Key >= byteCount && kv.Key <= maxReuseBytes &&
+                        (bestKey < 0 || kv.Key < bestKey))
+                    {
+                        bestKey = kv.Key;
+                    }
+                }
+
+                if (bestKey >= 0)
+                {
+                    Stack<byte[]> stack = _bufferPools[bestKey];
+                    buffer = stack.Pop();
+                    _totalPooledBytes -= buffer.Length;
+                    if (stack.Count == 0) _bufferPools.Remove(bestKey);
+                }
+                else
+                {
+                    buffer = GC.AllocateUninitializedArray<byte>(byteCount, pinned: true);
+                }
             }
         }
 
@@ -1696,12 +1705,22 @@ public static unsafe partial class DxgiDesktopCapturer
         {
             if (epoch != _poolEpoch) return;
             if (buffer.Length > MaxTotalPooledBytes) return;
-            if (_bufferPool.Count >= MaxPooledBuffers || _totalPooledBytes + buffer.Length > MaxTotalPooledBytes)
+            int totalBuffers = 0;
+            foreach (Stack<byte[]> s in _bufferPools.Values) totalBuffers += s.Count;
+            if (totalBuffers >= MaxPooledBuffers || _totalPooledBytes + buffer.Length > MaxTotalPooledBytes)
             {
                 return;
             }
-            _bufferPool.Add(buffer);
-            _totalPooledBytes += buffer.Length;
+            if (!_bufferPools.TryGetValue(buffer.Length, out Stack<byte[]>? stack))
+            {
+                stack = new Stack<byte[]>(MaxBuffersPerSize);
+                _bufferPools[buffer.Length] = stack;
+            }
+            if (stack.Count < MaxBuffersPerSize)
+            {
+                stack.Push(buffer);
+                _totalPooledBytes += buffer.Length;
+            }
         }
     }
 
@@ -1710,7 +1729,7 @@ public static unsafe partial class DxgiDesktopCapturer
         lock (PoolLock)
         {
             _poolEpoch++;
-            _bufferPool.Clear();
+            _bufferPools.Clear();
             _totalPooledBytes = 0;
         }
     }
@@ -2098,7 +2117,8 @@ internal sealed class DxgiGpuOutputTile : IDisposable
 public sealed class DxgiGpuDesktopSnapshot : IDisposable
 {
     private readonly List<DxgiGpuOutputTile> _tiles;
-    private int _disposed;
+    private int _refCount = 1;
+    private int _ownerDisposed;
 
     internal DxgiGpuDesktopSnapshot(Rectangle virtualBounds, List<DxgiGpuOutputTile> tiles)
     {
@@ -2126,7 +2146,29 @@ public sealed class DxgiGpuDesktopSnapshot : IDisposable
     public int Width => VirtualBounds.Width;
     public int Height => VirtualBounds.Height;
     internal IReadOnlyList<DxgiGpuOutputTile> Tiles => _tiles;
-    internal bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+    internal bool IsDisposed => Volatile.Read(ref _refCount) <= 0;
+
+    /// <summary>
+    /// Retains an additional reference for an in-flight off-UI readback (such as deferred overlay Ctrl+C)
+    /// so closing/parking the overlay cannot dispose readback textures mid-copy. Pair with <see cref="ReleaseLease"/>.
+    /// </summary>
+    internal bool TryRetainLease()
+    {
+        while (true)
+        {
+            int current = Volatile.Read(ref _refCount);
+            if (current <= 0) return false;
+            if (Interlocked.CompareExchange(ref _refCount, current + 1, current) == current)
+            {
+                return true;
+            }
+        }
+    }
+
+    internal void ReleaseLease()
+    {
+        ReleaseRef();
+    }
 
     /// <summary>Reads only the requested image-local sub-rectangle from the immutable readback textures.</summary>
     public SKBitmap ReadbackSubrect(Rectangle localSubrect)
@@ -2156,7 +2198,13 @@ public sealed class DxgiGpuDesktopSnapshot : IDisposable
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        if (Interlocked.Exchange(ref _ownerDisposed, 1) != 0) return;
+        ReleaseRef();
+    }
+
+    private void ReleaseRef()
+    {
+        if (Interlocked.Decrement(ref _refCount) != 0) return;
         foreach (DxgiGpuOutputTile tile in _tiles)
         {
             tile.Dispose();

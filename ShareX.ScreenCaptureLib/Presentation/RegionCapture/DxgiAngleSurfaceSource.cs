@@ -91,6 +91,7 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
 
     private readonly object _sync = new();
     private readonly DxgiGpuDesktopSnapshot _snapshot;
+    private readonly bool _tilesCoverWholeCanvas;
     private readonly RegionCaptureSessionDiagnostics? _diagnostics;
     private readonly Action? _requestInvalidateVisual;
 
@@ -127,6 +128,16 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         _snapshot = snapshot ?? throw new ArgumentNullException(nameof(snapshot));
         _diagnostics = diagnostics;
         _requestInvalidateVisual = requestInvalidateVisual;
+        long coveredPixels = 0;
+        foreach (DxgiGpuOutputTile tile in _snapshot.Tiles)
+        {
+            System.Drawing.Rectangle inter = System.Drawing.Rectangle.Intersect(_snapshot.VirtualBounds, tile.Bounds);
+            if (inter.Width > 0 && inter.Height > 0)
+            {
+                coveredPixels += (long)inter.Width * inter.Height;
+            }
+        }
+        _tilesCoverWholeCanvas = coveredPixels == (long)_snapshot.Width * _snapshot.Height;
         if (initialReplacementResources != null)
         {
             _pendingReplacementResources = initialReplacementResources;
@@ -470,13 +481,26 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         canvas.Save();
         canvas.ClipRect(canvasRect);
 
-        // Always start at opaque black; never elide the clear without an explicit full-coverage guarantee.
-        using (SKPaint bgPaint = new()
+        // Skip the full-canvas black clear when disjoint opaque tiles provably cover 100% of the canvas.
+        bool skipClear = _tilesCoverWholeCanvas && opacity >= 0.999f && blendingMode == BitmapBlendingMode.SourceOver;
+        if (skipClear)
         {
-            Color = new SKColor(0, 0, 0, (byte)(255 * opacity)),
-            BlendMode = blendingMode.ToSKBlendMode()
-        })
+            foreach (TileBinding binding in _bindings!)
+            {
+                if (binding.Image == null)
+                {
+                    skipClear = false;
+                    break;
+                }
+            }
+        }
+        if (!skipClear)
         {
+            using SKPaint bgPaint = new()
+            {
+                Color = new SKColor(0, 0, 0, (byte)(255 * opacity)),
+                BlendMode = blendingMode.ToSKBlendMode()
+            };
             canvas.DrawRect(canvasRect, bgPaint);
         }
 

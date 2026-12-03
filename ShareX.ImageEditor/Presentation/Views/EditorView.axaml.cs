@@ -1322,6 +1322,56 @@ namespace ShareX.ImageEditor.Presentation.Views
         }
 
         /// <summary>Releases the large raster buffers owned by an embedded workspace.</summary>
+        public void ResetWorkspaceForReuse()
+        {
+            if (_workspaceDisposed)
+            {
+                return;
+            }
+
+            _pendingAutoCopyImageVersion++;
+            _materializeCpuSource = null;
+            _onCpuSourceMaterialized = null;
+            _onBeforeFirstUserEdit = null;
+            _effectBrowserPanel?.CancelPendingSearchFocus();
+            _cancelPendingImageInsertion?.Invoke();
+            for (int i = 0; i < 8 && CancelActiveInteractionOrSelection(); i++) { }
+            _zoomController.ResetScrollViewerOffset();
+            ClearEffectPreviewCache();
+            ReleaseAnnotationDisplayBitmaps();
+            _editorContextMenu?.Close();
+
+            if (this.FindControl<Canvas>("AnnotationCanvas") is { } annotationCanvas)
+            {
+                annotationCanvas.Children.Clear();
+            }
+
+            _selectionController.ClearSelection();
+            this.FindControl<SpotlightOverlayControl>("SpotlightOverlayControl")?.UpdateSpotlights([], null, 1, 1);
+
+            _suppressNextHistoryDirtyMark = true;
+            try
+            {
+                _canvasControl?.ClearSourceImmediate();
+                _editorCore.ClearForReuse();
+            }
+            finally
+            {
+                _suppressNextHistoryDirtyMark = false;
+            }
+
+            if (DataContext is MainViewModel vm)
+            {
+                vm.IsDirty = false;
+                vm.HasAnnotations = false;
+                vm.HasSelectedAnnotation = false;
+                vm.SelectedAnnotation = null;
+                vm.UpdateCoreHistoryState(false, false);
+                vm.DismissNotification();
+            }
+        }
+
+        /// <summary>Releases the large raster buffers owned by an embedded workspace.</summary>
         public void DisposeWorkspace()
         {
             if (_workspaceDisposed)
