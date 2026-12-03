@@ -78,6 +78,9 @@ public static class RegionCaptureIntegration
     internal static int GeometryRetryCount => Volatile.Read(ref _geometryRetryCount);
     internal static int ReusedWindowCount => Volatile.Read(ref _reusedWindowCount);
 
+    public static bool IsParkedOrMaintenanceWindow(Avalonia.Controls.Window window) =>
+        window is RegionCaptureWindow rcw && (rcw.IsParkedForReuse || rcw.IsInternalMaintenanceShow);
+
     private static void BeginInFlightCapture()
     {
         if (Interlocked.Increment(ref _inFlightCaptureCount) == 1)
@@ -1200,10 +1203,12 @@ public static class RegionCaptureIntegration
             return;
         }
 
-        SKBitmap tiny = new(new SKImageInfo(64, 64, SKColorType.Bgra8888, SKAlphaType.Premul));
-        tiny.Erase(new SKColor(32, 32, 32, 255));
+        DxgiGpuDesktopSnapshot? warmupGpu = DxgiDesktopCapturer.TryCreateWarmupGpuSnapshot(screenBounds);
+        SKBitmap? tiny = warmupGpu == null ? new SKBitmap(new SKImageInfo(64, 64, SKColorType.Bgra8888, SKAlphaType.Premul)) : null;
+        tiny?.Erase(new SKColor(32, 32, 32, 255));
         AvaloniaRegionCaptureRequest prewarmRequest = new()
         {
+            GpuSnapshot = warmupGpu,
             Screenshot = tiny,
             ScreenshotIsOpaque = true,
             ScreenBounds = screenBounds,

@@ -203,7 +203,7 @@ namespace ShareX.HelpersLib
             }
         }
 
-        public sealed class PreparedClipboardImage : IDisposable
+        internal sealed class PreparedClipboardImage : IDisposable
         {
             internal IntPtr PngHandle;
             internal IntPtr DibHandle;
@@ -264,7 +264,7 @@ namespace ShareX.HelpersLib
                     image.ReusableForDefaultSave = false;
                 }
 
-                image.DibHandle = CreateDibHGlobal(img, isOpaque, out int dibBytes);
+                image.DibHandle = CreateDibHGlobalCore(img, isOpaque, out int dibBytes);
                 string html = CreateImageHtml(fileName);
                 if (html != null) image.HtmlHandle = WindowsClipboard.AllocHGlobal(Encoding.UTF8.GetBytes(html + "\0"));
                 image.Size = $"{img.Width}x{img.Height}";
@@ -275,7 +275,12 @@ namespace ShareX.HelpersLib
             catch { image.Dispose(); throw; }
         }
 
-        private static IntPtr CreateDibHGlobal(Image img, bool knownOpaque, out int byteCount)
+        private static IntPtr CreateDibHGlobal(Image img, out int byteCount)
+        {
+            return CreateDibHGlobalCore(img, knownOpaque: false, out byteCount);
+        }
+
+        private static IntPtr CreateDibHGlobalCore(Image img, bool knownOpaque, out int byteCount)
         {
             if (HelpersOptions.UseAlternativeClipboardCopyImage && !HelpersOptions.DefaultCopyImageFillBackground)
             {

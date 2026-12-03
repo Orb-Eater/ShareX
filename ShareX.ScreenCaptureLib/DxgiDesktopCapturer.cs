@@ -890,6 +890,70 @@ public static unsafe partial class DxgiDesktopCapturer
     internal static void IncrementLiveSnapshotCount() => Interlocked.Increment(ref _liveSnapshotCount);
     internal static void DecrementLiveSnapshotCount() => Interlocked.Decrement(ref _liveSnapshotCount);
 
+    /// <summary>
+    /// Creates a tiny 16x16 hardware D3D11 shared-texture snapshot during startup prewarm so ANGLE's
+    /// EGL/D3D11 interop and Skia texture shaders compile off-screen before the first user capture.
+    /// </summary>
+    internal static DxgiGpuDesktopSnapshot? TryCreateWarmupGpuSnapshot(Rectangle virtualBounds)
+    {
+        if (!OperatingSystem.IsWindows() || virtualBounds.Width <= 0 || virtualBounds.Height <= 0)
+        {
+            return null;
+        }
+
+        lock (SyncLock)
+        {
+            if (_shutdown) return null;
+
+            try
+            {
+                if (!EnsureTopologyLocked(out _)) return null;
+
+                OutputSlot? slot = _outputs.Find(o => !o.IsHdr);
+                if (slot == null || !slot.Adapter.EnsureDevice()) return null;
+
+                ID3D11Device device = slot.Adapter.Device!;
+                int w = Math.Min(16, virtualBounds.Width);
+                int h = Math.Min(16, virtualBounds.Height);
+                ID3D11Texture2D? readback = null;
+                ID3D11Texture2D? preview = null;
+                IntPtr sharedHandle = IntPtr.Zero;
+                bool isNt = false;
+                try
+                {
+                    readback = CreatePrivateReadbackTexture(device, w, h);
+                    preview = CreateSharedPreviewTexture(device, w, h, out sharedHandle, out isNt);
+                    if (!SignalAndWaitProducerEventsLocked([slot.Adapter]))
+                    {
+                        if (isNt && sharedHandle != IntPtr.Zero) CloseSharedNtHandle(sharedHandle);
+                        preview.Dispose();
+                        readback.Dispose();
+                        return null;
+                    }
+
+                    Rectangle tileBounds = new(virtualBounds.X, virtualBounds.Y, w, h);
+                    DxgiGpuOutputTile tile = new(slot.Adapter, readback, preview, sharedHandle, isNt,
+                        tileBounds, ModeRotation.Identity, w, h);
+                    readback = null;
+                    preview = null;
+                    sharedHandle = IntPtr.Zero;
+                    return new DxgiGpuDesktopSnapshot(virtualBounds, [tile]);
+                }
+                catch
+                {
+                    if (isNt && sharedHandle != IntPtr.Zero) CloseSharedNtHandle(sharedHandle);
+                    preview?.Dispose();
+                    readback?.Dispose();
+                    return null;
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+    }
+
     private static int _trimIdleCount;
     internal static int TrimIdleCount => Volatile.Read(ref _trimIdleCount);
 
@@ -2106,6 +2170,7 @@ internal sealed class DxgiGpuOutputTile : IDisposable
             }
             PreviewTexture.Dispose();
             ReadbackTexture.Dispose();
+            try { Adapter.Context?.Flush(); } catch { }
             Adapter.Release();
         }
     }

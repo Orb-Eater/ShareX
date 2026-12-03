@@ -75,6 +75,7 @@ public partial class RegionCaptureWindow : Window
     internal bool IsDisposed => _disposed;
     internal bool IsParkedForReuse { get; private set; }
     internal bool WasTrimmedForIdle { get; private set; }
+    internal bool IsInternalMaintenanceShow { get; private set; }
     private DrawingRectangle _appliedScreenBounds;
 
     /// <summary>How the capture ended, for the log. Stays at its default when the window was closed from outside.</summary>
@@ -99,6 +100,8 @@ public partial class RegionCaptureWindow : Window
     private EditorView _editorWorkspace = null!;
     private MainViewModel? _viewModel;
     private ImageEditorOptions? _boundEditorOptions;
+    private bool _boundEnableAnnotations;
+    private string? _boundToolbarSignature;
     private Grid _regionInputSurface = null!;
     private RegionSelectionOverlay _regionOverlay = null!;
     private AvaloniaCanvas _regionResizeNodeCanvas = null!;
@@ -225,6 +228,7 @@ public partial class RegionCaptureWindow : Window
         _imageWidth = Math.Max(1, request.ScreenBounds.Width);
         _imageHeight = Math.Max(1, request.ScreenBounds.Height);
         _clipCursorEnabled = request.RegionCaptureOptions.ActiveMonitorMode && !request.Prewarm;
+        IsInternalMaintenanceShow = request.Prewarm;
         Activated += OnWindowActivated;
         Deactivated += OnWindowDeactivated;
         InitializeCaptureWorkspace();
@@ -358,7 +362,8 @@ public partial class RegionCaptureWindow : Window
         _pointerInfoPanel.IsVisible = request.RegionCaptureOptions.ShowInfo;
         _magnifierPanel.IsVisible = _magnifierView.IsVisible || _pointerInfoPanel.IsVisible;
 
-        if (_viewModel == null || !ReferenceEquals(_boundEditorOptions, request.ImageEditorOptions))
+        bool viewModelRecreated = _viewModel == null || !ReferenceEquals(_boundEditorOptions, request.ImageEditorOptions);
+        if (viewModelRecreated)
         {
             if (_viewModel != null)
             {
@@ -392,10 +397,16 @@ public partial class RegionCaptureWindow : Window
             _viewModel.Zoom = 1;
         }
 
-        _viewModel.SetHostToolbarItems(request.EnableAnnotations
-            ? RegionCaptureToolbar.CreateItems(request.RegionCaptureOptions.ToolbarItems)
-            : []);
-        _viewModel.SetActiveHostToolbarItem(RegionCaptureToolbar.GetItemId(_regionShape));
+        string toolbarSig = BuildToolbarSignature(request.EnableAnnotations, request.RegionCaptureOptions.ToolbarItems);
+        if (viewModelRecreated || _boundEnableAnnotations != request.EnableAnnotations || !string.Equals(_boundToolbarSignature, toolbarSig, StringComparison.Ordinal))
+        {
+            _boundEnableAnnotations = request.EnableAnnotations;
+            _boundToolbarSignature = toolbarSig;
+            _viewModel!.SetHostToolbarItems(request.EnableAnnotations
+                ? RegionCaptureToolbar.CreateItems(request.RegionCaptureOptions.ToolbarItems)
+                : []);
+        }
+        _viewModel!.SetActiveHostToolbarItem(RegionCaptureToolbar.GetItemId(_regionShape));
         _viewModel.SetHostToolbarToolsActive(false);
 
         request.Diagnostics?.RecordXamlLoadEnd();
@@ -1113,6 +1124,8 @@ public partial class RegionCaptureWindow : Window
             UseContinueWorkflow = false,
             AllowAutoExpandCanvas = false
         };
+        _boundEnableAnnotations = _request.EnableAnnotations;
+        _boundToolbarSignature = BuildToolbarSignature(_request.EnableAnnotations, _request.RegionCaptureOptions.ToolbarItems);
         _viewModel.SetHostToolbarItems(_request.EnableAnnotations
             ? RegionCaptureToolbar.CreateItems(_request.RegionCaptureOptions.ToolbarItems)
             : []);
@@ -1149,6 +1162,33 @@ public partial class RegionCaptureWindow : Window
         _viewModel.SetActiveHostToolbarItem(RegionCaptureToolbar.GetItemId(_regionShape));
         _viewModel.SetHostToolbarToolsActive(false);
         Title = Localization.Strings.BaseRegionForm_InitializeComponent_Region_capture;
+    }
+
+    private static string BuildToolbarSignature(bool enableAnnotations, IReadOnlyList<ImageEditorToolbarItemOptions>? items)
+    {
+        if (!enableAnnotations)
+        {
+            return "off";
+        }
+
+        if (items == null || items.Count == 0)
+        {
+            return "default";
+        }
+
+        System.Text.StringBuilder sb = new(items.Count * 24);
+        for (int i = 0; i < items.Count; i++)
+        {
+            ImageEditorToolbarItemOptions item = items[i];
+            sb.Append(item.Id).Append('|')
+                .Append(item.BeginGroup.HasValue ? (item.BeginGroup.Value ? '1' : '0') : 'n').Append('|')
+                .Append(item.SpacerWidth).Append('|')
+                .Append(item.HideSpacerLine ? '1' : '0').Append('|')
+                .Append(item.IsVisible ? '1' : '0').Append('|')
+                .Append(item.Hotkey).Append('|')
+                .Append(item.SecondaryHotkey ?? "\0").Append(';');
+        }
+        return sb.ToString();
     }
 
     private void ApplyMagnifierShape()
@@ -3732,7 +3772,14 @@ public partial class RegionCaptureWindow : Window
         try
         {
             // Hide first (0 ms with DWMWA_TRANSITIONS_FORCEDISABLED) so screen is clear immediately.
-            Hide();
+            try
+            {
+                Hide();
+            }
+            finally
+            {
+                IsInternalMaintenanceShow = false;
+            }
             ReleaseCursorClip();
             RegionCaptureIntegration.UnregisterWindow(this);
             _request?.Diagnostics?.PublishOnce();
@@ -3804,6 +3851,7 @@ public partial class RegionCaptureWindow : Window
             Height = 1;
             Helpers.EnsureWindowPosition(this, -32000, -32000);
             WasTrimmedForIdle = true;
+            IsInternalMaintenanceShow = true;
             Show();
 
             Compositor? compositor = ElementComposition.GetElementVisual(this)?.Compositor;
@@ -3811,6 +3859,11 @@ public partial class RegionCaptureWindow : Window
             {
                 InvalidateVisual();
                 await Task.WhenAny(compositor.RequestCompositionBatchCommitAsync().Rendered, Task.Delay(500));
+                if (!_disposed && _request == null && Volatile.Read(ref _sessionGeneration) == trimGeneration)
+                {
+                    InvalidateVisual();
+                    await Task.WhenAny(compositor.RequestCompositionBatchCommitAsync().Rendered, Task.Delay(500));
+                }
             }
         }
         catch
@@ -3818,9 +3871,16 @@ public partial class RegionCaptureWindow : Window
         }
         finally
         {
-            if (!_disposed && _request == null && Volatile.Read(ref _sessionGeneration) == trimGeneration)
+            try
             {
-                Hide();
+                if (!_disposed && _request == null && Volatile.Read(ref _sessionGeneration) == trimGeneration)
+                {
+                    Hide();
+                }
+            }
+            finally
+            {
+                IsInternalMaintenanceShow = false;
             }
         }
     }

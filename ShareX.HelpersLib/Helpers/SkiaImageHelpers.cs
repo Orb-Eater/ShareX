@@ -404,8 +404,8 @@ public static partial class SkiaImageHelpers
             byte* srcBase = (byte*)srcBasePtr;
             byte* dstBase = (byte*)dstBasePtr;
             int blue = bgra ? 0 : 2, red = 2 - blue;
-            bool useAvx2 = Avx2.IsSupported && width >= 10;
-            int avx2Limit = width - 10;
+            bool useAvx2 = Avx2.IsSupported && width >= 16;
+            int avx2Limit = width - 16;
             bool useSimd = Ssse3.IsSupported && width >= 6;
             int simdLimit = width - 6;
             Vector256<byte> mask256 = bgra
@@ -421,31 +421,34 @@ public static partial class SkiaImageHelpers
 
             for (int y = yStart; y < yEnd; y++)
             {
-                byte* source = srcBase + (long)(height - 1 - y) * rowBytes;
-                byte* target = dstBase + (long)y * stride;
+                byte* s = srcBase + (long)(height - 1 - y) * rowBytes;
+                byte* t = dstBase + (long)y * stride;
                 int x = 0;
 
                 if (useAvx2)
                 {
-                    for (; x <= avx2Limit; x += 8)
+                    for (; x <= avx2Limit; x += 16, s += 64, t += 48)
                     {
-                        Vector256<byte> shuf = Avx2.Shuffle(Avx.LoadVector256(source + (long)x * 4), mask256);
-                        byte* dst = target + (long)x * 3;
-                        shuf.GetLower().Store(dst);
-                        shuf.GetUpper().Store(dst + 12);
+                        Vector256<byte> s0 = Avx2.Shuffle(Avx.LoadVector256(s), mask256);
+                        Vector256<byte> s1 = Avx2.Shuffle(Avx.LoadVector256(s + 32), mask256);
+                        Vector128<byte> a = s0.GetLower();
+                        Vector128<byte> b = s0.GetUpper();
+                        Vector128<byte> c = s1.GetLower();
+                        Vector128<byte> d = s1.GetUpper();
+                        Sse2.Or(a, Sse2.ShiftLeftLogical128BitLane(b, 12)).Store(t);
+                        Sse2.Or(Sse2.ShiftRightLogical128BitLane(b, 4), Sse2.ShiftLeftLogical128BitLane(c, 8)).Store(t + 16);
+                        Sse2.Or(Sse2.ShiftRightLogical128BitLane(c, 8), Sse2.ShiftLeftLogical128BitLane(d, 4)).Store(t + 32);
                     }
                 }
 
                 if (useSimd)
                 {
-                    for (; x <= simdLimit; x += 4)
+                    for (; x <= simdLimit; x += 4, s += 16, t += 12)
                     {
-                        Ssse3.Shuffle(Sse2.LoadVector128(source + (long)x * 4), mask).Store(target + (long)x * 3);
+                        Ssse3.Shuffle(Sse2.LoadVector128(s), mask).Store(t);
                     }
                 }
 
-                byte* s = source + (long)x * 4;
-                byte* t = target + (long)x * 3;
                 for (; x < width; x++, s += 4, t += 3)
                 {
                     t[0] = s[blue];
