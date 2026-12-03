@@ -145,6 +145,7 @@ public partial class EditorSelectionController
             {
                 Dispatcher.UIThread.Post(() =>
                 {
+                    if (!ReferenceEquals(_selectedShape, balloonControl)) return;
                     ShowSpeechBalloonTextEditor(balloonControl);
                 }, DispatcherPriority.Normal);
             }

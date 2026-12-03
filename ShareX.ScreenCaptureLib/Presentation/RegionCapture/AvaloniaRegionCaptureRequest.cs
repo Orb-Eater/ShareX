@@ -69,6 +69,9 @@ public sealed class AvaloniaRegionCaptureRequest
     /// <summary>Cursor draw position in screenshot pixel coordinates.</summary>
     public Point CursorPosition { get; init; }
 
+    /// <summary>When true, opens off-screen once to warm ANGLE/XAML/JIT and parks the window without user visibility.</summary>
+    internal bool Prewarm { get; init; }
+
     internal void DisposeOwnedResources()
     {
         Screenshot?.Dispose();

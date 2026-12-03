@@ -1434,33 +1434,36 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         }
     });
 
-    private void OnTaskImageReady(WorkerTask task, DrawingBitmap image)
+    private void OnTaskImageReady(WorkerTask task, DrawingBitmap? image)
     {
-        if (image == null)
-        {
-            return;
-        }
-
         var savedPreview = task.SavedPreview;
-        DrawingBitmap imageCopy;
-
-        try
+        if (image == null && savedPreview.IsEmpty)
         {
-            // WorkerTask owns and disposes the ImageReady bitmap as soon as the event returns.
-            // Give the asynchronous Avalonia decoder its own image to avoid sharing mutable bitmap pixels.
-            imageCopy = (DrawingBitmap)image.Copy();
-        }
-        catch (Exception e)
-        {
-            DebugHelper.WriteException(e);
             return;
+        }
+
+        DrawingBitmap? imageCopy = null;
+
+        if (savedPreview.IsEmpty && image != null)
+        {
+            try
+            {
+                // WorkerTask owns and disposes the ImageReady bitmap as soon as the event returns.
+                // Give the asynchronous Avalonia decoder its own image to avoid sharing mutable bitmap pixels.
+                imageCopy = (DrawingBitmap)image.Copy();
+            }
+            catch (Exception e)
+            {
+                DebugHelper.WriteException(e);
+                return;
+            }
         }
 
         Dispatcher.UIThread.Post(() =>
         {
             if (_disposed)
             {
-                imageCopy.Dispose();
+                imageCopy?.Dispose();
                 return;
             }
 
@@ -1472,7 +1475,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             }
             else
             {
-                imageCopy.Dispose();
+                imageCopy?.Dispose();
             }
         });
     }

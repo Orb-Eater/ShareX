@@ -9,23 +9,26 @@
     <CETCompat>false</CETCompat>
     <!--
       Precompile assemblies when publishing so code does not have to be JIT compiled on first use.
-      Without it, the first region capture and other first-time actions are noticeably slower than later ones.
+      Without it, the first region capture and other first-time actions are noticeably slower than later ones,
+      and third-party JIT code adds permanent Private Commit instead of shared file-backed R2R pages.
     -->
     <PublishReadyToRun>true</PublishReadyToRun>
+    <TieredPGO>false</TieredPGO>
   </PropertyGroup>
-  <!--
-    Precompile only ShareX assemblies, which CI signs after publishing.
-    Recompiling third party assemblies would replace their files and strip the publishers' signatures.
-  -->
-  <Target Name="ExcludeThirdPartyAssembliesFromReadyToRun"
-          BeforeTargets="_PrepareForReadyToRunCompilation"
-          DependsOnTargets="_ComputeAssembliesToPostprocessOnPublish">
-    <ItemGroup>
-      <_ThirdPartyReadyToRunAssembly Include="@(ResolvedFileToPublish)"
-                                     Condition="'%(ResolvedFileToPublish.PostprocessAssembly)' == 'true' and !$([System.String]::Copy('%(ResolvedFileToPublish.Filename)').StartsWith('ShareX', StringComparison.OrdinalIgnoreCase))" />
-      <PublishReadyToRunExclude Include="@(_ThirdPartyReadyToRunAssembly->'%(Filename)%(Extension)')" />
-    </ItemGroup>
-  </Target>
+  <ItemGroup>
+    <!-- Large or non-Windows assemblies that are not on the startup or capture path, kept as IL to limit size. -->
+    <PublishReadyToRunExclude Include="Microsoft.Windows.SDK.NET.dll" />
+    <PublishReadyToRunExclude Include="BouncyCastle.Cryptography.dll" />
+    <PublishReadyToRunExclude Include="Avalonia.DesignerSupport.dll" />
+    <PublishReadyToRunExclude Include="Avalonia.FreeDesktop.dll" />
+    <PublishReadyToRunExclude Include="Avalonia.FreeDesktop.AtSpi.dll" />
+    <PublishReadyToRunExclude Include="Avalonia.Metal.dll" />
+    <PublishReadyToRunExclude Include="Avalonia.Native.dll" />
+    <PublishReadyToRunExclude Include="Avalonia.Remote.Protocol.dll" />
+    <PublishReadyToRunExclude Include="Avalonia.Vulkan.dll" />
+    <PublishReadyToRunExclude Include="Avalonia.X11.dll" />
+    <PublishReadyToRunExclude Include="Tmds.DBus.Protocol.dll" />
+  </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Avalonia" />
     <PackageReference Include="Newtonsoft.Json" />

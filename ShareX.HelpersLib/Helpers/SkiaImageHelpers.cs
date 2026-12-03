@@ -28,6 +28,7 @@ using SkiaSharp;
 using System;
 using System.Drawing;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
@@ -157,6 +158,7 @@ public static partial class SkiaImageHelpers
         return SkiaPixelBuffer.Compare(firstPixels, secondPixels);
     }
 
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     public static unsafe bool IsImageTransparent(SKBitmap bitmap)
     {
         if (TryGetDirectPixels(bitmap, out byte* direct, out int rowBytes, out _))
@@ -165,13 +167,70 @@ public static partial class SkiaImageHelpers
             // from the clipboard can carry zeros there. (The copy below keeps those bytes and so answered "yes".)
             if (bitmap.AlphaType == SKAlphaType.Opaque) return false;
             int width = bitmap.Width, height = bitmap.Height;
-            bool transparent = false;
-            for (int y = 0; y < height && !transparent; y++)
+            long totalPixels = (long)width * height;
+            if (totalPixels < 500_000 || height < 32 || Environment.ProcessorCount <= 1)
             {
-                transparent = HasTransparentPixel((uint*)(direct + checked((long)y * rowBytes)), width);
+                bool transparent = false;
+                for (int y = 0; y < height && !transparent; y++)
+                {
+                    transparent = HasTransparentPixel((uint*)(direct + checked((long)y * rowBytes)), width);
+                }
+                GC.KeepAlive(bitmap); // the rows were read through a bare pointer
+                return transparent;
             }
+
+            int bands = Math.Min(Math.Min(Environment.ProcessorCount, 8), Math.Max(1, height / 32));
+            int next = -1, pending = bands, found = 0;
+            IntPtr basePtr = (IntPtr)direct;
+            object completion = new();
+
+            void ScanWork()
+            {
+                int band;
+                while ((band = Interlocked.Increment(ref next)) < bands)
+                {
+                    if (Volatile.Read(ref found) == 0)
+                    {
+                        int y0 = (int)((long)height * band / bands);
+                        int y1 = (int)((long)height * (band + 1) / bands);
+                        byte* ptr = (byte*)basePtr;
+                        for (int y = y0; y < y1; y++)
+                        {
+                            if ((y & 15) == 0 && Volatile.Read(ref found) != 0) break;
+                            if (HasTransparentPixel((uint*)(ptr + (long)y * rowBytes), width))
+                            {
+                                Volatile.Write(ref found, 1);
+                                break;
+                            }
+                        }
+                    }
+
+                    if (Interlocked.Decrement(ref pending) == 0)
+                    {
+                        lock (completion) Monitor.Pulse(completion);
+                    }
+                }
+            }
+
+            Action scanWork = ScanWork;
+            try
+            {
+                for (int i = 1; i < bands; i++)
+                {
+                    ThreadPool.UnsafeQueueUserWorkItem(static state => state(), scanWork, preferLocal: false);
+                }
+            }
+            finally
+            {
+                ScanWork();
+                lock (completion)
+                {
+                    while (Volatile.Read(ref pending) != 0) Monitor.Wait(completion);
+                }
+            }
+
             GC.KeepAlive(bitmap); // the rows were read through a bare pointer
-            return transparent;
+            return Volatile.Read(ref found) != 0;
         }
 
         using SkiaPixelBuffer pixels = new(bitmap, true, PixelAccess.ReadOnly);
@@ -198,11 +257,29 @@ public static partial class SkiaImageHelpers
         return true;
     }
 
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     private static unsafe bool HasTransparentPixel(uint* row, int width)
     {
         const uint alphaMask = 0xFF000000;
         int index = 0;
-        if (Avx.IsSupported)
+        if (Avx2.IsSupported)
+        {
+            Vector256<uint> mask = Vector256.Create(alphaMask);
+            for (; index <= width - 32; index += 32)
+            {
+                Vector256<uint> v0 = Avx.LoadVector256(row + index);
+                Vector256<uint> v1 = Avx.LoadVector256(row + index + 8);
+                Vector256<uint> v2 = Avx.LoadVector256(row + index + 16);
+                Vector256<uint> v3 = Avx.LoadVector256(row + index + 24);
+                Vector256<uint> combined = Avx2.And(Avx2.And(v0, v1), Avx2.And(v2, v3));
+                if (!Avx.TestC(combined, mask)) return true;
+            }
+            for (; index <= width - 8; index += 8)
+            {
+                if (!Avx.TestC(Avx.LoadVector256(row + index), mask)) return true;
+            }
+        }
+        else if (Avx.IsSupported)
         {
             Vector256<uint> mask = Vector256.Create(alphaMask);
             for (; index <= width - Vector256<uint>.Count; index += Vector256<uint>.Count)
@@ -231,6 +308,7 @@ public static partial class SkiaImageHelpers
     /// SaveBMP writes after that header for an image with no see-through pixel. Null when the pixels cannot be read
     /// in place, or when a pixel is see-through (a bitmap marked opaque counts as having none).
     /// </summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     public static unsafe byte[] TryCreateOpaqueDib(SKBitmap bitmap)
     {
         if (bitmap == null || !TryGetDirectPixels(bitmap, out byte* direct, out int rowBytes, out _) || IsImageTransparent(bitmap))
@@ -241,36 +319,17 @@ public static partial class SkiaImageHelpers
         int stride = checked((checked(width * 3) + 3) / 4 * 4);
         int pixelSize = checked(stride * height);
         byte[] dib = new byte[checked(headerSize + pixelSize)];
-        BitConverter.TryWriteBytes(dib.AsSpan(0), headerSize);
-        BitConverter.TryWriteBytes(dib.AsSpan(4), width);
-        BitConverter.TryWriteBytes(dib.AsSpan(8), height);
-        BitConverter.TryWriteBytes(dib.AsSpan(12), (ushort)1);
-        BitConverter.TryWriteBytes(dib.AsSpan(14), (ushort)24);
-        BitConverter.TryWriteBytes(dib.AsSpan(20), pixelSize);
-        BitConverter.TryWriteBytes(dib.AsSpan(24), 3780);
-        BitConverter.TryWriteBytes(dib.AsSpan(28), 3780);
-
-        // No pixel is see-through, so the stored colours are already the straight ones.
-        int blue = bitmap.ColorType == SKColorType.Bgra8888 ? 0 : 2, red = 2 - blue;
         fixed (byte* output = dib)
         {
-            for (int y = 0; y < height; y++)
-            {
-                byte* source = direct + (long)(height - 1 - y) * rowBytes;
-                byte* target = output + headerSize + (long)y * stride;
-                for (int x = 0; x < width; x++, source += 4, target += 3)
-                {
-                    target[0] = source[blue];
-                    target[1] = source[1];
-                    target[2] = source[red];
-                }
-            }
+            WriteOpaqueDibPixels(direct, rowBytes, width, height, bitmap.ColorType == SKColorType.Bgra8888,
+                output, headerSize, stride, pixelSize);
         }
 
         GC.KeepAlive(bitmap); // the rows were read through a bare pointer
         return dib;
     }
 
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     internal static unsafe IntPtr TryCreateOpaqueDibHGlobal(SKBitmap bitmap, bool knownOpaque, out int byteCount)
     {
         byteCount = 0;
@@ -320,6 +379,7 @@ public static partial class SkiaImageHelpers
         }
     }
 
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     private static unsafe void WriteOpaqueDibPixels(byte* direct, int rowBytes, int width, int height, bool bgra,
         byte* output, int headerSize, int stride, int pixelSize)
     {
@@ -335,7 +395,7 @@ public static partial class SkiaImageHelpers
         BitConverter.TryWriteBytes(header.Slice(28), 3780);
 
         int padBytes = stride - width * 3;
-        int bands = (long)width * height >= 500_000 ? Math.Min(Environment.ProcessorCount, Math.Max(1, height / 64)) : 1;
+        int bands = (long)width * height >= 200_000 ? Math.Min(Environment.ProcessorCount, Math.Max(1, height / 32)) : 1;
         IntPtr srcBasePtr = (IntPtr)direct;
         IntPtr dstBasePtr = (IntPtr)(output + headerSize);
 
@@ -344,28 +404,51 @@ public static partial class SkiaImageHelpers
             byte* srcBase = (byte*)srcBasePtr;
             byte* dstBase = (byte*)dstBasePtr;
             int blue = bgra ? 0 : 2, red = 2 - blue;
+            bool useAvx2 = Avx2.IsSupported && width >= 16;
+            int avx2Limit = width - 16;
             bool useSimd = Ssse3.IsSupported && width >= 6;
             int simdLimit = width - 6;
+            Vector256<byte> mask256 = bgra
+                ? Vector256.Create(
+                    (byte)0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 0x80, 0x80, 0x80, 0x80,
+                    0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 0x80, 0x80, 0x80, 0x80)
+                : Vector256.Create(
+                    (byte)2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, 0x80, 0x80, 0x80, 0x80,
+                    2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, 0x80, 0x80, 0x80, 0x80);
             Vector128<byte> mask = bgra
                 ? Vector128.Create((byte)0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 0x80, 0x80, 0x80, 0x80)
                 : Vector128.Create((byte)2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, 0x80, 0x80, 0x80, 0x80);
 
             for (int y = yStart; y < yEnd; y++)
             {
-                byte* source = srcBase + (long)(height - 1 - y) * rowBytes;
-                byte* target = dstBase + (long)y * stride;
+                byte* s = srcBase + (long)(height - 1 - y) * rowBytes;
+                byte* t = dstBase + (long)y * stride;
                 int x = 0;
 
-                if (useSimd)
+                if (useAvx2)
                 {
-                    for (; x <= simdLimit; x += 4)
+                    for (; x <= avx2Limit; x += 16, s += 64, t += 48)
                     {
-                        Ssse3.Shuffle(Sse2.LoadVector128(source + (long)x * 4), mask).Store(target + (long)x * 3);
+                        Vector256<byte> s0 = Avx2.Shuffle(Avx.LoadVector256(s), mask256);
+                        Vector256<byte> s1 = Avx2.Shuffle(Avx.LoadVector256(s + 32), mask256);
+                        Vector128<byte> a = s0.GetLower();
+                        Vector128<byte> b = s0.GetUpper();
+                        Vector128<byte> c = s1.GetLower();
+                        Vector128<byte> d = s1.GetUpper();
+                        Sse2.Or(a, Sse2.ShiftLeftLogical128BitLane(b, 12)).Store(t);
+                        Sse2.Or(Sse2.ShiftRightLogical128BitLane(b, 4), Sse2.ShiftLeftLogical128BitLane(c, 8)).Store(t + 16);
+                        Sse2.Or(Sse2.ShiftRightLogical128BitLane(c, 8), Sse2.ShiftLeftLogical128BitLane(d, 4)).Store(t + 32);
                     }
                 }
 
-                byte* s = source + (long)x * 4;
-                byte* t = target + (long)x * 3;
+                if (useSimd)
+                {
+                    for (; x <= simdLimit; x += 4, s += 16, t += 12)
+                    {
+                        Ssse3.Shuffle(Sse2.LoadVector128(s), mask).Store(t);
+                    }
+                }
+
                 for (; x < width; x++, s += 4, t += 3)
                 {
                     t[0] = s[blue];
@@ -386,12 +469,55 @@ public static partial class SkiaImageHelpers
         }
         else
         {
-            Parallel.For(0, bands, band =>
+            // Work-stealing band dispatch (matches FastPngWriter) so a busy ThreadPool can never stall DIB generation.
+            int next = -1, pending = bands;
+            Exception failure = null;
+            object completion = new();
+
+            void Work()
             {
-                int y0 = (int)((long)height * band / bands);
-                int y1 = (int)((long)height * (band + 1) / bands);
-                CopyBand(y0, y1);
-            });
+                int band;
+                while ((band = Interlocked.Increment(ref next)) < bands)
+                {
+                    try
+                    {
+                        int y0 = (int)((long)height * band / bands);
+                        int y1 = (int)((long)height * (band + 1) / bands);
+                        CopyBand(y0, y1);
+                    }
+                    catch (Exception ex)
+                    {
+                        Interlocked.CompareExchange(ref failure, ex, null);
+                    }
+
+                    if (Interlocked.Decrement(ref pending) == 0)
+                    {
+                        lock (completion) Monitor.Pulse(completion);
+                    }
+                }
+            }
+
+            Action work = Work;
+            try
+            {
+                for (int i = 1; i < bands; i++)
+                {
+                    if (!ThreadPool.UnsafeQueueUserWorkItem(static state => state(), work, preferLocal: false))
+                    {
+                        break;
+                    }
+                }
+            }
+            finally
+            {
+                Work();
+                lock (completion)
+                {
+                    while (Volatile.Read(ref pending) != 0) Monitor.Wait(completion);
+                }
+            }
+
+            if (failure != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
         }
     }
 

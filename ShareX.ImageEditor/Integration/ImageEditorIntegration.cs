@@ -61,6 +61,18 @@ namespace ShareX.ImageEditor.Integration
 
         public static void Initialize()
         {
+            if (Dispatcher.UIThread.CheckAccess())
+            {
+                InitializeOnUiThread();
+            }
+            else
+            {
+                Dispatcher.UIThread.Invoke(InitializeOnUiThread);
+            }
+        }
+
+        private static void InitializeOnUiThread()
+        {
             Avalonia.Application application = Avalonia.Application.Current ??
                 throw new InvalidOperationException("Avalonia must be initialized before the image editor integration.");
 
@@ -98,64 +110,70 @@ namespace ShareX.ImageEditor.Integration
         private static SKBitmap? ShowEditorDialogCore(SKBitmap? imageBitmap, ImageEditorOptions options, ImageEditorCallbacks? events,
             bool taskMode, string? imageFilePath, bool openBackgroundPanel)
         {
-            Initialize();
-
             TaskCompletionSource<SKBitmap?> tcs = new TaskCompletionSource<SKBitmap?>();
 
             Dispatcher.UIThread.Post(() =>
             {
-                EditorWindow window = new EditorWindow(options);
-
-                if (imageBitmap != null)
+                try
                 {
-                    window.LoadImage(imageBitmap);
-                }
+                    InitializeOnUiThread();
+                    EditorWindow window = new EditorWindow(options);
 
-                if (window.DataContext is MainViewModel vm)
-                {
-                    string? filePath = imageFilePath ?? events?.ImageFilePath;
-
-                    if (!string.IsNullOrEmpty(filePath))
+                    if (imageBitmap != null)
                     {
-                        vm.ImageFilePath = filePath;
+                        window.LoadImage(imageBitmap);
                     }
-
-                    vm.ShowFileMenu = true;
-                    vm.ShowTaskButtons = true;
-                    vm.UseContinueWorkflow = taskMode;
-                    vm.ShowBottomToolbar = true;
-                    vm.ShowStartScreen = !taskMode;
-
-                    if (openBackgroundPanel)
-                    {
-                        vm.IsSettingsPanelOpen = true;
-                    }
-                }
-
-                SetupEvents(window, events);
-
-                window.Closed += (s, a) =>
-                {
-                    SKBitmap? result = null;
 
                     if (window.DataContext is MainViewModel vm)
                     {
-                        switch (vm.TaskResult)
+                        string? filePath = imageFilePath ?? events?.ImageFilePath;
+
+                        if (!string.IsNullOrEmpty(filePath))
                         {
-                            case MainViewModel.EditorTaskResult.Continue:
-                                result = window.GetResultBitmap();
-                                break;
-                            case MainViewModel.EditorTaskResult.ContinueNoSave:
-                                result = window.GetSourceBitmap();
-                                break;
+                            vm.ImageFilePath = filePath;
+                        }
+
+                        vm.ShowFileMenu = true;
+                        vm.ShowTaskButtons = true;
+                        vm.UseContinueWorkflow = taskMode;
+                        vm.ShowBottomToolbar = true;
+                        vm.ShowStartScreen = !taskMode;
+
+                        if (openBackgroundPanel)
+                        {
+                            vm.IsSettingsPanelOpen = true;
                         }
                     }
 
-                    tcs.SetResult(result);
-                };
+                    SetupEvents(window, events);
 
-                DesktopServices.PlaceOnMainWindowScreen(window);
-                window.Show();
+                    window.Closed += (s, a) =>
+                    {
+                        SKBitmap? result = null;
+
+                        if (window.DataContext is MainViewModel vm)
+                        {
+                            switch (vm.TaskResult)
+                            {
+                                case MainViewModel.EditorTaskResult.Continue:
+                                    result = window.GetResultBitmap();
+                                    break;
+                                case MainViewModel.EditorTaskResult.ContinueNoSave:
+                                    result = window.GetSourceBitmap();
+                                    break;
+                            }
+                        }
+
+                        tcs.TrySetResult(result);
+                    };
+
+                    DesktopServices.PlaceOnMainWindowScreen(window);
+                    window.Show();
+                }
+                catch (Exception ex)
+                {
+                    tcs.TrySetException(ex);
+                }
             });
 
             return tcs.Task.ConfigureAwait(false).GetAwaiter().GetResult();

@@ -40,10 +40,22 @@ namespace ShareX.ImageEditor.Presentation.Controllers;
 public partial class EditorSelectionController
 {
     private TextBox? _balloonTextEditor;
+    private Action? _dismissActiveBalloonEditor;
 
     // The box a finished text is being edited in (ShowTextEditor), and that text's control.
     private TextBox? _textEditorBox;
     private OutlinedTextControl? _textEditorTarget;
+    private Action? _dismissActiveTextEditor;
+
+    /// <summary>
+    /// Removes any open inline text or speech-balloon editor without running commit callbacks,
+    /// used when resetting a reusable embedded workspace between sessions.
+    /// </summary>
+    public void DismissActiveTextEditors()
+    {
+        _dismissActiveTextEditor?.Invoke();
+        _dismissActiveBalloonEditor?.Invoke();
+    }
 
     /// <summary>
     /// The rectangle the selection handles go on: the edit box while the selected text is being edited (it follows
@@ -77,9 +89,7 @@ public partial class EditorSelectionController
 
         if (_balloonTextEditor != null)
         {
-            // Remove from whichever parent it has
-            (_balloonTextEditor.Parent as Panel)?.Children.Remove(_balloonTextEditor);
-            _balloonTextEditor = null;
+            _dismissActiveBalloonEditor?.Invoke();
         }
 
         var annotation = balloonControl.Annotation;
@@ -129,26 +139,50 @@ public partial class EditorSelectionController
         textBox.SetValue(Panel.ZIndexProperty, 9999);
         ApplySpeechBalloonTextEditorLayout(textBox, annotation, balloonLeft, balloonTop, balloonWidth, balloonHeight);
 
-        textBox.LostFocus += (s, args) =>
+        EventHandler<FocusChangedEventArgs>? lostFocusHandler = null;
+        EventHandler<TextChangedEventArgs>? textChangedHandler = null;
+
+        lostFocusHandler = (s, args) =>
         {
             if (s is TextBox tb)
             {
+                if (lostFocusHandler != null) tb.LostFocus -= lostFocusHandler;
+                if (textChangedHandler != null) tb.TextChanged -= textChangedHandler;
                 annotation.Text = tb.Text ?? string.Empty;
                 balloonControl.InvalidateVisual();
                 (tb.Parent as Panel)?.Children.Remove(tb); // Remove from OverlayCanvas
-                _balloonTextEditor = null;
+                if (ReferenceEquals(_balloonTextEditor, tb))
+                {
+                    _balloonTextEditor = null;
+                    _dismissActiveBalloonEditor = null;
+                }
                 _view.ScheduleAutoExpandCanvas(annotation);
             }
         };
 
         // TextChanged is also raised for the initial text, which must not undo a size drawn or set by hand.
         string? fittedText = textBox.Text;
-        textBox.TextChanged += (s, args) =>
+        textChangedHandler = (s, args) =>
         {
             if (annotation.AutoSize && ReferenceEquals(_balloonTextEditor, textBox) && textBox.Text != fittedText)
             {
                 fittedText = textBox.Text;
                 FitSpeechBalloonToText(balloonControl, textBox.Text);
+            }
+        };
+
+        textBox.LostFocus += lostFocusHandler;
+        textBox.TextChanged += textChangedHandler;
+
+        _dismissActiveBalloonEditor = () =>
+        {
+            if (lostFocusHandler != null) textBox.LostFocus -= lostFocusHandler;
+            if (textChangedHandler != null) textBox.TextChanged -= textChangedHandler;
+            (textBox.Parent as Panel)?.Children.Remove(textBox);
+            if (ReferenceEquals(_balloonTextEditor, textBox))
+            {
+                _balloonTextEditor = null;
+                _dismissActiveBalloonEditor = null;
             }
         };
 
@@ -238,6 +272,8 @@ public partial class EditorSelectionController
         var overlay = _view.FindControl<Canvas>("OverlayCanvas");
         if (overlay == null) return;
 
+        _dismissActiveTextEditor?.Invoke();
+
         // Hide the original control while editing
         textControl.IsVisible = false;
 
@@ -283,6 +319,7 @@ public partial class EditorSelectionController
             {
                 _textEditorBox = null;
                 _textEditorTarget = null;
+                _dismissActiveTextEditor = null;
             }
 
             // The text, and a rectangle that holds all of it: a resized one keeps its width (the lines wrap
@@ -305,6 +342,20 @@ public partial class EditorSelectionController
         }
 
         lostFocusHandler = (s, args) => CompleteEditing();
+
+        _dismissActiveTextEditor = () =>
+        {
+            if (lostFocusHandler != null) textBox.LostFocus -= lostFocusHandler;
+            textBox.LayoutUpdated -= OnTextEditorLayoutUpdated;
+            overlay.Children.Remove(textBox);
+            textControl.IsVisible = true;
+            if (ReferenceEquals(_textEditorBox, textBox))
+            {
+                _textEditorBox = null;
+                _textEditorTarget = null;
+                _dismissActiveTextEditor = null;
+            }
+        };
 
         textBox.LostFocus += lostFocusHandler;
         AnnotationTextEditorHelper.AttachKeyHandlers(textBox, () => _view.Focus());

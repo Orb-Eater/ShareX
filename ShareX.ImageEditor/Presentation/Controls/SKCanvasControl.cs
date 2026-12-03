@@ -76,6 +76,7 @@ public class SKCanvasControl : Control, IDisposable
     private DirectSource? _direct;
     private IDirectSurfaceSource? _directSurface;
     private readonly List<PendingSurfaceRetirement> _pendingSurfaceRetirements = [];
+    private int _purgeGrCacheBeforeNextDirectDraw;
     private readonly object _lock = new();
 
     /// <summary>True while a bitmap or direct surface is shown instead of the backing store.</summary>
@@ -150,6 +151,50 @@ public class SKCanvasControl : Control, IDisposable
         RetireDirectSource(old);
         InvalidateVisual();
         ScheduleDirectSurfaceRetirement(oldSurface);
+    }
+
+    /// <summary>
+    /// Immediately clears and disposes CPU direct/bitmap sources without the 1-second compositor delay.
+    /// Only call once the host window is already hidden so no frame can draw the cleared sources.
+    /// Does not dispose any detached <see cref="IDirectSurfaceSource"/> (the caller owns its EGL teardown).
+    /// </summary>
+    public void ClearSourceImmediate()
+    {
+        DirectSource? oldDirect;
+        WriteableBitmap? oldBitmap;
+        PendingSurfaceRetirement[]? pending = null;
+
+        lock (_lock)
+        {
+            oldDirect = _direct;
+            _direct = null;
+            _directSurface = null;
+            oldBitmap = _bitmap;
+            _bitmap = null;
+            if (_pendingSurfaceRetirements.Count > 0)
+            {
+                pending = _pendingSurfaceRetirements.ToArray();
+                _pendingSurfaceRetirements.Clear();
+            }
+        }
+
+        oldDirect?.Dispose();
+        oldBitmap?.Dispose();
+        if (oldDirect != null)
+        {
+            Interlocked.Exchange(ref _purgeGrCacheBeforeNextDirectDraw, 1);
+        }
+        if (oldDirect != null || oldBitmap != null)
+        {
+            InvalidateVisual();
+        }
+        if (pending != null)
+        {
+            foreach (PendingSurfaceRetirement item in pending)
+            {
+                item.Completed.TrySetResult(true);
+            }
+        }
     }
 
     /// <summary>
@@ -531,6 +576,7 @@ public class SKCanvasControl : Control, IDisposable
     /// </summary>
     private sealed class DirectDrawOperation : ICustomDrawOperation
     {
+        private readonly SKCanvasControl? _owner;
         private readonly DirectSource _source;
         private readonly BitmapInterpolationMode _interpolationMode;
         private readonly BitmapBlendingMode _blendingMode;
@@ -538,6 +584,7 @@ public class SKCanvasControl : Control, IDisposable
 
         public DirectDrawOperation(DirectSource source, Visual visual)
         {
+            _owner = visual as SKCanvasControl;
             _source = source;
 
             // A pushed render option keeps an outer value over an inner one (RenderOptions.MergeWith).
@@ -571,6 +618,11 @@ public class SKCanvasControl : Control, IDisposable
             if (feature == null) return;
 
             using ISkiaSharpApiLease lease = feature.Lease();
+
+            if (_owner != null && Interlocked.Exchange(ref _owner._purgeGrCacheBeforeNextDirectDraw, 0) != 0)
+            {
+                lease.GrContext?.PurgeUnusedResources(0);
+            }
 
             lock (_source)
             {

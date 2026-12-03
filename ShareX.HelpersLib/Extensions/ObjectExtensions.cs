@@ -38,10 +38,34 @@ namespace ShareX.HelpersLib
 
         private static readonly Func<object, object> Clone = CloneMethod.CreateDelegate<Func<object, object>>();
         private static readonly ConcurrentDictionary<Type, FieldInfo[]> FieldsToCopy = new();
+        private static readonly ConcurrentDictionary<Type, bool> ShallowCopySafeCache = new();
 
-        private static bool IsImmutable(Type type) => type.IsPrimitive() || type.IsEnum ||
-            type == typeof(decimal) || type == typeof(Guid) || type == typeof(DateTime) ||
-            type == typeof(DateTimeOffset) || type == typeof(TimeSpan);
+        private static bool IsImmutable(Type type) => ShallowCopySafeCache.GetOrAdd(type, ComputeIsShallowCopySafe);
+
+        private static bool ComputeIsShallowCopySafe(Type type)
+        {
+            if (type.IsPrimitive() || type.IsEnum ||
+                type == typeof(decimal) || type == typeof(Guid) || type == typeof(DateTime) ||
+                type == typeof(DateTimeOffset) || type == typeof(TimeSpan))
+            {
+                return true;
+            }
+
+            // Pure value types containing only immutable/shallow-safe fields (Color, Point, Size, Rectangle, SKColor, etc.)
+            // are already copied by value during MemberwiseClone and do not need boxing/recursive cloning.
+            if (!type.IsValueType)
+            {
+                return false;
+            }
+
+            foreach (FieldInfo field in type.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+            {
+                if (field.FieldType == type) continue;
+                if (!ComputeIsShallowCopySafe(field.FieldType)) return false;
+            }
+
+            return true;
+        }
 
         public static bool IsPrimitive(this Type type)
         {
