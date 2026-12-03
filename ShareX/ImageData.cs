@@ -51,6 +51,13 @@ namespace ShareX
                 {
                     if (capturePreview && HasLosslessPreview)
                     {
+                        if (ImageStream.GetType() == typeof(MemoryStream) && ImageStream.TryGetBuffer(out ArraySegment<byte> segment))
+                        {
+                            if (!ImageStream.WriteToFile(filePath)) return false;
+                            preview = new ReadOnlyMemory<byte>(segment.Array, segment.Offset, segment.Count);
+                            return true;
+                        }
+
                         byte[] snapshot = ImageStream.ToArray();
                         using MemoryStream saved = new(snapshot, 0, snapshot.Length, false, true);
                         saved.Position = ImageStream.Position;

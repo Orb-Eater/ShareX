@@ -46,7 +46,7 @@ internal static class WindowsClipboard
     // Both calls run on the clipboard window's dispatcher. Opening for the sample preserves the contents.
     internal static Intent Register(IntPtr window)
     {
-        long version = checked(++requestVersion);
+        long version = Interlocked.Increment(ref requestVersion);
         if (window == IntPtr.Zero) throw new InvalidOperationException("Clipboard owner window is unavailable.");
         Open(window);
         try
@@ -56,6 +56,16 @@ internal static class WindowsClipboard
             return new(version, sequence);
         }
         finally { NativeMethods.CloseClipboard(); }
+    }
+
+    // Lock-free intent capture for off-UI capture pipelines: GetClipboardSequenceNumber is process-safe without
+    // OpenClipboard or a UI-thread hop, and Commit validates both Version and Sequence atomically inside OpenClipboard.
+    internal static Intent RegisterFast()
+    {
+        long version = Interlocked.Increment(ref requestVersion);
+        uint sequence = NativeMethods.GetClipboardSequenceNumber();
+        if (sequence == 0) throw new InvalidOperationException("Clipboard sequence is unavailable.");
+        return new(version, sequence);
     }
 
     internal static bool Commit(IntPtr window, Intent intent, ClipboardHelpers.PreparedClipboardImage image)
@@ -68,7 +78,7 @@ internal static class WindowsClipboard
         {
             // Check only request version and OS clipboard sequence number: when a prior clipboard owner window
             // closes, Windows resets GetClipboardOwner() to NULL without modifying clipboard contents or sequence.
-            if (requestVersion != intent.Version || NativeMethods.GetClipboardSequenceNumber() != intent.Sequence) return false;
+            if (Volatile.Read(ref requestVersion) != intent.Version || NativeMethods.GetClipboardSequenceNumber() != intent.Sequence) return false;
             if (!NativeMethods.EmptyClipboard()) throw new Win32Exception();
             SetHandle(CF_DIB, ref image.DibHandle);
             SetHandle(png, ref image.PngHandle);

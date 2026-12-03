@@ -93,27 +93,46 @@ namespace ShareX.HelpersLib
                     using PreparedClipboardImage image = PrepareImageHandles(img, fileName);
                     bool copied = owner.TryGetPlatformHandle()?.Handle == window && WindowsClipboard.Commit(window, intent, image);
                     LogImageCopy(image, copied);
-                    png = copied ? image.Png : default;
+                    png = copied && image.ReusableForDefaultSave ? image.Png : default;
                     return copied;
                 }
                 else
                 {
-                    (Avalonia.Controls.Window owner, IntPtr window, WindowsClipboard.Intent intent) =
-                        Avalonia.Threading.Dispatcher.UIThread.Invoke(() =>
-                        {
-                            var serviceWindow = DesktopServices.GetServiceWindow();
-                            IntPtr handle = serviceWindow.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
-                            return (serviceWindow, handle, WindowsClipboard.Register(handle));
-                        });
+                    WindowsClipboard.Intent intent = WindowsClipboard.RegisterFast();
                     using PreparedClipboardImage image = PrepareImageHandles(img, fileName);
-                    bool copied = Avalonia.Threading.Dispatcher.UIThread.Invoke(() =>
-                        owner.TryGetPlatformHandle()?.Handle == window && WindowsClipboard.Commit(window, intent, image));
-                    LogImageCopy(image, copied);
-                    png = copied ? image.Png : default;
+                    bool copied = CommitPreparedImage(intent, image);
+                    png = copied && image.ReusableForDefaultSave ? image.Png : default;
                     return copied;
                 }
             }
             catch (Exception e) { DebugHelper.WriteException(e, $"Clipboard copy image failed ({size})."); png = default; return false; }
+        }
+
+        internal static WindowsClipboard.Intent RegisterFastIntent() => WindowsClipboard.RegisterFast();
+
+        internal static bool CommitPreparedImage(WindowsClipboard.Intent intent, PreparedClipboardImage image)
+        {
+            if (image == null || !OperatingSystem.IsWindows()) return false;
+            try
+            {
+                bool copied = Avalonia.Threading.Dispatcher.UIThread.CheckAccess()
+                    ? CommitOnUiThread(intent, image)
+                    : Avalonia.Threading.Dispatcher.UIThread.Invoke(() => CommitOnUiThread(intent, image));
+                LogImageCopy(image, copied);
+                return copied;
+            }
+            catch (Exception e)
+            {
+                DebugHelper.WriteException(e, $"Clipboard commit image failed ({image.Size ?? "unknown size"}).");
+                return false;
+            }
+        }
+
+        private static bool CommitOnUiThread(WindowsClipboard.Intent intent, PreparedClipboardImage image)
+        {
+            var serviceWindow = DesktopServices.GetServiceWindow();
+            IntPtr window = serviceWindow.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+            return window != IntPtr.Zero && WindowsClipboard.Commit(window, intent, image);
         }
 
         public static async Task<ArraySegment<byte>> CopyImageAsync(Image img, string fileName = null)
@@ -135,7 +154,7 @@ namespace ShareX.HelpersLib
                 Avalonia.Threading.Dispatcher.UIThread.VerifyAccess();
                 var owner = DesktopServices.GetServiceWindow();
                 IntPtr window = owner.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
-                WindowsClipboard.Intent intent = WindowsClipboard.Register(window);
+                WindowsClipboard.Intent intent = WindowsClipboard.RegisterFast();
                 using PreparedClipboardImage image = await Task.Run(() => PrepareImageHandles(img, fileName));
                 bool copied = await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() =>
                     owner.TryGetPlatformHandle()?.Handle == window && WindowsClipboard.Commit(window, intent, image));
@@ -145,12 +164,52 @@ namespace ShareX.HelpersLib
             catch (Exception e) { DebugHelper.WriteException(e, $"Clipboard copy image failed ({size})."); return default; }
         }
 
-        internal sealed class PreparedClipboardImage : IDisposable
+        /// <summary>
+        /// Copies an image generated asynchronously off the UI thread (e.g., overlay Ctrl+C GPU readback) without
+        /// blocking the UI thread for pixel readback or PNG/DIB encoding. Disposes the bitmap produced by <paramref name="createImage"/>.
+        /// </summary>
+        internal static async Task<bool> CopyDeferredImageAsync(Func<Image> createImage, string fileName = null, bool knownOpaque = false)
+        {
+            if (createImage == null) return false;
+            try
+            {
+                if (!OperatingSystem.IsWindows())
+                {
+                    using Image img = await Task.Run(createImage);
+                    if (img == null) return false;
+                    return (await CopyImageAsync(img, fileName)).Count > 0;
+                }
+
+                Avalonia.Threading.Dispatcher.UIThread.VerifyAccess();
+                var owner = DesktopServices.GetServiceWindow();
+                IntPtr window = owner.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+                WindowsClipboard.Intent intent = WindowsClipboard.RegisterFast();
+                using PreparedClipboardImage image = await Task.Run(() =>
+                {
+                    using Image img = createImage();
+                    if (img == null) return null;
+                    return PrepareImageHandlesWithSharedPng(img, default, fileName, knownOpaque);
+                });
+                if (image == null) return false;
+                bool copied = await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() =>
+                    owner.TryGetPlatformHandle()?.Handle == window && WindowsClipboard.Commit(window, intent, image));
+                LogImageCopy(image, copied);
+                return copied;
+            }
+            catch (Exception e)
+            {
+                DebugHelper.WriteException(e, "Deferred clipboard copy image failed.");
+                return false;
+            }
+        }
+
+        public sealed class PreparedClipboardImage : IDisposable
         {
             internal IntPtr PngHandle;
             internal IntPtr DibHandle;
             internal IntPtr HtmlHandle;
             internal ArraySegment<byte> Png;
+            internal bool ReusableForDefaultSave;
             // For the log line, set before Commit hands the handles to Windows: "5120x1440", "DIB 21600 KB + PNG 2391 KB + HTML".
             internal string Size;
             internal string Formats;
@@ -171,28 +230,52 @@ namespace ShareX.HelpersLib
                 : $"Clipboard: image {image.Size} was not written ({image.Formats}): the clipboard changed while it was being prepared, or its window closed.");
         }
 
+        private static readonly SkiaSharp.SKPngEncoderOptions FastClipboardPngOptions =
+            new(SkiaSharp.SKPngEncoderFilterFlags.Sub, 1);
+
         internal static PreparedClipboardImage PrepareImageHandles(Image img, string fileName = null)
+        {
+            return PrepareImageHandlesWithSharedPng(img, default, fileName, knownOpaque: false);
+        }
+
+        internal static PreparedClipboardImage PrepareImageHandlesWithSharedPng(
+            Image img, ReadOnlyMemory<byte> sharedPng, string fileName = null, bool knownOpaque = false)
         {
             PreparedClipboardImage image = new();
             try
             {
-                using MemoryStream stream = new();
-                SkiaImageHelpers.SavePNG(img, stream, PNGBitDepth.Default, long.MaxValue,
-                    new SkiaSharp.SKPngEncoderOptions(SkiaSharp.SKPngEncoderFilterFlags.AllFilters, 1));
-                stream.TryGetBuffer(out image.Png);
-                image.PngHandle = WindowsClipboard.AllocHGlobal(image.Png.AsSpan());
-                image.DibHandle = CreateDibHGlobal(img, out int dibBytes);
+                bool isOpaque = knownOpaque || img.AlphaType == SkiaSharp.SKAlphaType.Opaque || !SkiaImageHelpers.IsImageTransparent(img);
+                if (!sharedPng.IsEmpty)
+                {
+                    if (System.Runtime.InteropServices.MemoryMarshal.TryGetArray(sharedPng, out ArraySegment<byte> seg))
+                    {
+                        image.Png = seg;
+                    }
+                    image.PngHandle = WindowsClipboard.AllocHGlobal(sharedPng.Span);
+                    image.ReusableForDefaultSave = true;
+                }
+                else
+                {
+                    using MemoryStream stream = new();
+                    // Fast Sub level 1 + Automatic depth: RGB 3 bpp when opaque (faster & smaller for clipboard), RGBA when transparent.
+                    SkiaImageHelpers.SavePNG(img, stream, isOpaque ? PNGBitDepth.Bit24 : PNGBitDepth.Automatic, long.MaxValue, FastClipboardPngOptions);
+                    stream.TryGetBuffer(out image.Png);
+                    image.PngHandle = WindowsClipboard.AllocHGlobal(image.Png.AsSpan());
+                    image.ReusableForDefaultSave = false;
+                }
+
+                image.DibHandle = CreateDibHGlobal(img, isOpaque, out int dibBytes);
                 string html = CreateImageHtml(fileName);
                 if (html != null) image.HtmlHandle = WindowsClipboard.AllocHGlobal(Encoding.UTF8.GetBytes(html + "\0"));
                 image.Size = $"{img.Width}x{img.Height}";
                 // KB rounded up, so a small image never shows as 0 KB.
-                image.Formats = $"DIB {(dibBytes + 1023) / 1024} KB + PNG {(image.Png.Count + 1023) / 1024} KB" + (html != null ? " + HTML" : "");
+                image.Formats = $"DIB {(dibBytes + 1023) / 1024} KB + PNG {((!sharedPng.IsEmpty ? sharedPng.Length : image.Png.Count) + 1023) / 1024} KB" + (html != null ? " + HTML" : "");
                 return image;
             }
             catch { image.Dispose(); throw; }
         }
 
-        private static IntPtr CreateDibHGlobal(Image img, out int byteCount)
+        private static IntPtr CreateDibHGlobal(Image img, bool knownOpaque, out int byteCount)
         {
             if (HelpersOptions.UseAlternativeClipboardCopyImage && !HelpersOptions.DefaultCopyImageFillBackground)
             {
@@ -202,7 +285,7 @@ namespace ShareX.HelpersLib
             }
 
             // Fast path: write 24-bpp bottom-up DIB directly into GMEM_MOVEABLE without an intermediate LOH byte[].
-            IntPtr hDib = SkiaImageHelpers.TryCreateOpaqueDibHGlobal(img, false, out byteCount);
+            IntPtr hDib = SkiaImageHelpers.TryCreateOpaqueDibHGlobal(img, knownOpaque, out byteCount);
             if (hDib != IntPtr.Zero) return hDib;
 
             using Bitmap opaque = SkiaImageHelpers.FillBackground(img, Color.White);

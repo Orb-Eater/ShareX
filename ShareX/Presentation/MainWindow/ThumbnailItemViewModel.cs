@@ -283,13 +283,13 @@ internal sealed class ThumbnailItemViewModel : INotifyPropertyChanged, IDisposab
         }
     }
 
-    public void RefreshFromOwnedImage(DrawingBitmap image, ReadOnlyMemory<byte> savedPreview = default)
+    public void RefreshFromOwnedImage(DrawingBitmap? image, ReadOnlyMemory<byte> savedPreview = default)
     {
         RefreshMetadata();
 
         if (IsListView)
         {
-            image.Dispose();
+            image?.Dispose();
             return;
         }
 
