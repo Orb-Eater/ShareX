@@ -1391,6 +1391,10 @@ namespace ShareX.ImageEditor.Presentation.Views
             _pendingAutoCopyImageVersion++;
             _effectBrowserPanel?.CancelPendingSearchFocus();
             _cancelPendingImageInsertion?.Invoke();
+            _pendingAutoExpandAnnotations.Clear();
+            ReleaseCanvasHold();
+            _inputController.DismissActiveCreationTextEditor();
+            _selectionController.DismissActiveTextEditors();
             DetachParentWindow();
             DetachViewModel();
             UnhookAnnotationToolbarEvents();

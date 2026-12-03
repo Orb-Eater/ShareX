@@ -101,7 +101,7 @@ public class EditorInputController
     private Rect _cropDragStartRect;
     private readonly CropAdorner _cropAdorner = new();
     private Button? _cropConfirmButton;
-    private Action? _dismissActiveCreationTextEditor;
+    private readonly List<Action> _activeCreationTextEditorDismissers = new();
 
     public EditorInputController(EditorView view, EditorSelectionController selectionController, EditorZoomController zoomController)
     {
@@ -111,10 +111,23 @@ public class EditorInputController
     }
 
     /// <summary>
-    /// Removes an active new-text creation TextBox without running commit/focus callbacks,
-    /// used when resetting a reusable embedded workspace between sessions.
+    /// Removes all active new-text creation TextBoxes without running commit/focus callbacks,
+    /// used when resetting or disposing an embedded workspace.
     /// </summary>
-    public void DismissActiveCreationTextEditor() => _dismissActiveCreationTextEditor?.Invoke();
+    public void DismissActiveCreationTextEditor()
+    {
+        if (_activeCreationTextEditorDismissers.Count == 0)
+        {
+            return;
+        }
+
+        var dismissers = _activeCreationTextEditorDismissers.ToArray();
+        _activeCreationTextEditorDismissers.Clear();
+        foreach (Action dismiss in dismissers)
+        {
+            dismiss();
+        }
+    }
 
     public bool IsDrawingActive => _isDrawing;
     public bool IsCropInteractionActive => _isDraggingCropHandle;
@@ -1740,9 +1753,9 @@ public class EditorInputController
             if (s is TextBox tb && tb.Tag is TextAnnotation annotation)
             {
                 dismissed = true;
-                if (ReferenceEquals(_dismissActiveCreationTextEditor, dismissSelf))
+                if (dismissSelf != null)
                 {
-                    _dismissActiveCreationTextEditor = null;
+                    _activeCreationTextEditorDismissers.Remove(dismissSelf);
                 }
 
                 tb.LostFocus -= OnCreationLostFocus;
@@ -1841,15 +1854,12 @@ public class EditorInputController
         {
             if (dismissed) return;
             dismissed = true;
+            _activeCreationTextEditorDismissers.Remove(dismissSelf);
             textBox.LostFocus -= OnCreationLostFocus;
             textBox.PropertyChanged -= OnCreationTextBoxPropertyChanged;
             (textBox.Parent as Panel)?.Children.Remove(textBox);
-            if (ReferenceEquals(_dismissActiveCreationTextEditor, dismissSelf))
-            {
-                _dismissActiveCreationTextEditor = null;
-            }
         };
-        _dismissActiveCreationTextEditor = dismissSelf;
+        _activeCreationTextEditorDismissers.Add(dismissSelf);
 
         AnnotationTextEditorHelper.AttachKeyHandlers(textBox, () => _view.Focus());
 
