@@ -32,7 +32,6 @@ namespace ShareX.ScreenCaptureLib
     public class RegionCaptureOptions
     {
         public const int MinimumSize = 5;
-        public const int InputDelay = 500;
         public const int MagnifierSizeMinimum = 50;
         public const int MagnifierSizeMaximum = 500;
         public const int MagnifierPixelCountMinimum = 3;
