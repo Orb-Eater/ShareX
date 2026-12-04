@@ -146,6 +146,10 @@ internal static class IdleMemoryCoordinator
         RegionCaptureIntegration.CaptureStarted += NotifyActivity;
         RegionCaptureIntegration.CaptureEnded += Schedule;
         LowLevelMouseHooks.AllRemoved += OnMouseHooksCleared;
+        if (OperatingSystem.IsWindows())
+        {
+            UserReturnWatcher.Start(PrefetchForUserReturn);
+        }
     }
 
     /// <summary>
@@ -156,6 +160,20 @@ internal static class IdleMemoryCoordinator
     {
         if (!OperatingSystem.IsWindows()) return;
         MemoryRange[]? ranges = Interlocked.Exchange(ref _pagedOut, null);
+        if (ranges != null) Prefetch(ranges);
+    }
+
+    /// <summary>
+    /// The user is back (a screen woke, or the session was unlocked): read the paged-out private pages back from the page
+    /// file now, in the background, instead of when the next hotkey needs them. After hours idle those pages can be on a
+    /// hard disk, and a first capture that faults them in one at a time took 1.6 s. Prefetched pages wait in standby
+    /// memory, outside the working set, so the private working set (Task Manager's Memory) stays as low as it was. The
+    /// ranges are kept, so the hotkey's own Wake() still runs (cheap once the pages are in memory).
+    /// </summary>
+    internal static void PrefetchForUserReturn()
+    {
+        if (!OperatingSystem.IsWindows() || Volatile.Read(ref _shutdown) != 0) return;
+        MemoryRange[]? ranges = Volatile.Read(ref _pagedOut);
         if (ranges != null) Prefetch(ranges);
     }
 
@@ -254,6 +272,10 @@ internal static class IdleMemoryCoordinator
         CancelQuietly(previousRetry);
         CancelQuietly(previousDrift);
         Interlocked.Exchange(ref _pagedOut, null);
+        if (OperatingSystem.IsWindows())
+        {
+            UserReturnWatcher.Stop();
+        }
 
         if (Dispatcher.UIThread.CheckAccess())
         {
