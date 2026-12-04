@@ -107,6 +107,8 @@ internal sealed class RegionCaptureSessionDiagnostics(long requestStartTimestamp
 
     public long CompositorRenderedTimestamp { get; private set; }
     public IntPtr WindowHandle { get; private set; }
+    /// <summary>The parked overlay window was reused (no new window built).</summary>
+    public bool WindowReused { get; private set; }
 
     public void RecordAcquisitionStart() => AcquisitionStartTimestamp = Stopwatch.GetTimestamp();
     public void RecordAcquisitionEnd(string backend)
@@ -118,6 +120,7 @@ internal sealed class RegionCaptureSessionDiagnostics(long requestStartTimestamp
     public void RecordDispatchPosted() => DispatchPostedTimestamp = Stopwatch.GetTimestamp();
     public void RecordUiThreadStart() => UiThreadStartTimestamp = Stopwatch.GetTimestamp();
     public void RecordWindowCtorStart() => WindowCtorStartTimestamp = Stopwatch.GetTimestamp();
+    public void RecordWindowReused() => WindowReused = true;
     public void RecordXamlLoadEnd() => XamlLoadEndTimestamp = Stopwatch.GetTimestamp();
     public void RecordInitializeWorkspaceEnd() => InitializeWorkspaceEndTimestamp = Stopwatch.GetTimestamp();
     public void RecordConfigureBoundsStart() => ConfigureBoundsStartTimestamp = Stopwatch.GetTimestamp();
@@ -154,6 +157,7 @@ internal sealed class RegionCaptureSessionDiagnostics(long requestStartTimestamp
     /// </summary>
     public void ResetForRetry()
     {
+        WindowReused = false;
         WindowCtorStartTimestamp = 0;
         XamlLoadEndTimestamp = 0;
         InitializeWorkspaceEndTimestamp = 0;
@@ -205,7 +209,7 @@ internal sealed class RegionCaptureSessionDiagnostics(long requestStartTimestamp
     {
         long origin = HotkeyTimestamp != 0 ? HotkeyTimestamp : RequestStartTimestamp;
         string from = HotkeyTimestamp != 0 ? "the hotkey" : "the request";
-        string window = WindowCtorStartTimestamp != 0 ? "new window" : "reused window";
+        string window = WindowReused ? "reused window" : "new window";
         string phases = $"start {Ms(origin, AcquisitionStartTimestamp)}, screen read {Ms(AcquisitionStartTimestamp, AcquisitionEndTimestamp)} " +
             $"{AcquisitionBackend}, window {Ms(AcquisitionEndTimestamp, ShowReturnTimestamp)}, " +
             $"first frame {Ms(ShowReturnTimestamp, CompositorRenderedTimestamp)}";
