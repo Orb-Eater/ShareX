@@ -168,6 +168,33 @@ public partial class NotificationWindow : Window
         return Dispatcher.UIThread.InvokeAsync(() => _instance?.Close(), DispatcherPriority.Default).GetTask();
     }
 
+    /// <summary>Closes the toast before a capture, like <see cref="CloseActiveWindowAsync"/>; true when one was on screen.</summary>
+    public static async Task<bool> CloseActiveWindowForCaptureAsync()
+    {
+        if (Application.Current == null)
+        {
+            return false;
+        }
+
+        bool wasVisible = false;
+        void CloseVisible()
+        {
+            wasVisible = _instance is { IsVisible: true };
+            _instance?.Close();
+        }
+
+        if (Dispatcher.UIThread.CheckAccess() && Volatile.Read(ref _pendingShows) == 0)
+        {
+            CloseVisible();
+        }
+        else
+        {
+            await Dispatcher.UIThread.InvokeAsync(CloseVisible, DispatcherPriority.Default);
+        }
+
+        return wasVisible;
+    }
+
     public void LoadConfig(NotificationWindowConfig config)
     {
         _durationTimer.Stop();

@@ -32,6 +32,9 @@ namespace ShareX
 {
     public abstract class CaptureBase
     {
+        [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
+        private static extern int DwmFlush();
+
         public bool AllowAutoHideForm { get; set; } = true;
         public bool AllowAnnotation { get; set; } = true;
 
@@ -85,9 +88,12 @@ namespace ShareX
             bool showDesktopIcons = false;
             bool showMainForm = false;
 
-            if (taskSettings.GeneralSettings.ToastWindowAutoHide)
+            if (taskSettings.GeneralSettings.ToastWindowAutoHide &&
+                await NotificationWindow.CloseActiveWindowForCaptureAsync() && OperatingSystem.IsWindows())
             {
-                await NotificationWindow.CloseActiveWindowAsync();
+                // The toast is gone from the next frame Windows composes, but a screen duplication kept warm from the last
+                // capture can still hand back the frame before it. Wait for that next composition (one refresh at most).
+                await Task.Run(() => DwmFlush());
             }
 
             if (taskSettings.CaptureSettings.CaptureAutoHideDesktopIcons && !CaptureHelpers.IsActiveWindowFullscreen() && DesktopIconManager.AreDesktopIconsVisible())

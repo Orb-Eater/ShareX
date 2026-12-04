@@ -76,7 +76,15 @@ public static unsafe partial class DxgiDesktopCapturer
     internal static Func<(bool IsVisible, Point Position)?>? CursorInfoOverride { get; set; }
 
     private const uint CURSOR_SHOWING = 0x00000001;
+    // Used when the cursor's own size is unknown (no handle, or the test seam): the largest cursor Windows draws.
     private const int CursorSafetyMargin = 256;
+    // Around the cursor's real image: room for the pointer shadow, and for Windows drawing the cursor up to twice its
+    // bitmap size on a higher-DPI screen.
+    private const int CursorImageMargin = 16;
+    private const int CursorImageScale = 2;
+    // Last cursor handle's image extent relative to its hotspot (Empty when unknown). Read and written under SyncLock.
+    private static IntPtr _cursorExtentHandle;
+    private static Rectangle _cursorExtent;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Win32Point
@@ -97,11 +105,63 @@ public static unsafe partial class DxgiDesktopCapturer
     [DllImport("user32.dll")]
     private static extern bool GetCursorInfo(ref Win32CursorInfo pci);
 
+    private const uint CREATE_WAITABLE_TIMER_HIGH_RESOLUTION = 0x00000002;
+    private const uint TIMER_ALL_ACCESS = 0x001F0003;
+
+    [DllImport("kernel32.dll", EntryPoint = "CreateWaitableTimerExW", SetLastError = true)]
+    private static extern IntPtr CreateWaitableTimerEx(IntPtr attributes, IntPtr name, uint flags, uint desiredAccess);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetWaitableTimer(IntPtr timer, ref long dueTime, int period, IntPtr completionRoutine,
+        IntPtr completionArgument, bool resume);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+
+    // One high-resolution timer for the producer wait, which only ever runs under SyncLock. Zero until first needed,
+    // -1 when this Windows has no high-resolution timers.
+    private static IntPtr _producerPollTimer;
+
+    /// <summary>
+    /// Waits about half a millisecond. Thread.Sleep(1) waits a whole 15.6 ms timer tick in a process that did not raise
+    /// the system timer resolution (this one does not), which a GPU busy with a game turned into a 15 ms capture delay;
+    /// a high-resolution waitable timer keeps the wait short without changing anything system-wide. Caller holds
+    /// <see cref="SyncLock"/>.
+    /// </summary>
+    private static void SleepBrieflyLocked()
+    {
+        if (_producerPollTimer == IntPtr.Zero)
+        {
+            IntPtr timer = CreateWaitableTimerEx(IntPtr.Zero, IntPtr.Zero, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+            _producerPollTimer = timer == IntPtr.Zero ? new IntPtr(-1) : timer;
+        }
+
+        if (_producerPollTimer != new IntPtr(-1))
+        {
+            long dueTime = -5_000; // relative, in 100 ns units: 0.5 ms
+            if (SetWaitableTimer(_producerPollTimer, ref dueTime, 0, IntPtr.Zero, IntPtr.Zero, false))
+            {
+                WaitForSingleObject(_producerPollTimer, 20);
+                return;
+            }
+        }
+
+        Thread.Sleep(1);
+    }
+
+    /// <summary>
+    /// Whether the visible OS cursor's image may cover any of <paramref name="outputBounds"/>. Such an output must report
+    /// a separate (not baked-in) pointer before its DXGI frame is used. The test is the cursor's own image (hotspot and
+    /// bitmap size, doubled for DPI scaling, plus a margin), not a fixed 256 px square: DXGI reports the pointer as not
+    /// visible on every output that does not hold it, so the square sent captures with the cursor near a screen edge to
+    /// the slow GDI path for nothing.
+    /// </summary>
     private static bool TryQueryCursorMayBeOnOutput(Rectangle outputBounds)
     {
         Func<(bool IsVisible, Point Position)?>? overrideFn = CursorInfoOverride;
         bool isVisible;
         Point pos;
+        IntPtr cursorHandle = IntPtr.Zero;
         if (overrideFn != null)
         {
             (bool IsVisible, Point Position)? sample = overrideFn();
@@ -115,16 +175,79 @@ public static unsafe partial class DxgiDesktopCapturer
             if (!GetCursorInfo(ref info)) return true;
             isVisible = (info.flags & CURSOR_SHOWING) != 0;
             pos = new Point(info.ptScreenPos.X, info.ptScreenPos.Y);
+            cursorHandle = info.hCursor;
         }
 
         if (!isVisible) return false;
 
-        long left = (long)pos.X - CursorSafetyMargin;
-        long top = (long)pos.Y - CursorSafetyMargin;
-        long right = (long)pos.X + CursorSafetyMargin;
-        long bottom = (long)pos.Y + CursorSafetyMargin;
+        long left, top, right, bottom;
+        Rectangle extent = GetCursorExtentLocked(cursorHandle);
+        if (extent.IsEmpty)
+        {
+            left = (long)pos.X - CursorSafetyMargin;
+            top = (long)pos.Y - CursorSafetyMargin;
+            right = (long)pos.X + CursorSafetyMargin;
+            bottom = (long)pos.Y + CursorSafetyMargin;
+        }
+        else
+        {
+            left = (long)pos.X + (long)extent.Left * CursorImageScale - CursorImageMargin;
+            top = (long)pos.Y + (long)extent.Top * CursorImageScale - CursorImageMargin;
+            right = (long)pos.X + (long)extent.Right * CursorImageScale + CursorImageMargin;
+            bottom = (long)pos.Y + (long)extent.Bottom * CursorImageScale + CursorImageMargin;
+        }
+
         return left < outputBounds.Right && right > outputBounds.Left &&
             top < outputBounds.Bottom && bottom > outputBounds.Top;
+    }
+
+    /// <summary>
+    /// The cursor image's rectangle relative to its hotspot (Empty when unknown), cached per cursor handle. Caller holds
+    /// <see cref="SyncLock"/>.
+    /// </summary>
+    private static Rectangle GetCursorExtentLocked(IntPtr cursorHandle)
+    {
+        if (cursorHandle == IntPtr.Zero)
+        {
+            return Rectangle.Empty;
+        }
+
+        if (cursorHandle == _cursorExtentHandle)
+        {
+            return _cursorExtent;
+        }
+
+        Rectangle extent = Rectangle.Empty;
+        if (NativeMethods.GetIconInfo(cursorHandle, out IconInfo info))
+        {
+            try
+            {
+                IntPtr bitmap = info.hbmColor != IntPtr.Zero ? info.hbmColor : info.hbmMask;
+                if (bitmap != IntPtr.Zero)
+                {
+                    Size size = WindowsImageInterop.GetBitmapSize(bitmap);
+                    // A monochrome cursor stores its AND and XOR masks stacked in one bitmap of twice the height.
+                    int height = info.hbmColor != IntPtr.Zero ? size.Height : size.Height / 2;
+                    if (size.Width > 0 && height > 0)
+                    {
+                        extent = new Rectangle(-info.xHotspot, -info.yHotspot, size.Width, height);
+                    }
+                }
+            }
+            catch
+            {
+                extent = Rectangle.Empty;
+            }
+            finally
+            {
+                if (info.hbmColor != IntPtr.Zero) NativeMethods.DeleteObject(info.hbmColor);
+                if (info.hbmMask != IntPtr.Zero) NativeMethods.DeleteObject(info.hbmMask);
+            }
+        }
+
+        _cursorExtentHandle = cursorHandle;
+        _cursorExtent = extent;
+        return extent;
     }
 
     // Keep a bounded pool of pinned buffers for repeated desktop/crop sizes without inflating burst commit.
@@ -608,7 +731,7 @@ public static unsafe partial class DxgiDesktopCapturer
             long now = Stopwatch.GetTimestamp();
             if (now >= deadlineTicks) return false;
 
-            // GPU CopyResource finishes in 0.2-1.5 ms; avoid dropping into a 15.6 ms OS Sleep(1) tick prematurely.
+            // GPU CopyResource finishes in 0.2-1.5 ms; spin, then yield, then poll every ~0.5 ms (a busy GPU, a game).
             if (now < spinOnlyDeadlineTicks)
             {
                 Thread.SpinWait(64);
@@ -619,7 +742,7 @@ public static unsafe partial class DxgiDesktopCapturer
             }
             else
             {
-                Thread.Sleep(1);
+                SleepBrieflyLocked();
             }
         }
 
@@ -1226,6 +1349,16 @@ public static unsafe partial class DxgiDesktopCapturer
 
     private static bool AcquireOutputsLocked(List<OutputSlot> slots, ref bool anyTileCopied)
     {
+        // Start every cold output's duplication before waiting on any. A fresh duplication gets its first frame at that
+        // screen's next present, so starting them together overlaps those waits instead of adding them up.
+        foreach (OutputSlot slot in slots)
+        {
+            if (slot.Duplication == null && (!slot.Adapter.EnsureDevice() || !TryCreateDuplicationLocked(slot)))
+            {
+                return false;
+            }
+        }
+
         foreach (OutputSlot slot in slots)
         {
             if (!AcquireSingleOutputLocked(slot, ref anyTileCopied))

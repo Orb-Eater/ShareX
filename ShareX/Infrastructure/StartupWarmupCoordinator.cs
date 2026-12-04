@@ -214,6 +214,23 @@ internal static class StartupWarmupCoordinator
                 DebugHelper.WriteException(e, "Capture interop warm-up failed.");
             }
 
+            if (ShouldSkipOffUi(token)) return false;
+
+            try
+            {
+                // Every hotkey job starts with a reflection deep copy of the task settings (GetSafeTaskSettings) on the
+                // UI thread, before the screen is read. The first copy also builds the per-type field lists; do it here,
+                // so capture #1 pays only the copy itself. The copy is read-only on the settings and thrown away.
+                if (ApplicationState.DefaultTaskSettings != null)
+                {
+                    _ = TaskSettings.GetSafeTaskSettings(TaskSettings.GetDefaultTaskSettings());
+                }
+            }
+            catch (Exception e)
+            {
+                DebugHelper.WriteException(e, "Task settings warm-up failed.");
+            }
+
             return !ShouldSkipOffUi(token);
         }, CancellationToken.None).ConfigureAwait(false);
 

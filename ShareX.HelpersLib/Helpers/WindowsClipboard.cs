@@ -37,8 +37,8 @@ internal static class WindowsClipboard
 {
     private const uint CF_DIB = 8;
     private const uint GMEM_MOVEABLE = 0x0002;
-    private const int OpenRetryCount = 10;
-    private const int OpenRetryDelay = 50;
+    private const int OpenRetryTimeoutMs = 500;
+    private const int OpenFastRetryMs = 20;
 
     internal readonly record struct Intent(long Version, uint Sequence);
     private static long requestVersion;
@@ -124,12 +124,24 @@ internal static class WindowsClipboard
 
     private static void Open(IntPtr owner)
     {
-        // Another process may briefly hold the clipboard, for example a clipboard manager reading our last copy.
-        for (int i = 0; ; i++)
+        // Another process may briefly hold the clipboard, for example a clipboard manager reading our last copy. Such a
+        // hold usually ends within a millisecond or two, so retry closely for the first 20 ms: a Thread.Sleep(50) here
+        // cost ~62 ms (whole 15.6 ms timer ticks) on the UI thread. After that, back off as before, 500 ms in all.
+        long start = System.Diagnostics.Stopwatch.GetTimestamp();
+        while (true)
         {
             if (NativeMethods.OpenClipboard(owner)) return;
-            if (i >= OpenRetryCount) throw new Win32Exception();
-            Thread.Sleep(OpenRetryDelay);
+            double elapsedMs = System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+            if (elapsedMs >= OpenRetryTimeoutMs) throw new Win32Exception();
+            if (elapsedMs < OpenFastRetryMs)
+            {
+                Thread.SpinWait(200);
+                Thread.Yield();
+            }
+            else
+            {
+                Thread.Sleep(10);
+            }
         }
     }
 
