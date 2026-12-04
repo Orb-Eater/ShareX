@@ -37,7 +37,7 @@ internal static class WindowsClipboard
 {
     private const uint CF_DIB = 8;
     private const uint GMEM_MOVEABLE = 0x0002;
-    private const int OpenRetryTimeoutMs = 500;
+    private const int OpenRetryTimeoutMs = 650; // what 10 x Sleep(50) really waited (15.6 ms timer ticks)
     private const int OpenFastRetryMs = 20;
 
     internal readonly record struct Intent(long Version, uint Sequence);
@@ -126,7 +126,7 @@ internal static class WindowsClipboard
     {
         // Another process may briefly hold the clipboard, for example a clipboard manager reading our last copy. Such a
         // hold usually ends within a millisecond or two, so retry closely for the first 20 ms: a Thread.Sleep(50) here
-        // cost ~62 ms (whole 15.6 ms timer ticks) on the UI thread. After that, back off as before, 500 ms in all.
+        // cost ~62 ms (whole 15.6 ms timer ticks) on the UI thread. After that, back off, ~650 ms in all as before.
         long start = System.Diagnostics.Stopwatch.GetTimestamp();
         while (true)
         {

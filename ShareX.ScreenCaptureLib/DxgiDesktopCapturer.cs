@@ -88,9 +88,71 @@ public static unsafe partial class DxgiDesktopCapturer
     // bitmap size on a higher-DPI screen.
     private const int CursorImageMargin = 16;
     private const int CursorImageScale = 2;
-    // Last cursor handle's image extent relative to its hotspot (Empty when unknown). Read and written under SyncLock.
+    // Last cursor handle's image extent relative to its hotspot (Empty when unknown). Read and written under SyncLock;
+    // reset at the start of every capture, since a cursor scheme change keeps the system cursor handles.
     private static IntPtr _cursorExtentHandle;
     private static Rectangle _cursorExtent;
+    // Whether the bitmap size, doubled, covers how big Windows draws the cursor in this capture (see ResetCursorExtentLocked).
+    private static bool _cursorImageExtentTrusted;
+
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForSystem();
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumDisplayMonitors(IntPtr dc, IntPtr clip, MonitorEnumCallback callback, IntPtr data);
+
+    private delegate bool MonitorEnumCallback(IntPtr monitor, IntPtr dc, IntPtr bounds, IntPtr data);
+
+    [DllImport("shcore.dll")]
+    private static extern int GetDpiForMonitor(IntPtr monitor, int dpiType, out uint dpiX, out uint dpiY);
+
+    /// <summary>
+    /// Start of a capture: forget the cached cursor extent, and decide whether the cursor's bitmap size can be trusted.
+    /// GetIconInfo reports the normal bitmap (32 px at the system DPI) even when the accessibility pointer size draws it
+    /// up to 8 times bigger, and a screen above twice the system DPI draws it scaled up too. In either case the rule
+    /// keeps the 256 px square. Caller holds <see cref="SyncLock"/>.
+    /// </summary>
+    private static void ResetCursorExtentLocked()
+    {
+        _cursorExtentHandle = IntPtr.Zero;
+        _cursorExtent = Rectangle.Empty;
+        _cursorImageExtentTrusted = false;
+        if (CursorInfoOverride != null)
+        {
+            return;
+        }
+
+        try
+        {
+            if (CursorData.GetCursorSizeMultiplier() > 1f)
+            {
+                return;
+            }
+
+            uint systemDpi = GetDpiForSystem();
+            uint maxDpi = 0;
+            bool allRead = true;
+            EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (monitor, _, _, _) =>
+            {
+                if (GetDpiForMonitor(monitor, 0, out uint dpiX, out _) == 0 && dpiX > 0)
+                {
+                    maxDpi = Math.Max(maxDpi, dpiX);
+                }
+                else
+                {
+                    allRead = false;
+                }
+
+                return true;
+            }, IntPtr.Zero);
+
+            _cursorImageExtentTrusted = allRead && systemDpi > 0 && maxDpi > 0 && maxDpi <= systemDpi * CursorImageScale;
+        }
+        catch
+        {
+            _cursorImageExtentTrusted = false;
+        }
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Win32Point
@@ -213,7 +275,7 @@ public static unsafe partial class DxgiDesktopCapturer
     /// </summary>
     private static Rectangle GetCursorExtentLocked(IntPtr cursorHandle)
     {
-        if (cursorHandle == IntPtr.Zero)
+        if (cursorHandle == IntPtr.Zero || !_cursorImageExtentTrusted)
         {
             return Rectangle.Empty;
         }
@@ -312,6 +374,7 @@ public static unsafe partial class DxgiDesktopCapturer
         lock (SyncLock)
         {
             LastRefusal = "";
+            ResetCursorExtentLocked();
             if (_shutdown) return null;
             int generation = Volatile.Read(ref _generation);
             List<OutputSlot>? layoutOnFailure = null;
@@ -419,6 +482,7 @@ public static unsafe partial class DxgiDesktopCapturer
         lock (SyncLock)
         {
             LastRefusal = "";
+            ResetCursorExtentLocked();
             if (_shutdown) return null;
             int generation = Volatile.Read(ref _generation);
             List<OutputSlot>? layoutOnFailure = null;
