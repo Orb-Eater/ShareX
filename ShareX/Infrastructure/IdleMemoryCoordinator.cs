@@ -538,7 +538,7 @@ internal static class IdleMemoryCoordinator
             {
                 // The screen link (desktop duplication) stays open across idle unless a fullscreen app is in front, so the
                 // next capture starts warm; the keeper below closes it for fullscreen apps and keeps it usable.
-                // The fullscreen check comes last, so it runs only when a link is open (the IdleRamPurge tests count it).
+                // The fullscreen check comes last, so it runs only when a link is wanted (the IdleRamPurge tests count it).
                 bool keepLink = KeepScreenLinkOpen && DxgiDesktopCapturer.IsLinkWanted && !IsForegroundFullscreen();
                 DxgiDesktopCapturer.TrimIdle(keepLink);
                 if (KeepScreenLinkOpen && DxgiDesktopCapturer.IsLinkWanted)

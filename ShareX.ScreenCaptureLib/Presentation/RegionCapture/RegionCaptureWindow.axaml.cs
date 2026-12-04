@@ -925,7 +925,7 @@ public partial class RegionCaptureWindow : Window
 
     // Keys whose held state is checked when the overlay opens: every key a hotkey or the overlay can use (letters,
     // digits, punctuation, numpad, function keys, modifiers and the rest). Avalonia's Key enum keeps A-Z, D0-D9, NumPad0-9
-    // and F1-F24 in order. All ~120 checks take about 20 us.
+    // and F1-F24 in order. All ~140 checks take about 25 us.
     private static readonly (Key Key, int VirtualKey)[] KeysCheckedAtOpen = BuildKeysCheckedAtOpen();
 
     private static (Key Key, int VirtualKey)[] BuildKeysCheckedAtOpen()
@@ -942,7 +942,12 @@ public partial class RegionCaptureWindow : Window
             (Key.OemCloseBrackets, 0xDD), (Key.OemQuotes, 0xDE), (Key.OemBackslash, 0xE2),
             (Key.Multiply, 0x6A), (Key.Add, 0x6B), (Key.Separator, 0x6C), (Key.Subtract, 0x6D), (Key.Decimal, 0x6E),
             (Key.Divide, 0x6F), (Key.Apps, 0x5D), (Key.Pause, 0x13), (Key.CapsLock, 0x14), (Key.NumLock, 0x90),
-            (Key.Scroll, 0x91)
+            (Key.Scroll, 0x91), (Key.Oem8, 0xDF), (Key.Clear, 0x0C),
+            (Key.BrowserBack, 0xA6), (Key.BrowserForward, 0xA7), (Key.BrowserRefresh, 0xA8), (Key.BrowserStop, 0xA9),
+            (Key.BrowserSearch, 0xAA), (Key.BrowserFavorites, 0xAB), (Key.BrowserHome, 0xAC), (Key.VolumeMute, 0xAD),
+            (Key.VolumeDown, 0xAE), (Key.VolumeUp, 0xAF), (Key.MediaNextTrack, 0xB0), (Key.MediaPreviousTrack, 0xB1),
+            (Key.MediaStop, 0xB2), (Key.MediaPlayPause, 0xB3), (Key.LaunchMail, 0xB4), (Key.SelectMedia, 0xB5),
+            (Key.LaunchApplication1, 0xB6), (Key.LaunchApplication2, 0xB7)
         ];
         for (int i = 0; i < 26; i++) keys.Add((Key.A + i, 0x41 + i));
         for (int i = 0; i < 10; i++) keys.Add((Key.D0 + i, 0x30 + i));
