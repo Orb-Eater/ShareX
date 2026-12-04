@@ -259,10 +259,12 @@ public static unsafe partial class DxgiDesktopCapturer
         }
         else
         {
-            left = (long)pos.X + (long)extent.Left * CursorImageScale - CursorImageMargin;
-            top = (long)pos.Y + (long)extent.Top * CursorImageScale - CursorImageMargin;
-            right = (long)pos.X + (long)extent.Right * CursorImageScale + CursorImageMargin;
-            bottom = (long)pos.Y + (long)extent.Bottom * CursorImageScale + CursorImageMargin;
+            // Both the bitmap's own size and the doubled one, scaled around the hotspot: a hotspot outside the bitmap
+            // would otherwise move one edge inward when doubled.
+            left = (long)pos.X + Math.Min(extent.Left, (long)extent.Left * CursorImageScale) - CursorImageMargin;
+            top = (long)pos.Y + Math.Min(extent.Top, (long)extent.Top * CursorImageScale) - CursorImageMargin;
+            right = (long)pos.X + Math.Max(extent.Right, (long)extent.Right * CursorImageScale) + CursorImageMargin;
+            bottom = (long)pos.Y + Math.Max(extent.Bottom, (long)extent.Bottom * CursorImageScale) + CursorImageMargin;
         }
 
         return left < outputBounds.Right && right > outputBounds.Left &&
@@ -1269,6 +1271,11 @@ public static unsafe partial class DxgiDesktopCapturer
                 _listening = false;
             }
             DisposeAllLocked();
+            if (_producerPollTimer != IntPtr.Zero && _producerPollTimer != new IntPtr(-1))
+            {
+                CloseHandle(_producerPollTimer);
+            }
+            _producerPollTimer = IntPtr.Zero;
         }
     }
 

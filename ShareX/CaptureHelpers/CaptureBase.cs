@@ -94,10 +94,12 @@ namespace ShareX
             if (taskSettings.GeneralSettings.ToastWindowAutoHide &&
                 await NotificationWindow.CloseActiveWindowForCaptureAsync() && OperatingSystem.IsWindows())
             {
-                // The toast is gone from the next frame Windows composes, but a screen duplication kept warm from the last
-                // capture can still hand back the frame before it. Wait for that next composition: one refresh, and never
-                // more than 50 ms (DWM may not compose at all while the screens are off). One flush at a time, so a flush
-                // that waits for the screens to come back holds one pool thread, not one per capture.
+                // Only for a toast captures can see (normally it is kept out of them, see NotificationWindow): it is gone
+                // from the next frame Windows composes, but a screen duplication kept warm from the last capture can still
+                // hand back the frame before it. Wait for that next composition: one refresh, and never more than 50 ms
+                // (DWM may not compose at all while the screens are off). One flush at a time, so a flush that waits for
+                // the screens to come back holds one pool thread, not one per capture. Not exact with screens of
+                // different refresh rates; the capture exclusion is the real fix.
                 Task flush;
                 lock (FlushSync)
                 {

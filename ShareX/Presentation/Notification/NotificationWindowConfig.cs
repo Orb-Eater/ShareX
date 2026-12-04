@@ -59,6 +59,9 @@ namespace ShareX
         public ToastClickAction MiddleClickAction { get; set; }
         public int ActionButtonSize { get; set; } = 40;
         public List<NotificationActionButton> ActionButtons { get; set; } = NotificationActionButton.CreateDefaultButtons();
+        // The toast closes when a capture starts (ToastWindowAutoHide), so keep it out of every screen capture too: a screen
+        // read right after the close can otherwise still get a frame that shows it.
+        public bool ExcludeFromCapture { get; set; }
 
         public void Dispose()
         {

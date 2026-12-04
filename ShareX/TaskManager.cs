@@ -364,6 +364,7 @@ namespace ShareX
                                         Monitor = info.TaskSettings.GeneralSettings.ToastWindowMonitor,
                                         MonitorDeviceName = info.TaskSettings.GeneralSettings.ToastWindowMonitorDeviceName,
                                         Size = info.TaskSettings.GeneralSettings.ToastWindowSize,
+                                        ExcludeFromCapture = info.TaskSettings.GeneralSettings.ToastWindowAutoHide,
                                         LeftClickAction = info.TaskSettings.GeneralSettings.ToastWindowLeftClickAction,
                                         RightClickAction = info.TaskSettings.GeneralSettings.ToastWindowRightClickAction,
                                         MiddleClickAction = info.TaskSettings.GeneralSettings.ToastWindowMiddleClickAction,

@@ -58,6 +58,15 @@ public partial class NotificationWindow : Window
     private const double MaximumTextWidth = 520;
     private static NotificationWindow? _instance;
     private static int _pendingShows;
+    private const uint WDA_NONE = 0x00000000;
+    private const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    private static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint affinity);
+
+    // True while Windows leaves this toast out of every screen capture (DXGI, GDI, Windows.Graphics.Capture).
+    private bool _excludedFromCapture;
 
     private readonly DispatcherTimer _durationTimer;
     private readonly DispatcherTimer _fadeTimer;
@@ -140,6 +149,7 @@ public partial class NotificationWindow : Window
                 {
                     _instance ??= new NotificationWindow();
                     _instance.LoadConfig(config);
+                    _instance.ApplyCaptureExclusion(config.ExcludeFromCapture);
                     if (!_instance.IsVisible) _instance.Show();
                 }
                 finally { Interlocked.Decrement(ref _pendingShows); }
@@ -168,7 +178,11 @@ public partial class NotificationWindow : Window
         return Dispatcher.UIThread.InvokeAsync(() => _instance?.Close(), DispatcherPriority.Default).GetTask();
     }
 
-    /// <summary>Closes the toast before a capture, like <see cref="CloseActiveWindowAsync"/>; true when one was on screen.</summary>
+    /// <summary>
+    /// Closes the toast before a capture, like <see cref="CloseActiveWindowAsync"/>. True when a toast that screen captures
+    /// can see was on screen, so the caller must let Windows compose a frame without it first; false when there was none
+    /// or it was already kept out of captures.
+    /// </summary>
     public static async Task<bool> CloseActiveWindowForCaptureAsync()
     {
         if (Application.Current == null)
@@ -179,7 +193,7 @@ public partial class NotificationWindow : Window
         bool wasVisible = false;
         void CloseVisible()
         {
-            wasVisible = _instance is { IsVisible: true };
+            wasVisible = _instance is { IsVisible: true, _excludedFromCapture: false };
             _instance?.Close();
         }
 
@@ -193,6 +207,30 @@ public partial class NotificationWindow : Window
         }
 
         return wasVisible;
+    }
+
+    /// <summary>
+    /// Keeps the toast out of screen captures (or lets them see it again), before it is shown, so no captured frame ever
+    /// holds it. Needs Windows 10 2004 or later; where Windows refuses, captures see it as before.
+    /// </summary>
+    private void ApplyCaptureExclusion(bool exclude)
+    {
+        IntPtr handle = TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+        if (handle == IntPtr.Zero || !OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041))
+        {
+            _excludedFromCapture = false;
+            return;
+        }
+
+        if (exclude)
+        {
+            _excludedFromCapture = SetWindowDisplayAffinity(handle, WDA_EXCLUDEFROMCAPTURE);
+        }
+        else
+        {
+            SetWindowDisplayAffinity(handle, WDA_NONE);
+            _excludedFromCapture = false;
+        }
     }
 
     public void LoadConfig(NotificationWindowConfig config)

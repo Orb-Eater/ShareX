@@ -3068,6 +3068,7 @@ namespace ShareX
                 Monitor = ApplicationState.DefaultTaskSettings.GeneralSettings.ToastWindowMonitor,
                 MonitorDeviceName = ApplicationState.DefaultTaskSettings.GeneralSettings.ToastWindowMonitorDeviceName,
                 Size = ApplicationState.DefaultTaskSettings.GeneralSettings.ToastWindowSize,
+                ExcludeFromCapture = ApplicationState.DefaultTaskSettings.GeneralSettings.ToastWindowAutoHide,
                 ActionButtonSize = ApplicationState.DefaultTaskSettings.GeneralSettings.ToastWindowButtonSize,
                 ActionButtons = NotificationActionButton.CloneButtons(ApplicationState.DefaultTaskSettings.GeneralSettings.ToastWindowButtons),
                 Title = title,
