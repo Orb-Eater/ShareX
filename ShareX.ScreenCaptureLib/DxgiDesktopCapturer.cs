@@ -330,42 +330,9 @@ public static unsafe partial class DxgiDesktopCapturer
                         throw new InvalidOperationException("Output texture unavailable for GPU snapshot.");
                     }
 
-                    ID3D11Texture2D? readbackTex = null;
-                    ID3D11Texture2D? previewTex = null;
-                    IntPtr previewHandle = IntPtr.Zero;
-                    bool isNtHandle = false;
-
-                    try
-                    {
-                        readbackTex = CreatePrivateReadbackTexture(slot.Adapter.Device, slot.TexWidth, slot.TexHeight);
-                        previewTex = CreateSharedPreviewTexture(slot.Adapter.Device, slot.TexWidth, slot.TexHeight,
-                            out previewHandle, out isNtHandle);
-
-                        slot.Adapter.Context.CopyResource(readbackTex, slot.LastFrameTexture);
-                        slot.Adapter.Context.CopyResource(previewTex, slot.LastFrameTexture);
-                        producers.Add(slot.Adapter);
-
-                        tiles.Add(new DxgiGpuOutputTile(
-                            slot.Adapter,
-                            readbackTex,
-                            previewTex,
-                            previewHandle,
-                            isNtHandle,
-                            slot.Bounds,
-                            slot.Rotation,
-                            slot.TexWidth,
-                            slot.TexHeight));
-
-                        readbackTex = null;
-                        previewTex = null;
-                        previewHandle = IntPtr.Zero;
-                    }
-                    finally
-                    {
-                        if (isNtHandle && previewHandle != IntPtr.Zero) CloseHandle(previewHandle);
-                        previewTex?.Dispose();
-                        readbackTex?.Dispose();
-                    }
+                    tiles.Add(CreateSnapshotTileLocked(slot.Adapter, slot.LastFrameTexture, slot.Bounds, slot.Rotation,
+                        slot.TexWidth, slot.TexHeight));
+                    producers.Add(slot.Adapter);
                 }
 
                 if (!SignalAndWaitProducerEventsLocked(producers))
@@ -403,6 +370,73 @@ public static unsafe partial class DxgiDesktopCapturer
             }
         }
     }
+
+    /// <summary>
+    /// Freezes one output: copies <paramref name="source"/> into a private readback texture and a separate shared
+    /// preview texture. Both come from the adapter's pool of pairs that snapshots of the same size gave back in the
+    /// last few seconds, so a back-to-back capture skips two texture allocations and a new NT handle per output; a pair
+    /// is created only when none is free. The caller must signal and wait on the producer event before handing the tile
+    /// to ANGLE.
+    /// Caller holds <see cref="SyncLock"/>.
+    /// </summary>
+    internal static DxgiGpuOutputTile CreateSnapshotTileLocked(AdapterSession adapter, ID3D11Texture2D source,
+        Rectangle bounds, ModeRotation rotation, int texWidth, int texHeight)
+    {
+        if (adapter.Device == null || adapter.Context == null)
+        {
+            throw new InvalidOperationException("Adapter device unavailable for GPU snapshot.");
+        }
+
+        if (!adapter.TryTakePooledTileTextures(texWidth, texHeight, out TileTextureSet? set))
+        {
+            ID3D11Texture2D readback = CreatePrivateReadbackTexture(adapter.Device, texWidth, texHeight);
+            try
+            {
+                ID3D11Texture2D preview = CreateSharedPreviewTexture(adapter.Device, texWidth, texHeight,
+                    out IntPtr handle, out bool isNt);
+                set = new TileTextureSet(readback, preview, handle, isNt, texWidth, texHeight);
+            }
+            catch
+            {
+                readback.Dispose();
+                throw;
+            }
+        }
+
+        try
+        {
+            adapter.Context.CopyResource(set.Readback, source);
+            adapter.Context.CopyResource(set.Preview, source);
+            return new DxgiGpuOutputTile(adapter, set.Readback, set.Preview, set.PreviewHandle, set.IsNtHandle,
+                bounds, rotation, texWidth, texHeight)
+            {
+                ReturnTexturesToPool = true
+            };
+        }
+        catch
+        {
+            DisposeTileTextures(set);
+            throw;
+        }
+    }
+
+    internal static void DisposeTileTextures(TileTextureSet set)
+    {
+        if (set.IsNtHandle && set.PreviewHandle != IntPtr.Zero)
+        {
+            CloseHandle(set.PreviewHandle);
+        }
+
+        set.Preview.Dispose();
+        set.Readback.Dispose();
+    }
+
+    /// <summary>
+    /// One output's frozen texture pair, pooled per adapter between captures. A class, so List&lt;T&gt; uses the shared,
+    /// precompiled reference-type code instead of a value-type instantiation the JIT would build on first use.
+    /// </summary>
+    internal sealed record TileTextureSet(ID3D11Texture2D Readback, ID3D11Texture2D Preview, IntPtr PreviewHandle,
+        bool IsNtHandle, int Width, int Height);
 
     private static ID3D11Texture2D CreatePrivateReadbackTexture(ID3D11Device device, int width, int height)
     {
@@ -1308,6 +1342,7 @@ public static unsafe partial class DxgiDesktopCapturer
             slot.HasInitialFrame = false;
             slot.StagingTexture?.Dispose();
             slot.StagingTexture = null;
+            slot.ReleaseStagingStrips();
             slot.TexWidth = w;
             slot.TexHeight = h;
 
@@ -1370,13 +1405,34 @@ public static unsafe partial class DxgiDesktopCapturer
                 int localY = inter.Y - slot.Bounds.Y;
                 Box srcBox = TransformDesktopRectToTextureBox(localX, localY, inter.Width, inter.Height,
                     slot.TexWidth, slot.TexHeight, slot.Rotation);
+                ValidateBox(srcBox, slot.LastFrameTexture!.Description);
+                coveredPixels += (long)inter.Width * inter.Height;
+
+                if (slot.Rotation is ModeRotation.Identity or ModeRotation.Unspecified)
+                {
+                    // Unrotated: one job per staging band the rectangle touches, at the same texture coordinates
+                    // within the band; texture row r is desktop row r, so band rows land (partTop - srcBox.Top) lower.
+                    ID3D11Texture2D[] strips = slot.EnsureStagingStrips(out int stripRows);
+                    int boxW = srcBox.Right - srcBox.Left;
+                    for (int k = srcBox.Top / stripRows; k <= (srcBox.Bottom - 1) / stripRows; k++)
+                    {
+                        int stripTop = k * stripRows;
+                        int partTop = Math.Max(srcBox.Top, stripTop);
+                        int partBottom = Math.Min(srcBox.Bottom, stripTop + stripRows);
+                        Box inStrip = new(srcBox.Left, partTop - stripTop, 0, srcBox.Right, partBottom - stripTop, 1);
+                        ValidateBox(inStrip, strips[k].Description);
+                        slot.Adapter.Context!.CopySubresourceRegion(strips[k], 0, (uint)inStrip.Left, (uint)inStrip.Top, 0,
+                            slot.LastFrameTexture, 0, new Box(srcBox.Left, partTop, 0, srcBox.Right, partBottom, 1));
+                        jobs.Add(new ReadbackJob(slot.Adapter.Context!, strips[k], inStrip, inter.X - captureRect.X,
+                            inter.Y - captureRect.Y + (partTop - srcBox.Top), boxW, partBottom - partTop, slot.Rotation));
+                    }
+                    continue;
+                }
 
                 ID3D11Texture2D staging = slot.EnsureStagingTexture();
-                ValidateBox(srcBox, slot.LastFrameTexture!.Description);
                 ValidateBox(srcBox, staging.Description);
                 slot.Adapter.Context!.CopySubresourceRegion(staging, 0, (uint)srcBox.Left, (uint)srcBox.Top,
                     0, slot.LastFrameTexture, 0, srcBox);
-                coveredPixels += (long)inter.Width * inter.Height;
 
                 jobs.Add(new ReadbackJob(slot.Adapter.Context!, staging, srcBox, inter.X - captureRect.X, inter.Y - captureRect.Y,
                     inter.Width, inter.Height, slot.Rotation));
@@ -1437,39 +1493,32 @@ public static unsafe partial class DxgiDesktopCapturer
         public readonly ModeRotation Rotation = rotation;
     }
 
+    /// <summary>
+    /// Maps, copies and unmaps one job at a time in queue order. Every GPU copy is already queued, and each job has
+    /// its own staging texture, so Map waits only for that job's own transfer: the CPU copy (rotate + alpha=255,
+    /// work-stealing bands) of job k runs while the GPU still moves job k+1.
+    /// </summary>
     private static void ExecuteMappedReadbackJobs(List<ReadbackJob> jobs, IntPtr dstBaseInt, int dstStride, int dstLength)
     {
-        if (jobs.Count == 0) return;
-
-        List<(ReadbackJob job, MappedSubresource mapped)> mappedList = new(jobs.Count);
-        try
+        foreach (ReadbackJob job in jobs)
         {
-            // Map all staging textures sequentially on their D3D11 contexts (D3D11 immediate context is single-threaded).
-            foreach (ReadbackJob job in jobs)
+            // D3D11 immediate contexts are single-threaded: Map/Unmap stay on this thread, only the copy fans out.
+            if (job.Context.Map(job.Staging, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None, out MappedSubresource mapped).Failure)
             {
-                if (job.Context.Map(job.Staging, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None, out MappedSubresource mapped).Failure)
-                {
-                    throw new InvalidOperationException("Failed to map D3D11 staging texture for readback.");
-                }
-                mappedList.Add((job, mapped));
-                ValidateMapping(job, mapped, dstBaseInt, dstStride, dstLength);
+                throw new InvalidOperationException("Failed to map D3D11 staging texture for readback.");
             }
 
-            // Copy + rotate + set alpha=255 across all monitors sequentially per tile (each tile runs flat work-stealing bands, avoiding nested Parallel.For).
-            for (int i = 0; i < mappedList.Count; i++)
+            try
             {
-                var (job, mapped) = mappedList[i];
+                ValidateMapping(job, mapped, dstBaseInt, dstStride, dstLength);
                 CopyRotatedSubrect(
                     (byte*)mapped.DataPointer, (int)mapped.RowPitch,
                     job.SrcBox.Left, job.SrcBox.Top, job.SrcBox.Right - job.SrcBox.Left, job.SrcBox.Bottom - job.SrcBox.Top,
                     (byte*)dstBaseInt, dstStride, job.DstX, job.DstY, job.Rotation, parallel: true);
             }
-        }
-        finally
-        {
-            for (int i = mappedList.Count - 1; i >= 0; i--)
+            finally
             {
-                mappedList[i].job.Context.Unmap(mappedList[i].job.Staging, 0);
+                job.Context.Unmap(job.Staging, 0);
             }
         }
     }
@@ -1819,8 +1868,17 @@ public static unsafe partial class DxgiDesktopCapturer
 
     internal sealed class AdapterSession(IDXGIAdapter1 adapter)
     {
+        // Snapshot texture pairs given back by disposed tiles. Bounded to a few outputs' worth (the pairs a capture
+        // already held) and kept only briefly: long enough for a back-to-back capture to reuse them, short enough that
+        // one capture does not keep an extra desktop's worth of GPU memory until the idle release.
+        private const int MaxPooledTileSets = 4;
+        private const int PooledTileSetHoldMilliseconds = 3000;
+
         private int _references = 1;
         private readonly List<(ID3D11Texture2D? Tex, int W, int H)> _subrectStagings = [];
+        private readonly List<TileTextureSet> _tileTexturePool = [];
+        private Timer? _tileTexturePoolExpiry;
+        private bool _released;
         private ID3D11Texture2D? _patchStaging;
         private int _patchW;
         private int _patchH;
@@ -1829,11 +1887,91 @@ public static unsafe partial class DxgiDesktopCapturer
         public IDXGIAdapter1 Adapter { get; } = adapter;
         public ID3D11Device? Device { get; private set; }
         public ID3D11DeviceContext? Context { get; private set; }
+        internal int PooledTileSetCount => _tileTexturePool.Count;
         public void Retain() => Interlocked.Increment(ref _references);
+
+        /// <summary>Takes a free texture pair of exactly this size. Caller holds <see cref="SyncLock"/>.</summary>
+        public bool TryTakePooledTileTextures(int width, int height,
+            [System.Diagnostics.CodeAnalysis.MaybeNullWhen(false)] out TileTextureSet set)
+        {
+            for (int i = 0; i < _tileTexturePool.Count; i++)
+            {
+                if (_tileTexturePool[i].Width == width && _tileTexturePool[i].Height == height)
+                {
+                    set = _tileTexturePool[i];
+                    _tileTexturePool.RemoveAt(i);
+                    return true;
+                }
+            }
+
+            set = null;
+            return false;
+        }
+
+        /// <summary>
+        /// Keeps a disposed tile's pair for the next capture, or frees it when the pool is full or this session is
+        /// gone. ANGLE has already torn down its bindings by then (the overlay retires them before the snapshot), and
+        /// the next writer is this device's own context, so the reuse is ordered after every earlier read.
+        /// Caller holds <see cref="SyncLock"/>.
+        /// </summary>
+        public void ReturnTileTextures(TileTextureSet set)
+        {
+            bool keep = !_released && Device != null && _tileTexturePool.Count < MaxPooledTileSets;
+            if (keep)
+            {
+                try
+                {
+                    keep = !Device!.DeviceRemovedReason.Failure;
+                }
+                catch
+                {
+                    keep = false;
+                }
+            }
+
+            if (keep)
+            {
+                _tileTexturePool.Add(set);
+
+                // Re-armed by every return, so when it fires every pair left has gone unused for the whole hold.
+                _tileTexturePoolExpiry ??= new Timer(static state => ((AdapterSession)state!).ExpireTileTexturePool(),
+                    this, Timeout.Infinite, Timeout.Infinite);
+                _tileTexturePoolExpiry.Change(PooledTileSetHoldMilliseconds, Timeout.Infinite);
+            }
+            else
+            {
+                DisposeTileTextures(set);
+            }
+        }
+
+        private void ExpireTileTexturePool()
+        {
+            lock (SyncLock)
+            {
+                if (!_released)
+                {
+                    ClearTileTexturePool();
+                }
+            }
+        }
+
+        public void ClearTileTexturePool()
+        {
+            foreach (TileTextureSet set in _tileTexturePool)
+            {
+                DisposeTileTextures(set);
+            }
+
+            _tileTexturePool.Clear();
+        }
 
         public void Release()
         {
             if (Interlocked.Decrement(ref _references) != 0) return;
+            _released = true;
+            _tileTexturePoolExpiry?.Dispose();
+            _tileTexturePoolExpiry = null;
+            ClearTileTexturePool();
             foreach ((ID3D11Texture2D? tex, _, _) in _subrectStagings)
             {
                 tex?.Dispose();
@@ -1852,6 +1990,7 @@ public static unsafe partial class DxgiDesktopCapturer
 
         public void ReleaseTransientResourcesAndTrim()
         {
+            ClearTileTexturePool();
             foreach ((ID3D11Texture2D? tex, _, _) in _subrectStagings)
             {
                 tex?.Dispose();
@@ -2028,6 +2167,66 @@ public static unsafe partial class DxgiDesktopCapturer
             desc.DesktopCoordinates.Left == Bounds.Left && desc.DesktopCoordinates.Top == Bounds.Top &&
             desc.DesktopCoordinates.Right == Bounds.Right && desc.DesktopCoordinates.Bottom == Bounds.Bottom;
 
+        /// <summary>
+        /// The unrotated output split into horizontal bands of about 240 rows, each in its own staging texture, so the
+        /// CPU copies band k while the GPU still moves band k+1 over PCIe; with one staging texture Map waits for the
+        /// whole transfer first. The bands depend only on the output size, so captures of any size share them, and
+        /// together they are no larger than the single full-size staging texture they replace.
+        /// </summary>
+        public ID3D11Texture2D[]? StagingStrips { get; private set; }
+
+        private const int TargetStripRows = 240;
+
+        public ID3D11Texture2D[] EnsureStagingStrips(out int stripRows)
+        {
+            int count = (TexHeight + TargetStripRows - 1) / TargetStripRows;
+            int stripHeight = (TexHeight + count - 1) / count;
+            stripRows = stripHeight;
+            if (StagingStrips is { } existing && existing.Length == count &&
+                existing[0].Description.Width == (uint)TexWidth && existing[0].Description.Height == (uint)stripHeight)
+            {
+                return existing;
+            }
+
+            ReleaseStagingStrips();
+            ID3D11Texture2D[] strips = new ID3D11Texture2D[count];
+            int created = 0;
+            try
+            {
+                for (; created < count; created++)
+                {
+                    strips[created] = Adapter.Device!.CreateTexture2D(new Texture2DDescription
+                    {
+                        Width = (uint)TexWidth,
+                        Height = (uint)stripHeight,
+                        MipLevels = 1,
+                        ArraySize = 1,
+                        Format = Format.B8G8R8A8_UNorm,
+                        SampleDescription = new SampleDescription(1, 0),
+                        Usage = ResourceUsage.Staging,
+                        BindFlags = BindFlags.None,
+                        CPUAccessFlags = CpuAccessFlags.Read,
+                        MiscFlags = ResourceOptionFlags.None
+                    });
+                }
+            }
+            catch
+            {
+                for (int i = 0; i < created; i++) strips[i].Dispose();
+                throw;
+            }
+
+            StagingStrips = strips;
+            return strips;
+        }
+
+        public void ReleaseStagingStrips()
+        {
+            if (StagingStrips == null) return;
+            foreach (ID3D11Texture2D strip in StagingStrips) strip.Dispose();
+            StagingStrips = null;
+        }
+
         public ID3D11Texture2D EnsureStagingTexture()
         {
             if (StagingTexture != null &&
@@ -2069,6 +2268,7 @@ public static unsafe partial class DxgiDesktopCapturer
             ReleaseDuplication();
             StagingTexture?.Dispose();
             StagingTexture = null;
+            ReleaseStagingStrips();
             LastFrameTexture?.Dispose();
             LastFrameTexture = null;
         }
@@ -2134,6 +2334,9 @@ internal sealed class DxgiGpuOutputTile : IDisposable
     internal int TexHeight { get; }
     internal bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
+    /// <summary>Hand the texture pair back to the adapter's pool on dispose instead of freeing it.</summary>
+    internal bool ReturnTexturesToPool { get; init; }
+
     internal DxgiGpuOutputTile(
         DxgiDesktopCapturer.AdapterSession adapter,
         ID3D11Texture2D readbackTexture,
@@ -2164,12 +2367,21 @@ internal sealed class DxgiGpuOutputTile : IDisposable
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             IntPtr handle = Interlocked.Exchange(ref _previewHandle, IntPtr.Zero);
-            if (IsNtHandle && handle != IntPtr.Zero)
+            if (ReturnTexturesToPool)
             {
-                DxgiDesktopCapturer.CloseSharedNtHandle(handle);
+                // Before Adapter.Release(): a session whose last reference this was frees the pair with its pool.
+                Adapter.ReturnTileTextures(new DxgiDesktopCapturer.TileTextureSet(
+                    ReadbackTexture, PreviewTexture, handle, IsNtHandle, TexWidth, TexHeight));
             }
-            PreviewTexture.Dispose();
-            ReadbackTexture.Dispose();
+            else
+            {
+                if (IsNtHandle && handle != IntPtr.Zero)
+                {
+                    DxgiDesktopCapturer.CloseSharedNtHandle(handle);
+                }
+                PreviewTexture.Dispose();
+                ReadbackTexture.Dispose();
+            }
             Adapter.Release();
         }
     }

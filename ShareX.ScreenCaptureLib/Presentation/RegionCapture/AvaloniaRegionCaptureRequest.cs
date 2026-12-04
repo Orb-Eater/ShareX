@@ -72,6 +72,14 @@ public sealed class AvaloniaRegionCaptureRequest
     /// <summary>When true, opens off-screen once to warm ANGLE/XAML/JIT and parks the window without user visibility.</summary>
     internal bool Prewarm { get; init; }
 
+    /// <summary>
+    /// With <see cref="Prewarm"/>: rehearse a whole capture at the real desktop bounds with the user's options while the
+    /// window is DWM-cloaked (never drawn on screen and never hit-tested), so the full-size swapchain, every overlay shader
+    /// and the geometry check are done before the first real capture. Falls back to the small off-screen prewarm when the
+    /// window cannot be cloaked.
+    /// </summary>
+    internal bool Rehearsal { get; init; }
+
     internal void DisposeOwnedResources()
     {
         Screenshot?.Dispose();
@@ -79,3 +87,12 @@ public sealed class AvaloniaRegionCaptureRequest
         CursorBitmap?.Dispose();
     }
 }
+
+/// <summary>
+/// The capture options the start-up rehearsal uses: the same instances a region capture with the default task
+/// settings receives, so the parked window's view model, toolbar and magnifier match the first real capture.
+/// </summary>
+public sealed record RegionCaptureRehearsalOptions(
+    RegionCaptureOptions RegionCaptureOptions,
+    ImageEditorOptions ImageEditorOptions,
+    bool EnableAnnotations);

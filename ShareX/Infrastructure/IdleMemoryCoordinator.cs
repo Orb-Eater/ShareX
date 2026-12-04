@@ -179,7 +179,14 @@ internal static class IdleMemoryCoordinator
         CancelQuietly(previousDrift);
     }
 
-    internal static void Schedule()
+    internal static void Schedule() => Schedule(QuietDelayMilliseconds);
+
+    /// <summary>
+    /// Runs the idle release once ShareX has been quiet for <paramref name="quietDelayMs"/>. The start-up warm-up asks for
+    /// a short delay: its rehearsal window is already parked at 1x1, and the release frees the full-size buffers the
+    /// rehearsal drew with right away instead of holding them through the first seconds of tray idle.
+    /// </summary>
+    internal static void Schedule(int quietDelayMs)
     {
         if (Volatile.Read(ref _shutdown) != 0 || ApplicationLifecycle.IsClosing)
         {
@@ -210,7 +217,7 @@ internal static class IdleMemoryCoordinator
         CancelQuietly(previous);
         CancelQuietly(previousRetry);
         CancelQuietly(previousDrift);
-        _ = RunWhenQuietAsync(ticket, cts, Math.Max(0, QuietDelayMilliseconds));
+        _ = RunWhenQuietAsync(ticket, cts, Math.Max(0, quietDelayMs));
     }
 
     internal static void Shutdown()
@@ -889,6 +896,9 @@ internal static class IdleMemoryCoordinator
         return false;
     }
 
+    /// <summary>A game or other fullscreen app is in front (the same check the idle tidy waits on).</summary>
+    internal static bool IsForegroundFullscreen() => IsForegroundFullscreenForTidy();
+
     private static bool IsForegroundFullscreenForTidy()
     {
         Func<bool>? testOverride = FullscreenCheckOverride;
@@ -1341,7 +1351,11 @@ internal static class IdleMemoryCoordinator
             if (gr == null || gr.IsAbandoned) return;
 
             gr.Flush(submit: true);
-            gr.PurgeUnusedResources(0);
+            // Free every GPU resource nothing still uses, the text and path atlases included (Skia's
+            // freeGpuResources). PurgeUnusedResources keeps the atlases, and once a capture has drawn its HUD and
+            // toolbar text they hold about 15 MB of commit through ANGLE for the whole tray idle. Compiled shaders
+            // and the CPU glyph cache stay, so the next capture only re-uploads the few glyphs it draws.
+            gr.PurgeResources();
             TrimAngleD3D11Device(lease);
         }
 
