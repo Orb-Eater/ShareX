@@ -137,10 +137,25 @@ namespace ShareX.ScreenCaptureLib
             else
             {
                 bool cancelRequest = false;
+                long dxgiStart = System.Diagnostics.Stopwatch.GetTimestamp();
                 bitmap = allowDxgi && OperatingSystem.IsWindows()
                     ? DxgiDesktopCapturer.TryCaptureToBitmap(rect, out cancelRequest) : null;
                 if (cancelRequest) return null;
-                if (bitmap == null) return CaptureRectangleGDI(handle, rect, captureCursor);
+                if (bitmap == null)
+                {
+                    double dxgiMs = System.Diagnostics.Stopwatch.GetElapsedTime(dxgiStart).TotalMilliseconds;
+                    long gdiStart = System.Diagnostics.Stopwatch.GetTimestamp();
+                    Bitmap gdiBitmap = CaptureRectangleGDI(handle, rect, captureCursor);
+                    if (allowDxgi && OperatingSystem.IsWindows())
+                    {
+                        // One line per fallback, so real use shows how often and why the slow path runs.
+                        string refusal = DxgiDesktopCapturer.LastRefusal;
+                        DebugHelper.WriteLine($"Screen capture read: GDI, {System.Diagnostics.Stopwatch.GetElapsedTime(gdiStart).TotalMilliseconds:0.0} ms " +
+                            $"after DXGI gave nothing in {dxgiMs:0.0} ms ({(string.IsNullOrEmpty(refusal) ? "no reason recorded" : refusal)}).");
+                    }
+
+                    return gdiBitmap;
+                }
             }
 
             if (captureCursor)
