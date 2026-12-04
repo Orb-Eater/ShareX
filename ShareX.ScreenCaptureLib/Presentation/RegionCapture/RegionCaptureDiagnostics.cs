@@ -32,12 +32,14 @@ using System.Threading;
 namespace ShareX.ScreenCaptureLib.Presentation.RegionCapture;
 
 /// <summary>
-/// Opt-in monotonic timing diagnostics for measuring fresh region-capture window startup phases.
-/// Inactive by default (zero allocations on the production hot path when <see cref="ActiveSink"/> is null).
+/// Monotonic timing diagnostics for region-capture phases. Inactive (no allocations) while <see cref="ActiveSink"/> is
+/// null; ShareX sets a sink that logs one timing line per capture (<see cref="RegionCaptureIntegration.EnableTimingLog"/>),
+/// benchmarks set their own.
 /// </summary>
 internal static class RegionCaptureDiagnostics
 {
     private static Action<RegionCaptureSessionDiagnostics>? _activeSink;
+    private static long _pendingHotkeyTimestamp;
 
     public static Action<RegionCaptureSessionDiagnostics>? ActiveSink
     {
@@ -45,13 +47,22 @@ internal static class RegionCaptureDiagnostics
         set => Volatile.Write(ref _activeSink, value);
     }
 
+    /// <summary>Sets <paramref name="sink"/> only when no sink is set, so a benchmark's or test's own sink stays.</summary>
+    public static void SetSinkIfUnset(Action<RegionCaptureSessionDiagnostics> sink) =>
+        Interlocked.CompareExchange(ref _activeSink, sink, null);
+
+    /// <summary>A capture hotkey was pressed: a capture starting within 2 s counts its time from this moment.</summary>
+    public static void NoteHotkey() => Volatile.Write(ref _pendingHotkeyTimestamp, Stopwatch.GetTimestamp());
+
     public static RegionCaptureSessionDiagnostics? StartIfEnabled(long requestStartTimestamp = 0)
     {
+        long hotkey = Interlocked.Exchange(ref _pendingHotkeyTimestamp, 0);
         Action<RegionCaptureSessionDiagnostics>? sink = Volatile.Read(ref _activeSink);
         if (sink == null) return null;
 
         long start = requestStartTimestamp != 0 ? requestStartTimestamp : Stopwatch.GetTimestamp();
-        return new RegionCaptureSessionDiagnostics(start, sink);
+        if (hotkey > start || start - hotkey > 2 * Stopwatch.Frequency) hotkey = 0;
+        return new RegionCaptureSessionDiagnostics(start, sink) { HotkeyTimestamp = hotkey };
     }
 }
 
@@ -61,6 +72,8 @@ internal sealed class RegionCaptureSessionDiagnostics(long requestStartTimestamp
     private int _published;
 
     public long RequestStartTimestamp { get; } = requestStartTimestamp;
+    /// <summary>When the hotkey that started this capture was handled, or 0 (not started by a hotkey).</summary>
+    public long HotkeyTimestamp { get; init; }
     public long AcquisitionStartTimestamp { get; private set; }
     public long AcquisitionEndTimestamp { get; private set; }
     public string AcquisitionBackend { get; private set; } = "None";
@@ -182,4 +195,26 @@ internal sealed class RegionCaptureSessionDiagnostics(long requestStartTimestamp
         if (startTicks == 0 || endTicks == 0) return 0;
         return (endTicks - startTicks) * 1000.0 / Stopwatch.Frequency;
     }
+
+    /// <summary>
+    /// One log line: how long from the hotkey (or the request) to the overlay's first frame, and where that time went:
+    /// start (hotkey handling up to the screen read), screen read (and which path), window (UI hop, prepare and show)
+    /// and first frame (render after show).
+    /// </summary>
+    public string FormatTimingLine()
+    {
+        long origin = HotkeyTimestamp != 0 ? HotkeyTimestamp : RequestStartTimestamp;
+        string from = HotkeyTimestamp != 0 ? "the hotkey" : "the request";
+        string window = WindowCtorStartTimestamp != 0 ? "new window" : "reused window";
+        string phases = $"start {Ms(origin, AcquisitionStartTimestamp)}, screen read {Ms(AcquisitionStartTimestamp, AcquisitionEndTimestamp)} " +
+            $"{AcquisitionBackend}, window {Ms(AcquisitionEndTimestamp, ShowReturnTimestamp)}, " +
+            $"first frame {Ms(ShowReturnTimestamp, CompositorRenderedTimestamp)}";
+        return CompositorRenderedTimestamp != 0
+            ? $"Region capture timing: first frame {Ms(origin, CompositorRenderedTimestamp)} ms after {from} ({phases}), {window}."
+            : $"Region capture timing: closed before its first frame ({phases}), {window}.";
+    }
+
+    private static string Ms(long startTicks, long endTicks) => startTicks == 0 || endTicks == 0
+        ? "-"
+        : ToMs(startTicks, endTicks).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture);
 }

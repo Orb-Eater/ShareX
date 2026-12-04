@@ -77,6 +77,16 @@ public static class RegionCaptureIntegration
     public static bool HasUserCaptureActivity => Volatile.Read(ref _userCaptureActivityCount) > 0;
     internal static int UserCaptureActivityCount => Volatile.Read(ref _userCaptureActivityCount);
     public static bool IsCaptureInFlight => Volatile.Read(ref _inFlightCaptureCount) > 0;
+
+    /// <summary>
+    /// Logs one timing line per region capture (from the hotkey to the overlay's first frame, by phase), so real use
+    /// shows the costs a benchmark on a hidden desktop cannot see. Keeps a sink a benchmark or test already set.
+    /// </summary>
+    public static void EnableTimingLog() => RegionCaptureDiagnostics.SetSinkIfUnset(static diagnostics =>
+        ThreadPool.UnsafeQueueUserWorkItem(static d => DebugHelper.WriteLine(d.FormatTimingLine()), diagnostics, preferLocal: false));
+
+    /// <summary>A capture hotkey was pressed: the next capture's timing line counts from here.</summary>
+    public static void NoteHotkey() => RegionCaptureDiagnostics.NoteHotkey();
     internal static int GeometryRetryCount => Volatile.Read(ref _geometryRetryCount);
     internal static int ReusedWindowCount => Volatile.Read(ref _reusedWindowCount);
 
