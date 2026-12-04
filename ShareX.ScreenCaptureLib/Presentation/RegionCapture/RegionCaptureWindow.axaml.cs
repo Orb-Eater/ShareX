@@ -186,6 +186,12 @@ public partial class RegionCaptureWindow : Window
     private bool _preserveRequestResourcesForRetry;
     // True from the moment a start-up rehearsal cloaked this window until it is hidden and uncloaked again.
     private bool _cloakedForRehearsal;
+    private bool _rehearsalGuardsAdded;
+    private const uint WsExNoActivate = 0x08000000;
+    private const uint WmMouseActivate = 0x0021;
+    private const uint WmNcHitTest = 0x0084;
+    private const int MouseActivateNoActivate = 3;
+    private static readonly IntPtr HitTestTransparent = new(-1);
 
     internal bool GeometryRetryRequested => _retryRequested;
     internal bool PreservedRequestResourcesForRetry => _preserveRequestResourcesForRetry;
@@ -194,7 +200,8 @@ public partial class RegionCaptureWindow : Window
     internal bool IsGeometryVerified => _geometryVerified;
     internal bool IsGeometryRejected => _geometryRejected;
     internal bool IsDisposedOrClosingForEscapeHook => _closing || _disposed || _geometryRejected;
-    private bool IsGeometryInputAllowed => _geometryVerified && !_geometryRejected && !_closing && !_disposed && !_pendingEscapeCancel;
+    private bool IsGeometryInputAllowed => _geometryVerified && !_geometryRejected && !_closing && !_disposed && !_pendingEscapeCancel &&
+                                           !_cloakedForRehearsal;
 
     public RegionCaptureWindow()
     {
@@ -1677,21 +1684,34 @@ public partial class RegionCaptureWindow : Window
 
     /// <summary>
     /// Start-up rehearsal of a whole capture while the window is cloaked: the same placement, geometry check, layout,
-    /// toolbar position, HUD, magnifier and window detection as a first real open, rendered at full size, then parked.
-    /// The first real capture then reuses a window whose swapchain size, shaders, glyphs and code paths are all warm,
-    /// instead of paying for them while the user waits. Input, focus, the Escape hook and the cursor clip stay off: the
-    /// window is never registered as an active capture, is not topmost and is skipped by hit testing while cloaked.
+    /// toolbar position, HUD, magnifier and window detection as a first real open, rendered at full size, then parked
+    /// shrunk to 1x1. The first real capture then reuses a window whose XAML, layout, shaders, CPU glyph cache and code
+    /// paths are warm, and only regrows its swapchain (overlapped with the desktop acquisition), as after any idle release.
+    /// Input, focus, the Escape hook and the cursor clip stay off: the window is never registered as an active capture,
+    /// is not topmost, cannot be activated or hit while cloaked, and its input handlers are closed.
     /// </summary>
     private async Task RunCloakedRehearsalAsync(AvaloniaRegionCaptureRequest req, MainViewModel? vm, long generation)
     {
-        // A user capture that starts meanwhile gets its own window; stop rehearsing so it never waits behind this one.
+        // A user capture that starts meanwhile gets its own window; stop rehearsing as soon as one is under way (acquiring,
+        // open, or started since), so it never waits behind this one. Being activated anyway also ends it.
+        int userCapturesAtStart = RegionCaptureIntegration.UserCaptureActivityCount;
         bool StillCurrent() => ReferenceEquals(_request, req) && generation == Volatile.Read(ref _sessionGeneration) &&
-            IsActiveSession(vm) && !_geometryRejected && RegionCaptureIntegration.ActiveWindowCount == 0;
+            IsActiveSession(vm) && !_geometryRejected && !IsActive &&
+            RegionCaptureIntegration.ActiveWindowCount == 0 && !RegionCaptureIntegration.IsCaptureInFlight &&
+            RegionCaptureIntegration.UserCaptureActivityCount == userCapturesAtStart;
 
         bool verified = false;
+        bool shrunk = false;
         string? mismatch = null;
         try
         {
+            // Show() just reapplied Avalonia's window styles: confirm WS_EX_NOACTIVATE is still set before going on.
+            if (!AddRehearsalInputGuards(TryGetPlatformHandle()?.Handle ?? IntPtr.Zero))
+            {
+                DebugHelper.WriteLine("Region capture rehearsal skipped: the cloaked window could not be kept from activation.");
+                return;
+            }
+
             ApplyPixelSize();
             Helpers.EnsureWindowPosition(this, req.ScreenBounds.X, req.ScreenBounds.Y);
             _appliedScreenBounds = req.ScreenBounds;
@@ -1753,6 +1773,7 @@ public partial class RegionCaptureWindow : Window
                         await WaitForRenderedFrameAsync(500);
                         await WaitForRenderedFrameAsync(500);
                         WasTrimmedForIdle = true;
+                        shrunk = true;
                     }
                 }
             }
@@ -1775,7 +1796,9 @@ public partial class RegionCaptureWindow : Window
                 _closing = true;
                 _pendingResult = null;
                 _geometryVerified = false;
-                if (AllowReuse && verified)
+                // Only a finished rehearsal is parked. One cut short (a user capture started) still holds full-size
+                // buffers, so it is closed and the user's own window becomes the parked one.
+                if (AllowReuse && verified && shrunk)
                 {
                     ParkWindowForReuse();
                 }
@@ -1803,8 +1826,9 @@ public partial class RegionCaptureWindow : Window
     /// Sets DWMWA_CLOAK and reads DWMWA_CLOAKED back, so a silent no-op is reported as a failure. A cloaked window is still
     /// composed by DWM and renders normally, but it is never drawn on screen and WindowFromPoint skips it.
     /// </summary>
-    private static bool TrySetCloaked(IntPtr handle, bool cloaked)
+    private static bool TrySetCloaked(IntPtr handle, bool cloaked, out bool attributeSet)
     {
+        attributeSet = false;
         if (!OperatingSystem.IsWindows() || handle == IntPtr.Zero)
         {
             return false;
@@ -1818,6 +1842,7 @@ public partial class RegionCaptureWindow : Window
                 return false;
             }
 
+            attributeSet = true;
             return NativeMethods.DwmGetWindowAttribute(handle, (int)DWMWINDOWATTRIBUTE.DWMWA_CLOAKED, out int state, sizeof(int)) == 0 &&
                 (state != 0) == cloaked;
         }
@@ -1825,6 +1850,84 @@ public partial class RegionCaptureWindow : Window
         {
             return false;
         }
+    }
+
+    /// <summary>
+    /// While the rehearsal runs cloaked, Windows could still pick the window, for example to activate the next window
+    /// when the user closes the one in front. Keep it out of the way: WS_EX_NOACTIVATE (kept through Avalonia's own style
+    /// updates by the styles callback), no activation by a click and no hit. Its input handlers are closed as well
+    /// (<see cref="IsGeometryInputAllowed"/>). Removed again when the window is parked.
+    /// </summary>
+    private bool AddRehearsalInputGuards(IntPtr handle)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+
+        if (!_rehearsalGuardsAdded)
+        {
+            Win32Properties.AddWindowStylesCallback(this, OnRehearsalWindowStyles);
+            Win32Properties.AddWndProcHookCallback(this, OnRehearsalWndProc);
+            _rehearsalGuardsAdded = true;
+        }
+
+        return SetNoActivateStyle(handle, true);
+    }
+
+    private bool RemoveRehearsalInputGuards(IntPtr handle)
+    {
+        if (!OperatingSystem.IsWindows() || !_rehearsalGuardsAdded)
+        {
+            return true;
+        }
+
+        Win32Properties.RemoveWindowStylesCallback(this, OnRehearsalWindowStyles);
+        Win32Properties.RemoveWndProcHookCallback(this, OnRehearsalWndProc);
+        _rehearsalGuardsAdded = false;
+        return SetNoActivateStyle(handle, false);
+    }
+
+    private (uint style, uint exStyle) OnRehearsalWindowStyles(uint style, uint exStyle) =>
+        _cloakedForRehearsal ? (style, exStyle | WsExNoActivate) : (style, exStyle);
+
+    private IntPtr OnRehearsalWndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (_cloakedForRehearsal)
+        {
+            if (msg == WmNcHitTest)
+            {
+                handled = true;
+                return HitTestTransparent;
+            }
+
+            if (msg == WmMouseActivate)
+            {
+                handled = true;
+                return new IntPtr(MouseActivateNoActivate);
+            }
+        }
+
+        return IntPtr.Zero;
+    }
+
+    /// <summary>Sets or clears WS_EX_NOACTIVATE and reads it back; false when the style did not end up as asked.</summary>
+    private static bool SetNoActivateStyle(IntPtr handle, bool on)
+    {
+        if (handle == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        long exStyle = (long)NativeMethods.GetWindowLong(handle, NativeConstants.GWL_EXSTYLE);
+        long wanted = on ? exStyle | WsExNoActivate : exStyle & ~(long)WsExNoActivate;
+        if (wanted != exStyle)
+        {
+            NativeMethods.SetWindowLong(handle, NativeConstants.GWL_EXSTYLE, (IntPtr)wanted);
+        }
+
+        bool hasStyle = ((long)NativeMethods.GetWindowLong(handle, NativeConstants.GWL_EXSTYLE) & WsExNoActivate) != 0;
+        return hasStyle == on;
     }
 
     private bool VerifyWindowGeometry(out string? mismatchReason)
@@ -4010,12 +4113,17 @@ public partial class RegionCaptureWindow : Window
             // If Windows refuses, the window stays marked cloaked and the throw below retires it instead of parking it.
             if (_cloakedForRehearsal)
             {
-                if (!TrySetCloaked(TryGetPlatformHandle()?.Handle ?? IntPtr.Zero, false))
+                IntPtr rehearsedHandle = TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+                if (!TrySetCloaked(rehearsedHandle, false, out _))
                 {
                     throw new InvalidOperationException("The rehearsed region capture window could not be uncloaked.");
                 }
 
                 _cloakedForRehearsal = false;
+                if (!RemoveRehearsalInputGuards(rehearsedHandle))
+                {
+                    throw new InvalidOperationException("The rehearsed region capture window could not be made activatable again.");
+                }
             }
             ReleaseCursorClip();
             RegionCaptureIntegration.UnregisterWindow(this);
@@ -4322,7 +4430,31 @@ public partial class RegionCaptureWindow : Window
         _request.Diagnostics?.RecordFixedScaleApplied(handle);
 
         // A rehearsal opens at the real bounds, so it may only go ahead once Windows confirms the window is cloaked.
-        _cloakedForRehearsal = _request.Prewarm && _request.Rehearsal && TrySetCloaked(handle, true);
+        if (_request.Prewarm && _request.Rehearsal)
+        {
+            _cloakedForRehearsal = TrySetCloaked(handle, true, out bool cloakSet);
+            if (!_cloakedForRehearsal && cloakSet)
+            {
+                // Windows took the cloak without confirming it: undo it, and never keep a window that might stay invisible.
+                TrySetCloaked(handle, false, out bool uncloakSet);
+                if (!uncloakSet)
+                {
+                    AllowReuse = false;
+                }
+            }
+
+            if (_cloakedForRehearsal && !AddRehearsalInputGuards(handle))
+            {
+                // Without WS_EX_NOACTIVATE the cloaked window could be activated: run the small prewarm instead.
+                _cloakedForRehearsal = false;
+                bool guardsRemoved = RemoveRehearsalInputGuards(handle);
+                TrySetCloaked(handle, false, out bool uncloakSet);
+                if (!uncloakSet || !guardsRemoved)
+                {
+                    AllowReuse = false;
+                }
+            }
+        }
 
         if (_request.Prewarm && !_cloakedForRehearsal)
         {

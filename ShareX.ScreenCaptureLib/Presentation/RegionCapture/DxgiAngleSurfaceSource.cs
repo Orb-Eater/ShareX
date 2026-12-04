@@ -91,6 +91,7 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
 
     private readonly object _sync = new();
     private readonly DxgiGpuDesktopSnapshot _snapshot;
+    private readonly int _abandonmentsAtStart;
     private readonly bool _tilesCoverWholeCanvas;
     private readonly RegionCaptureSessionDiagnostics? _diagnostics;
     private readonly Action? _requestInvalidateVisual;
@@ -126,6 +127,7 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         Action? requestInvalidateVisual = null, List<DxgiPreviewResource>? initialReplacementResources = null)
     {
         _snapshot = snapshot ?? throw new ArgumentNullException(nameof(snapshot));
+        _abandonmentsAtStart = Volatile.Read(ref _lostContextAbandonmentCount);
         _diagnostics = diagnostics;
         _requestInvalidateVisual = requestInvalidateVisual;
         long coveredPixels = 0;
@@ -322,9 +324,18 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
                 active.OwnerContext, active.DisplayCache, active.ReplacementResources);
         }
 
+        bool teardownsFinished = true;
         if (pendingTeardowns != null)
         {
-            try { Task.WhenAll(pendingTeardowns).Wait(1000); } catch { }
+            try { teardownsFinished = Task.WhenAll(pendingTeardowns).Wait(1000); } catch { teardownsFinished = false; }
+        }
+
+        // The snapshot's texture pairs go back to a pool and the next capture writes into them, so they must not while
+        // ANGLE may still hold them open: after bindings were abandoned (a lost or unusable context, counted globally,
+        // so any abandonment during this source's life counts) or a cross-context teardown did not finish in time.
+        if (!teardownsFinished || Volatile.Read(ref _lostContextAbandonmentCount) != _abandonmentsAtStart)
+        {
+            _snapshot.ForbidTexturePooling();
         }
 
         fallbackImage?.Dispose();

@@ -75,6 +75,7 @@ public static class RegionCaptureIntegration
     public static event Action? CaptureEnded;
 
     public static bool HasUserCaptureActivity => Volatile.Read(ref _userCaptureActivityCount) > 0;
+    internal static int UserCaptureActivityCount => Volatile.Read(ref _userCaptureActivityCount);
     public static bool IsCaptureInFlight => Volatile.Read(ref _inFlightCaptureCount) > 0;
     internal static int GeometryRetryCount => Volatile.Read(ref _geometryRetryCount);
     internal static int ReusedWindowCount => Volatile.Read(ref _reusedWindowCount);
@@ -1323,6 +1324,15 @@ public static class RegionCaptureIntegration
         {
             DebugHelper.WriteException(e, "Region capture off-screen prewarm failed; falling back to hidden warm-up.");
             WarmUp();
+            return;
+        }
+
+        // A rehearsal that could not finish (geometry not confirmed, an error, a capture starting meanwhile) closes its
+        // window instead of parking it. Park the small off-screen window then, so capture #1 still finds a warm one.
+        if (rehearsal != null && _parkedWindow == null && !token.IsCancellationRequested &&
+            Volatile.Read(ref _shutdown) == 0 && !HasUserCaptureActivity && !IsCaptureInFlight && ActiveWindowCount == 0)
+        {
+            await WarmUpParkedAsync(token, rehearsal: null);
         }
     }
 
@@ -1341,9 +1351,9 @@ public static class RegionCaptureIntegration
         InteropWarmup.Prelink(typeof(NativeMethods),
             "BringWindowToTop", "SetForegroundWindow", "GetForegroundWindow", "GetCursorPos", "ClipCursor",
             "GetCursorInfo", "CopyIcon", "GetIconInfo", "DeleteObject", "DestroyIcon", "DrawIconEx",
-            "EnumWindows", "EnumChildWindows", "IsWindowVisible", "IsWindow", "IsIconic", "IsZoomed",
+            "EnumWindows", "EnumChildWindows", "IsWindowVisible", "IsIconic", "IsZoomed",
             "DwmIsCompositionEnabled", "DwmGetWindowAttribute", "GetClassName", "GetClientRect", "ClientToScreen",
-            "GetWindowRect", "GetWindowLong", "GetWindowText", "GetWindowTextLength");
+            "GetWindowRect", "GetWindowLongPtr64", "GetWindowLong32", "GetWindowText", "GetWindowTextLength");
         InteropWarmup.PrelinkAll(typeof(WindowsRegionEscapeHook));
 
         // Window.Activate() and Focus() go through Avalonia's internal Win32 interop; skipped quietly if it is renamed.
