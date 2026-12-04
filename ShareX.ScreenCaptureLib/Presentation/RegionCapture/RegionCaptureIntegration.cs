@@ -1251,10 +1251,12 @@ public static class RegionCaptureIntegration
     /// Warms the overlay once at start-up and parks the window for reuse, with zero idle ActiveWindowCount.
     /// <para>
     /// With <paramref name="rehearsal"/> (the user's own capture options) the window rehearses a whole capture at the
-    /// real desktop bounds while DWM-cloaked: full-size swapchain, every overlay element and its shaders, the geometry
-    /// check, magnifier and window detection, so the first real capture opens like any later one. The options are
-    /// used exactly as the first real capture would use them. Without it, or when the window cannot be cloaked, a tiny
-    /// 64x64 window opens off-screen (y=-32000, non-activated) to initialize ANGLE, Skia, XAML and DPI locking only.
+    /// real desktop bounds while DWM-cloaked: one full-size frame, every overlay element and its shaders, the geometry
+    /// check, magnifier and window detection, then parks shrunk to 1x1. The first real capture then opens like one after
+    /// an idle release (the swapchain regrows and the glyphs it draws are re-uploaded) instead of fully cold. The options
+    /// are used exactly as the first real capture would use them. Without it, when the window cannot be cloaked, or when
+    /// the rehearsal cannot finish, a tiny 64x64 window opens off-screen (y=-32000, non-activated) to initialize ANGLE,
+    /// Skia, XAML and DPI locking only.
     /// </para>
     /// </summary>
     public static async Task WarmUpParkedAsync(CancellationToken token = default, RegionCaptureRehearsalOptions? rehearsal = null)
@@ -1322,9 +1324,15 @@ public static class RegionCaptureIntegration
         }
         catch (Exception e)
         {
-            DebugHelper.WriteException(e, "Region capture off-screen prewarm failed; falling back to hidden warm-up.");
-            WarmUp();
-            return;
+            if (rehearsal == null)
+            {
+                DebugHelper.WriteException(e, "Region capture off-screen prewarm failed; falling back to hidden warm-up.");
+                WarmUp();
+                return;
+            }
+
+            // A rehearsal that failed (for example while parking) still leaves the small prewarm to try below.
+            DebugHelper.WriteException(e, "Region capture rehearsal failed; falling back to the off-screen prewarm.");
         }
 
         // A rehearsal that could not finish (geometry not confirmed, an error, a capture starting meanwhile) closes its

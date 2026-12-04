@@ -74,9 +74,9 @@ public sealed class AvaloniaRegionCaptureRequest
 
     /// <summary>
     /// With <see cref="Prewarm"/>: rehearse a whole capture at the real desktop bounds with the user's options while the
-    /// window is DWM-cloaked (never drawn on screen and never hit-tested), so the full-size swapchain, every overlay shader
-    /// and the geometry check are done before the first real capture. Falls back to the small off-screen prewarm when the
-    /// window cannot be cloaked.
+    /// window is DWM-cloaked (never drawn on screen, never activated or hit-tested), so XAML, layout, every overlay shader
+    /// and the geometry check are done before the first real capture; the window then parks shrunk to 1x1. Falls back to
+    /// the small off-screen prewarm when the window cannot be cloaked or the rehearsal cannot finish.
     /// </summary>
     internal bool Rehearsal { get; init; }
 

@@ -836,7 +836,8 @@ public partial class RegionCaptureWindow : Window
 
     private bool TryHandleEscapeCancellation(object? source = null, KeyModifiers modifiers = KeyModifiers.None, bool deferCancelUntilKeyUp = false)
     {
-        if (_closing || _disposed || _request == null || _geometryRejected)
+        // A cloaked start-up rehearsal is not the user's capture: Escape must never end it (it ends itself).
+        if (_closing || _disposed || _request == null || _geometryRejected || _cloakedForRehearsal)
         {
             return false;
         }
