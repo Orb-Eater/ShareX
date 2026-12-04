@@ -160,7 +160,11 @@ internal static class IdleMemoryCoordinator
     {
         if (!OperatingSystem.IsWindows()) return;
         MemoryRange[]? ranges = Interlocked.Exchange(ref _pagedOut, null);
-        if (ranges != null) Prefetch(ranges);
+        if (ranges != null)
+        {
+            Prefetch(ranges);
+            RefaultAhead(ranges);
+        }
     }
 
     /// <summary>
@@ -557,7 +561,9 @@ internal static class IdleMemoryCoordinator
                 }
                 else if (!stillQuiet && pagedRanges != null && Volatile.Read(ref _shutdown) == 0)
                 {
+                    // Activity started while this pass paged out: whatever woke ShareX needs these pages back.
                     Prefetch(pagedRanges);
+                    RefaultAhead(pagedRanges);
                 }
             }
 
@@ -1643,6 +1649,66 @@ internal static class IdleMemoryCoordinator
             preferLocal: false);
     }
 
+    // 32 KB steps on two workers stay well inside what VirtualLock may hold locked at once (the default minimum working
+    // set, 50 pages).
+    private const int RefaultStepBytes = 32 * 1024;
+    private const int RefaultWorkers = 2;
+
+    /// <summary>
+    /// Puts the paged-out pages back into the working set on two pool threads while the capture that woke ShareX starts,
+    /// instead of the capture taking each page's fault on its own threads (~4,000 after a 12 s idle, a few ms).
+    /// VirtualLock faults one 32 KB step in with one call and the VirtualUnlock right after leaves its pages in the
+    /// working set, unlocked. A step that was freed or made unreadable since the page-out only fails VirtualLock; it
+    /// never raises. Pages still on disk are read here too, on these threads (PrefetchVirtualMemory started that).
+    /// </summary>
+    private static void RefaultAhead(MemoryRange[] ranges)
+    {
+        if (ranges.Length == 0) return;
+        RefaultWork work = new(ranges);
+        for (int i = 0; i < RefaultWorkers; i++)
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(static w => w.Run(), work, preferLocal: false);
+        }
+    }
+
+    private sealed class RefaultWork
+    {
+        private const long PieceBytes = 256 * 1024;
+        private readonly List<(long Start, long End)> _pieces = [];
+        private int _next = -1;
+
+        // The ranges are runs of the pages that were resident at the page-out; one run can be many MB, so the workers
+        // take 256 KB pieces in turn.
+        public RefaultWork(MemoryRange[] ranges)
+        {
+            foreach (MemoryRange range in ranges)
+            {
+                long end = (long)range.VirtualAddress + (long)range.NumberOfBytes;
+                for (long at = (long)range.VirtualAddress; at < end; at += PieceBytes)
+                {
+                    _pieces.Add((at, Math.Min(at + PieceBytes, end)));
+                }
+            }
+        }
+
+        public void Run()
+        {
+            for (int i = Interlocked.Increment(ref _next); i < _pieces.Count; i = Interlocked.Increment(ref _next))
+            {
+                if (Volatile.Read(ref _shutdown) != 0) return;
+                (long at, long end) = _pieces[i];
+                for (; at < end; at += RefaultStepBytes)
+                {
+                    IntPtr size = (IntPtr)Math.Min(RefaultStepBytes, end - at);
+                    if (VirtualLock((IntPtr)at, size))
+                    {
+                        VirtualUnlock((IntPtr)at, size);
+                    }
+                }
+            }
+        }
+    }
+
     private static MemoryRange[] PagePrivateDataOut()
     {
         const long pageSize = 4096;
@@ -1727,6 +1793,9 @@ internal static class IdleMemoryCoordinator
 
     [DllImport("kernel32.dll")]
     private static extern bool VirtualUnlock(IntPtr address, IntPtr size);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool VirtualLock(IntPtr address, IntPtr size);
 
     [DllImport("kernel32.dll")]
     private static extern bool PrefetchVirtualMemory(IntPtr process, UIntPtr count, MemoryRange[] ranges, uint flags);
