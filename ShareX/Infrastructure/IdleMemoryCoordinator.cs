@@ -99,6 +99,10 @@ internal static class IdleMemoryCoordinator
     private static bool _tidyDeferLogged;
 
     private static int _releaseCompletedCount;
+    // Set by ScheduleStartupRelease: the next janitor frame frees every unused GPU resource (atlases too), and the next
+    // completed release schedules one more usual release.
+    private static int _purgeAllGpuResourcesPending;
+    private static int _followUpReleasePending;
     private static int _releaseSkippedCount;
     private static int _heapTidyCount;
     private static int _tidyDeferredCount;
@@ -182,9 +186,20 @@ internal static class IdleMemoryCoordinator
     internal static void Schedule() => ScheduleAfter(QuietDelayMilliseconds);
 
     /// <summary>
-    /// Runs the idle release once ShareX has been quiet for <paramref name="quietDelayMs"/>. The start-up warm-up asks for
-    /// a short delay: its rehearsal window is already parked at 1x1, and the release frees the full-size buffers the
-    /// rehearsal drew with right away instead of holding them through the first seconds of tray idle.
+    /// The start-up warm-up's release: runs <paramref name="quietDelayMs"/> after its rehearsal (already parked at 1x1), so
+    /// the full-size buffers the rehearsal drew with are freed right away instead of through the first seconds of tray
+    /// idle. That release also frees Skia's text and path atlases the rehearsal filled (later releases keep them, as
+    /// captures reuse them), and is followed by one usual release once the rest of start-up has settled.
+    /// </summary>
+    internal static void ScheduleStartupRelease(int quietDelayMs)
+    {
+        Volatile.Write(ref _purgeAllGpuResourcesPending, 1);
+        Volatile.Write(ref _followUpReleasePending, 1);
+        ScheduleAfter(quietDelayMs);
+    }
+
+    /// <summary>
+    /// Runs the idle release once ShareX has been quiet for <paramref name="quietDelayMs"/>.
     /// (Not a Schedule overload: tests and tools find Schedule() by name.)
     /// </summary>
     internal static void ScheduleAfter(int quietDelayMs)
@@ -274,6 +289,8 @@ internal static class IdleMemoryCoordinator
         Interlocked.Exchange(ref _pagedOut, null);
         Volatile.Write(ref _releaseCompletedCount, 0);
         Volatile.Write(ref _releaseSkippedCount, 0);
+        Volatile.Write(ref _purgeAllGpuResourcesPending, 0);
+        Volatile.Write(ref _followUpReleasePending, 0);
         Volatile.Write(ref _heapTidyCount, 0);
         Volatile.Write(ref _tidyDeferredCount, 0);
         Volatile.Write(ref _tidyRetryAttemptCount, 0);
@@ -521,6 +538,13 @@ internal static class IdleMemoryCoordinator
                     Math.Max(0, TidyRetryDelayMilliseconds),
                     deferReason,
                     deferredByMouseHook);
+            }
+
+            // The early start-up release runs while the rest of start-up may still be finishing; that work touches pages
+            // again, so one more release after the usual quiet period trims the working set back to where it was.
+            if (Interlocked.Exchange(ref _followUpReleasePending, 0) != 0 && !token.IsCancellationRequested)
+            {
+                Schedule();
             }
         }
         catch (OperationCanceledException)
@@ -1352,11 +1376,21 @@ internal static class IdleMemoryCoordinator
             if (gr == null || gr.IsAbandoned) return;
 
             gr.Flush(submit: true);
-            // Free every GPU resource nothing still uses, the text and path atlases included (Skia's
-            // freeGpuResources). PurgeUnusedResources keeps the atlases, and once a capture has drawn its HUD and
-            // toolbar text they hold about 18 MB of commit through ANGLE for the whole tray idle. Compiled shaders
-            // and the CPU glyph cache stay, so the next capture only re-uploads the few glyphs it draws.
-            gr.PurgeResources();
+            if (Interlocked.Exchange(ref _purgeAllGpuResourcesPending, 0) != 0)
+            {
+                // After the start-up rehearsal only: free every GPU resource nothing still uses, the text and path
+                // atlases included (Skia's freeGpuResources). The rehearsal's HUD and toolbar text left them holding
+                // about 18 MB of commit, which would otherwise stay through tray idle before the first capture.
+                // Compiled shaders and the CPU glyph cache stay, so capture #1 only re-uploads the glyphs it draws.
+                gr.PurgeResources();
+            }
+            else
+            {
+                // After captures the atlases stay, as before: the next capture reuses them (freeing them cost an
+                // after-idle capture 2-3 ms in the CPU overlay path).
+                gr.PurgeUnusedResources(0);
+            }
+
             TrimAngleD3D11Device(lease);
         }
 
