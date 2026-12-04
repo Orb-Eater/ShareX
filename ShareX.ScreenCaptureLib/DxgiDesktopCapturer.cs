@@ -1407,8 +1407,8 @@ public static unsafe partial class DxgiDesktopCapturer
 
     // One non-blocking look at an output's link. A frame that changed the picture replaces the cache; one that cannot be
     // kept (protected content, a cursor that may be drawn into it) makes the cache stale, so the next capture waits for a
-    // fresh frame instead of showing an old one. Returns whether GPU work was queued or the link was dropped (so the
-    // caller flushes). Caller holds SyncLock.
+    // fresh frame instead of showing an old one. Returns whether it took a new frame (copied or refused) or dropped the
+    // link, so the caller flushes. Caller holds SyncLock.
     private static bool RefreshSlotLocked(OutputSlot slot)
     {
         IDXGIOutputDuplication duplication = slot.Duplication!;
@@ -1694,8 +1694,8 @@ public static unsafe partial class DxgiDesktopCapturer
 
         IDXGIOutputDuplication duplication = slot.Duplication!;
         bool replacedLostLink = false;
-        // A warm output never waits. A cold one gets one bounded wait, counted from its first look, for the first real
-        // present. Pointer-only updates do not end that wait: a new link always reports the pointer before its first
+        // A warm output never waits. A cold one gets one bounded wait, counted from its first waiting look, for the first
+        // real present. Pointer-only updates do not end that wait: a new link always reports the pointer before its first
         // picture, and a moving mouse reports more, which used to send the capture to the slow GDI copy.
         long waitStart = 0;
         for (int look = 0; ; look++)
@@ -2433,9 +2433,21 @@ public static unsafe partial class DxgiDesktopCapturer
         {
             lock (SyncLock)
             {
-                if (!_released)
+                if (_released || _tileTexturePool.Count == 0)
                 {
-                    ClearTileTexturePool();
+                    return;
+                }
+
+                ClearTileTexturePool();
+                // Direct3D frees released textures only at the next flush; without one they stayed allocated until the
+                // next capture or idle release.
+                try
+                {
+                    Context?.Flush();
+                }
+                catch (Exception ex)
+                {
+                    DebugHelper.WriteException(ex, "Flushing a capture device failed.");
                 }
             }
         }
