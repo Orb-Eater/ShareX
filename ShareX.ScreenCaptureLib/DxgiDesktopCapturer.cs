@@ -51,6 +51,14 @@ namespace ShareX.ScreenCaptureLib;
 public static unsafe partial class DxgiDesktopCapturer
 {
     private const int DXGI_ERROR_WAIT_TIMEOUT = unchecked((int)0x887A0027);
+    private const int DXGI_ERROR_ACCESS_LOST = unchecked((int)0x887A0026);
+    // Set by the first capture DXGI served: from then on the screen links may stay open across idle (TrimIdle with
+    // keepLink, RefreshLink). Before it nothing is kept, so start-up memory stays as it was.
+    private static bool _linkWanted;
+    public static bool IsLinkWanted => Volatile.Read(ref _linkWanted);
+    // After Windows refused a new link (lock screen, screens off), RefreshLink waits this long before trying again.
+    private const int LinkRetryMilliseconds = 5000;
+    private static long _linkRetryAfter;
     private const int DXGI_ERROR_NOT_FOUND = unchecked((int)0x887A0002);
     private const int ProducerEventTimeoutMs = 250;
 
@@ -429,6 +437,8 @@ public static unsafe partial class DxgiDesktopCapturer
                     return null;
                 }
 
+                _linkWanted = true;
+
                 if (generation != Volatile.Read(ref _generation) || _factory == null || !_factory.IsCurrent)
                 {
                     LastRefusal = "screens changed during the capture";
@@ -538,6 +548,7 @@ public static unsafe partial class DxgiDesktopCapturer
                     return null;
                 }
 
+                _linkWanted = true;
                 if (generation != Volatile.Read(ref _generation) || _factory == null || !_factory.IsCurrent)
                 {
                     LastRefusal = "screens changed during the capture";
@@ -1220,11 +1231,12 @@ public static unsafe partial class DxgiDesktopCapturer
     internal static int TrimIdleCount => Volatile.Read(ref _trimIdleCount);
 
     /// <summary>
-    /// Releases transient DXGI desktop duplications, staging/cached frame textures, and pooled CPU buffers,
-    /// and trims idle D3D11 devices while keeping the warm devices themselves alive so the next capture stays fast
-    /// and idle games see zero active DWM duplication / MPO interference.
+    /// Releases staging textures and pooled CPU buffers and trims idle D3D11 devices, keeping the warm devices themselves
+    /// alive. The desktop duplications and their last-frame textures go too, unless <paramref name="keepLink"/>: then
+    /// they stay open (after the first DXGI capture), so the next capture starts warm; ShareX closes them while a
+    /// fullscreen app or game is in front (<see cref="ReleaseLink"/>), where an open duplication can cost it frame time.
     /// </summary>
-    public static void TrimIdle()
+    public static void TrimIdle(bool keepLink = false)
     {
         if (!OperatingSystem.IsWindows()) return;
         lock (SyncLock)
@@ -1238,7 +1250,15 @@ public static unsafe partial class DxgiDesktopCapturer
 
             foreach (OutputSlot slot in _outputs)
             {
-                slot.ReleaseTransient();
+                if (keepLink && _linkWanted && slot.Duplication != null)
+                {
+                    // The link and its last frame stay, so the next capture starts warm; the CPU read-back textures go.
+                    slot.ReleaseStaging();
+                }
+                else
+                {
+                    slot.ReleaseTransient();
+                }
             }
 
             foreach (AdapterSession adapter in _adapters)
@@ -1247,6 +1267,143 @@ public static unsafe partial class DxgiDesktopCapturer
             }
 
             Interlocked.Increment(ref _trimIdleCount);
+        }
+    }
+
+    /// <summary>
+    /// Closes the screen links kept open across idle (a fullscreen app or game came to the front, where an open link
+    /// can cost frame time). Skips when a capture holds the lock; the next call tries again.
+    /// </summary>
+    public static void ReleaseLink()
+    {
+        if (!OperatingSystem.IsWindows() || !Monitor.TryEnter(SyncLock)) return;
+        try
+        {
+            if (_shutdown) return;
+            foreach (OutputSlot slot in _outputs)
+            {
+                if (slot.Duplication != null || slot.LastFrameTexture != null)
+                {
+                    slot.ReleaseTransient();
+                }
+            }
+        }
+        finally
+        {
+            Monitor.Exit(SyncLock);
+        }
+    }
+
+    /// <summary>
+    /// Keeps the screen links usable while ShareX is idle (called about once a second): takes a new frame into each
+    /// output's last-frame cache, so a capture of a screen that has not changed since still has its picture, and
+    /// replaces a link Windows dropped (lock screen, UAC prompt, display change), re-reading the screen layout first if
+    /// it changed. Does nothing before the first capture DXGI served, and skips when a capture holds the lock.
+    /// </summary>
+    public static void RefreshLink()
+    {
+        if (!OperatingSystem.IsWindows() || !Monitor.TryEnter(SyncLock)) return;
+        try
+        {
+            if (_shutdown || !_linkWanted) return;
+            ResetCursorExtentLocked();
+            bool retryAllowed = Stopwatch.GetTimestamp() >= Volatile.Read(ref _linkRetryAfter);
+            if (!_topologyInitialized || Volatile.Read(ref _generation) != _topologyGeneration)
+            {
+                if (!retryAllowed) return;
+                if (!EnsureTopologyLocked(out _))
+                {
+                    DelayLinkRetry();
+                    return;
+                }
+            }
+
+            foreach (OutputSlot slot in _outputs)
+            {
+                if (slot.IsHdr) continue;
+                if (slot.Duplication == null)
+                {
+                    if (!retryAllowed) continue;
+                    bool created;
+                    try
+                    {
+                        created = slot.Adapter.EnsureDevice() && TryCreateDuplicationLocked(slot);
+                    }
+                    catch (SharpGen.Runtime.SharpGenException)
+                    {
+                        created = false;
+                    }
+
+                    if (!created)
+                    {
+                        // Windows refuses links while the lock screen or a UAC prompt is up, or the screens are off.
+                        slot.ReleaseDuplication();
+                        DelayLinkRetry();
+                        continue;
+                    }
+                }
+
+                RefreshSlotLocked(slot);
+            }
+        }
+        catch (Exception ex)
+        {
+            DebugHelper.WriteException(ex, "Keeping the screen link open failed.");
+            foreach (OutputSlot slot in _outputs) slot.ReleaseTransient();
+            DelayLinkRetry();
+        }
+        finally
+        {
+            Monitor.Exit(SyncLock);
+        }
+    }
+
+    private static void DelayLinkRetry() =>
+        Volatile.Write(ref _linkRetryAfter, Stopwatch.GetTimestamp() + LinkRetryMilliseconds * Stopwatch.Frequency / 1000);
+
+    // One non-blocking look at an output's link. A frame that changed the picture replaces the cache; one that cannot be
+    // kept (protected content, a cursor that may be drawn into it) makes the cache stale, so the next capture waits for a
+    // fresh frame instead of showing an old one. Caller holds SyncLock.
+    private static void RefreshSlotLocked(OutputSlot slot)
+    {
+        IDXGIOutputDuplication duplication = slot.Duplication!;
+        var result = duplication.AcquireNextFrame(0, out OutduplFrameInfo info, out IDXGIResource resource);
+        if (result.Code == DXGI_ERROR_WAIT_TIMEOUT)
+        {
+            return;
+        }
+
+        if (result.Code == DXGI_ERROR_ACCESS_LOST)
+        {
+            slot.ReleaseDuplication();
+            return;
+        }
+
+        result.CheckError();
+        try
+        {
+            using (resource)
+            {
+                if (info.LastMouseUpdateTime != 0)
+                {
+                    slot.HasPointerState = true;
+                    slot.SeparatePointerVisible = info.PointerPosition.Visible;
+                }
+
+                if (info.LastPresentTime == 0)
+                {
+                    return;
+                }
+
+                bool cursorMayBeDrawnIn = TryQueryCursorMayBeOnOutput(slot.Bounds) &&
+                    (!slot.HasPointerState || !slot.SeparatePointerVisible);
+                slot.HasInitialFrame = !info.ProtectedContentMaskedOut && !cursorMayBeDrawnIn &&
+                    CopyDesktopResourceToCacheLocked(slot, resource);
+            }
+        }
+        finally
+        {
+            duplication.ReleaseFrame().CheckError();
         }
     }
 
@@ -1490,9 +1647,11 @@ public static unsafe partial class DxgiDesktopCapturer
         }
 
         IDXGIOutputDuplication duplication = slot.Duplication!;
+        bool replacedLostLink = false;
         // A cold output gets one bounded wait for the first real present. A warm output never waits.
-        foreach (uint timeout in (ReadOnlySpan<uint>)[0, 36])
+        for (int attempt = 0; attempt < 2; attempt++)
         {
+            uint timeout = attempt == 0 ? 0u : 36u;
             bool cursorBefore = TryQueryCursorMayBeOnOutput(slot.Bounds);
             var result = duplication.AcquireNextFrame(timeout, out OutduplFrameInfo info, out IDXGIResource resource);
             if (result.Code == DXGI_ERROR_WAIT_TIMEOUT)
@@ -1502,6 +1661,21 @@ public static unsafe partial class DxgiDesktopCapturer
                     anyTileCopied = true;
                     return true;
                 }
+                continue;
+            }
+            if (result.Code == DXGI_ERROR_ACCESS_LOST && !replacedLostLink)
+            {
+                // A link kept from an earlier capture was dropped by Windows (lock screen, UAC prompt, display change):
+                // its last frame may be older than the switch. Start a new link and wait for its first frame, as cold.
+                slot.ReleaseDuplication();
+                if (!TryCreateDuplicationLocked(slot))
+                {
+                    LastRefusal = $"{slot.DeviceName} could not be duplicated again";
+                    return false;
+                }
+                duplication = slot.Duplication!;
+                replacedLostLink = true;
+                attempt = -1;
                 continue;
             }
             result.CheckError();
@@ -2517,12 +2691,17 @@ public static unsafe partial class DxgiDesktopCapturer
             SeparatePointerVisible = false;
         }
 
-        public void ReleaseTransient()
+        public void ReleaseStaging()
         {
-            ReleaseDuplication();
             StagingTexture?.Dispose();
             StagingTexture = null;
             ReleaseStagingStrips();
+        }
+
+        public void ReleaseTransient()
+        {
+            ReleaseDuplication();
+            ReleaseStaging();
             LastFrameTexture?.Dispose();
             LastFrameTexture = null;
         }
