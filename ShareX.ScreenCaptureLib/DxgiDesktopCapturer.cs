@@ -75,6 +75,12 @@ public static unsafe partial class DxgiDesktopCapturer
     internal static Func<bool?>? ProducerEventPollOverride { get; set; }
     internal static Func<(bool IsVisible, Point Position)?>? CursorInfoOverride { get; set; }
 
+    /// <summary>
+    /// Why the last TryCaptureGpuSnapshot / TryCaptureToBitmap gave nothing (empty when it did not refuse), for the
+    /// capture log. Written under SyncLock, read by the caller right after the call on the same thread.
+    /// </summary>
+    internal static string LastRefusal { get; private set; } = "";
+
     private const uint CURSOR_SHOWING = 0x00000001;
     // Used when the cursor's own size is unknown (no handle, or the test seam): the largest cursor Windows draws.
     private const int CursorSafetyMargin = 256;
@@ -305,27 +311,41 @@ public static unsafe partial class DxgiDesktopCapturer
 
         lock (SyncLock)
         {
+            LastRefusal = "";
             if (_shutdown) return null;
             int generation = Volatile.Read(ref _generation);
             List<OutputSlot>? layoutOnFailure = null;
             bool anyTileCopied = false;
             try
             {
-                if (!EnsureTopologyLocked(out bool freshlyEnumerated) || _outputs.Count == 0) return null;
+                if (!EnsureTopologyLocked(out bool freshlyEnumerated) || _outputs.Count == 0)
+                {
+                    LastRefusal = "no screens to duplicate";
+                    return null;
+                }
 
                 List<OutputSlot> intersecting = FindIntersectingOutputsLocked(rect);
                 if (freshlyEnumerated
                     ? !GdiMonitorInventoryMatches(rect, intersecting)
                     : !LiveLayoutMatchesLocked(rect, intersecting))
                 {
+                    LastRefusal = "screen layout changed";
                     DisposeAllLocked();
                     return null;
                 }
-                if (!AreDisjoint(rect, intersecting)) return null;
+                if (!AreDisjoint(rect, intersecting))
+                {
+                    LastRefusal = "screens overlap";
+                    return null;
+                }
 
                 foreach (OutputSlot slot in intersecting)
                 {
-                    if (slot.IsHdr) return null;
+                    if (slot.IsHdr)
+                    {
+                        LastRefusal = $"{slot.DeviceName} is in HDR";
+                        return null;
+                    }
                 }
 
                 // ReleaseFrame can throw after a tile was copied but before acquisition returns.
@@ -346,6 +366,7 @@ public static unsafe partial class DxgiDesktopCapturer
 
                 if (generation != Volatile.Read(ref _generation) || _factory == null || !_factory.IsCurrent)
                 {
+                    LastRefusal = "screens changed during the capture";
                     cancelRequest = !FrozenLayoutMatchesLocked(rect, intersecting, generation, allowStaleFactoryGdiFallback: true);
                     DisposeAllLocked();
                     return null;
@@ -376,6 +397,7 @@ public static unsafe partial class DxgiDesktopCapturer
                 {
                     cancelRequest = !FrozenLayoutMatchesLocked(rect, layoutOnFailure, generation, allowStaleFactoryGdiFallback: true);
                 }
+                LastRefusal = "error: " + ex.GetType().Name;
                 DebugHelper.WriteException(ex, "DXGI desktop capture failed.");
                 DisposeAllLocked();
                 return null;
@@ -396,6 +418,7 @@ public static unsafe partial class DxgiDesktopCapturer
 
         lock (SyncLock)
         {
+            LastRefusal = "";
             if (_shutdown) return null;
             int generation = Volatile.Read(ref _generation);
             List<OutputSlot>? layoutOnFailure = null;
@@ -404,7 +427,11 @@ public static unsafe partial class DxgiDesktopCapturer
 
             try
             {
-                if (!EnsureTopologyLocked(out bool freshlyEnumerated) || _outputs.Count == 0) return null;
+                if (!EnsureTopologyLocked(out bool freshlyEnumerated) || _outputs.Count == 0)
+                {
+                    LastRefusal = "no screens to duplicate";
+                    return null;
+                }
 
                 List<OutputSlot> intersecting = FindIntersectingOutputsLocked(rect);
                 if (intersecting.Count == 0) return null;
@@ -412,14 +439,23 @@ public static unsafe partial class DxgiDesktopCapturer
                     ? !GdiMonitorInventoryMatches(rect, intersecting)
                     : !LiveLayoutMatchesLocked(rect, intersecting))
                 {
+                    LastRefusal = "screen layout changed";
                     DisposeAllLocked();
                     return null;
                 }
-                if (!AreDisjoint(rect, intersecting)) return null;
+                if (!AreDisjoint(rect, intersecting))
+                {
+                    LastRefusal = "screens overlap";
+                    return null;
+                }
 
                 foreach (OutputSlot slot in intersecting)
                 {
-                    if (slot.IsHdr) return null;
+                    if (slot.IsHdr)
+                    {
+                        LastRefusal = $"{slot.DeviceName} is in HDR";
+                        return null;
+                    }
                 }
 
                 layoutOnFailure = intersecting;
@@ -438,6 +474,7 @@ public static unsafe partial class DxgiDesktopCapturer
 
                 if (generation != Volatile.Read(ref _generation) || _factory == null || !_factory.IsCurrent)
                 {
+                    LastRefusal = "screens changed during the capture";
                     cancelRequest = !FrozenLayoutMatchesLocked(rect, intersecting, generation, allowStaleFactoryGdiFallback: true);
                     DisposeAllLocked();
                     return null;
@@ -460,6 +497,7 @@ public static unsafe partial class DxgiDesktopCapturer
 
                 if (!SignalAndWaitProducerEventsLocked(producers))
                 {
+                    LastRefusal = "GPU copy did not finish in time";
                     DisposeTiles(tiles);
                     tiles = null;
                     cancelRequest = !FrozenLayoutMatchesLocked(rect, intersecting, generation, allowStaleFactoryGdiFallback: true);
@@ -487,6 +525,7 @@ public static unsafe partial class DxgiDesktopCapturer
                 {
                     cancelRequest = !FrozenLayoutMatchesLocked(rect, layoutOnFailure, generation, allowStaleFactoryGdiFallback: true);
                 }
+                LastRefusal = "error: " + ex.GetType().Name;
                 DebugHelper.WriteException(ex, "DXGI GPU snapshot capture failed.");
                 DisposeAllLocked();
                 return null;
@@ -1355,6 +1394,7 @@ public static unsafe partial class DxgiDesktopCapturer
         {
             if (slot.Duplication == null && (!slot.Adapter.EnsureDevice() || !TryCreateDuplicationLocked(slot)))
             {
+                LastRefusal = $"{slot.DeviceName} could not be duplicated";
                 return false;
             }
         }
@@ -1372,7 +1412,11 @@ public static unsafe partial class DxgiDesktopCapturer
     private static bool AcquireSingleOutputLocked(OutputSlot slot, ref bool anyTileCopied)
     {
         if (!slot.Adapter.EnsureDevice() ||
-            (slot.Duplication == null && !TryCreateDuplicationLocked(slot))) return false;
+            (slot.Duplication == null && !TryCreateDuplicationLocked(slot)))
+        {
+            LastRefusal = $"{slot.DeviceName} could not be duplicated";
+            return false;
+        }
 
         IDXGIOutputDuplication duplication = slot.Duplication!;
         // A cold output gets one bounded wait for the first real present. A warm output never waits.
@@ -1397,6 +1441,7 @@ public static unsafe partial class DxgiDesktopCapturer
                     if (info.ProtectedContentMaskedOut)
                     {
                         slot.HasInitialFrame = false;
+                        LastRefusal = $"{slot.DeviceName} shows protected content";
                         return false;
                     }
 
@@ -1416,6 +1461,7 @@ public static unsafe partial class DxgiDesktopCapturer
                         (!slot.HasPointerState || !slot.SeparatePointerVisible))
                     {
                         slot.HasInitialFrame = false;
+                        LastRefusal = $"cursor over {slot.DeviceName} not reported apart from the image";
                         return false;
                     }
 
@@ -1423,6 +1469,7 @@ public static unsafe partial class DxgiDesktopCapturer
                     {
                         anyTileCopied = true;
                         slot.HasInitialFrame = CopyDesktopResourceToCacheLocked(slot, resource);
+                        if (!slot.HasInitialFrame) LastRefusal = $"{slot.DeviceName} frame has an unexpected format or size";
                         return slot.HasInitialFrame;
                     }
                     if (slot.HasInitialFrame)
@@ -1437,6 +1484,8 @@ public static unsafe partial class DxgiDesktopCapturer
                 duplication.ReleaseFrame().CheckError();
             }
         }
+
+        LastRefusal = $"no new frame from {slot.DeviceName} within 36 ms";
         return false;
     }
 
