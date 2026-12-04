@@ -253,9 +253,14 @@ internal static class IdleMemoryCoordinator
     }
 
     // The user's choice (2026-12-04): keep the screen-capture link open between captures, closed while a fullscreen app
-    // or game is in front. Costs the duplications plus one last-frame texture per screen in graphics memory while idle.
+    // or game is in front. Costs graphics memory while idle: each screen's duplication and last-frame texture in ShareX
+    // plus dwm's copy for the duplication (measured ~75 MB + ~47 MB on a 1920x1080 plus 5120x1440 pair).
     internal static bool KeepScreenLinkOpen { get; set; } = true;
     private const int ScreenLinkKeeperIntervalMs = 1000;
+    // After a fullscreen app or game was in front, the link opens again only once none has been for this long, so quick
+    // switches out of a game and back do not open and close it each time (each can change how the game's screen is drawn).
+    private const long ReopenAfterFullscreenMs = 10_000;
+    private static long _fullscreenSeenAt = -ReopenAfterFullscreenMs;
     private static Timer? _screenLinkKeeper;
 
     private static void StartScreenLinkKeeper()
@@ -267,8 +272,24 @@ internal static class IdleMemoryCoordinator
         }
     }
 
+    // Checked again under the lock: a DXGI capture may want the link back meanwhile, and its idle release only starts a
+    // keeper when none is set.
+    private static void StopScreenLinkKeeperIfUnwanted()
+    {
+        Timer? keeper;
+        lock (Sync)
+        {
+            if (DxgiDesktopCapturer.IsLinkWanted) return;
+            keeper = _screenLinkKeeper;
+            _screenLinkKeeper = null;
+        }
+
+        keeper?.Dispose();
+    }
+
     // Once a second: a fullscreen app or game in front closes the link (an open one can cost it frame time); otherwise
-    // the link is kept usable (new frames cached, dropped links replaced). Captures in progress are left alone.
+    // the link is kept usable (new frames cached, dropped links replaced), from 10 s after the last fullscreen app.
+    // Captures in progress are left alone.
     private static void KeepScreenLink()
     {
         if (Volatile.Read(ref _shutdown) != 0 || !OperatingSystem.IsWindows() ||
@@ -277,13 +298,23 @@ internal static class IdleMemoryCoordinator
             return;
         }
 
+        if (!DxgiDesktopCapturer.IsLinkWanted)
+        {
+            // Captures stopped using the link (HDR colour correction): the idle release closes it, so stop ticking. The
+            // next idle release after a DXGI capture starts the keeper again.
+            StopScreenLinkKeeperIfUnwanted();
+            return;
+        }
+
         try
         {
+            long now = Environment.TickCount64;
             if (IsForegroundFullscreen())
             {
+                Volatile.Write(ref _fullscreenSeenAt, now);
                 DxgiDesktopCapturer.ReleaseLink();
             }
-            else
+            else if (now - Volatile.Read(ref _fullscreenSeenAt) >= ReopenAfterFullscreenMs)
             {
                 DxgiDesktopCapturer.RefreshLink();
             }
@@ -507,7 +538,8 @@ internal static class IdleMemoryCoordinator
             {
                 // The screen link (desktop duplication) stays open across idle unless a fullscreen app is in front, so the
                 // next capture starts warm; the keeper below closes it for fullscreen apps and keeps it usable.
-                bool keepLink = KeepScreenLinkOpen && !IsForegroundFullscreen();
+                // The fullscreen check comes last, so it runs only when a link is open (the IdleRamPurge tests count it).
+                bool keepLink = KeepScreenLinkOpen && DxgiDesktopCapturer.IsLinkWanted && !IsForegroundFullscreen();
                 DxgiDesktopCapturer.TrimIdle(keepLink);
                 if (KeepScreenLinkOpen && DxgiDesktopCapturer.IsLinkWanted)
                 {

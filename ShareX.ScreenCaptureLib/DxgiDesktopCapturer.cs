@@ -56,9 +56,18 @@ public static unsafe partial class DxgiDesktopCapturer
     // keepLink, RefreshLink). Before it nothing is kept, so start-up memory stays as it was.
     private static bool _linkWanted;
     public static bool IsLinkWanted => Volatile.Read(ref _linkWanted);
+
+    /// <summary>
+    /// Captures no longer come through DXGI (HDR colour correction sends them to GDI): the next idle release closes the
+    /// kept links, and none are kept again until DXGI serves a capture.
+    /// </summary>
+    public static void ForgetLink() => Volatile.Write(ref _linkWanted, false);
     // After Windows refused a new link (lock screen, screens off), RefreshLink waits this long before trying again.
     private const int LinkRetryMilliseconds = 5000;
     private static long _linkRetryAfter;
+    // How long a cold output's capture waits for its first picture. On screens that are on, a new link gets one within
+    // about 1-3 ms (measured on 540 Hz and 240 Hz screens); a screen that is off or asleep gives none, then GDI is used.
+    private const int ColdFrameWaitMs = 36;
     private const int DXGI_ERROR_NOT_FOUND = unchecked((int)0x887A0002);
     private const int ProducerEventTimeoutMs = 250;
 
@@ -1280,17 +1289,47 @@ public static unsafe partial class DxgiDesktopCapturer
         try
         {
             if (_shutdown) return;
+            bool released = false;
             foreach (OutputSlot slot in _outputs)
             {
                 if (slot.Duplication != null || slot.LastFrameTexture != null)
                 {
                     slot.ReleaseTransient();
+                    released = true;
                 }
+            }
+
+            // Direct3D frees released textures only when the device context is flushed; without this the link's memory
+            // (~75 MB in ShareX and ~47 MB in dwm on two screens) stayed allocated through the whole game, until the
+            // next capture.
+            if (!released) return;
+            if (Volatile.Read(ref _liveSnapshotCount) == 0)
+            {
+                foreach (AdapterSession adapter in _adapters) adapter.ReleaseTransientResourcesAndTrim();
+            }
+            else
+            {
+                FlushAdaptersLocked();
             }
         }
         finally
         {
             Monitor.Exit(SyncLock);
+        }
+    }
+
+    private static void FlushAdaptersLocked()
+    {
+        foreach (AdapterSession adapter in _adapters)
+        {
+            try
+            {
+                adapter.Context?.Flush();
+            }
+            catch (Exception ex)
+            {
+                DebugHelper.WriteException(ex, "Flushing a capture device failed.");
+            }
         }
     }
 
@@ -1318,6 +1357,7 @@ public static unsafe partial class DxgiDesktopCapturer
                 }
             }
 
+            bool gpuWorkQueued = false;
             foreach (OutputSlot slot in _outputs)
             {
                 if (slot.IsHdr) continue;
@@ -1343,13 +1383,17 @@ public static unsafe partial class DxgiDesktopCapturer
                     }
                 }
 
-                RefreshSlotLocked(slot);
+                gpuWorkQueued |= RefreshSlotLocked(slot);
             }
+
+            // Run the frame copy now, while idle, rather than at the next capture; a dropped link's memory goes too.
+            if (gpuWorkQueued) FlushAdaptersLocked();
         }
         catch (Exception ex)
         {
             DebugHelper.WriteException(ex, "Keeping the screen link open failed.");
             foreach (OutputSlot slot in _outputs) slot.ReleaseTransient();
+            FlushAdaptersLocked();
             DelayLinkRetry();
         }
         finally
@@ -1363,20 +1407,21 @@ public static unsafe partial class DxgiDesktopCapturer
 
     // One non-blocking look at an output's link. A frame that changed the picture replaces the cache; one that cannot be
     // kept (protected content, a cursor that may be drawn into it) makes the cache stale, so the next capture waits for a
-    // fresh frame instead of showing an old one. Caller holds SyncLock.
-    private static void RefreshSlotLocked(OutputSlot slot)
+    // fresh frame instead of showing an old one. Returns whether GPU work was queued or the link was dropped (so the
+    // caller flushes). Caller holds SyncLock.
+    private static bool RefreshSlotLocked(OutputSlot slot)
     {
         IDXGIOutputDuplication duplication = slot.Duplication!;
         var result = duplication.AcquireNextFrame(0, out OutduplFrameInfo info, out IDXGIResource resource);
         if (result.Code == DXGI_ERROR_WAIT_TIMEOUT)
         {
-            return;
+            return false;
         }
 
         if (result.Code == DXGI_ERROR_ACCESS_LOST)
         {
             slot.ReleaseDuplication();
-            return;
+            return true;
         }
 
         result.CheckError();
@@ -1392,13 +1437,14 @@ public static unsafe partial class DxgiDesktopCapturer
 
                 if (info.LastPresentTime == 0)
                 {
-                    return;
+                    return false;
                 }
 
                 bool cursorMayBeDrawnIn = TryQueryCursorMayBeOnOutput(slot.Bounds) &&
                     (!slot.HasPointerState || !slot.SeparatePointerVisible);
                 slot.HasInitialFrame = !info.ProtectedContentMaskedOut && !cursorMayBeDrawnIn &&
                     CopyDesktopResourceToCacheLocked(slot, resource);
+                return true;
             }
         }
         finally
@@ -1648,10 +1694,20 @@ public static unsafe partial class DxgiDesktopCapturer
 
         IDXGIOutputDuplication duplication = slot.Duplication!;
         bool replacedLostLink = false;
-        // A cold output gets one bounded wait for the first real present. A warm output never waits.
-        for (int attempt = 0; attempt < 2; attempt++)
+        // A warm output never waits. A cold one gets one bounded wait, counted from its first look, for the first real
+        // present. Pointer-only updates do not end that wait: a new link always reports the pointer before its first
+        // picture, and a moving mouse reports more, which used to send the capture to the slow GDI copy.
+        long waitStart = 0;
+        for (int look = 0; ; look++)
         {
-            uint timeout = attempt == 0 ? 0u : 36u;
+            uint timeout = 0;
+            if (look > 0)
+            {
+                if (waitStart == 0) waitStart = Stopwatch.GetTimestamp();
+                long waitedMs = (Stopwatch.GetTimestamp() - waitStart) * 1000 / Stopwatch.Frequency;
+                if (waitedMs >= ColdFrameWaitMs) break;
+                timeout = (uint)(ColdFrameWaitMs - waitedMs);
+            }
             bool cursorBefore = TryQueryCursorMayBeOnOutput(slot.Bounds);
             var result = duplication.AcquireNextFrame(timeout, out OutduplFrameInfo info, out IDXGIResource resource);
             if (result.Code == DXGI_ERROR_WAIT_TIMEOUT)
@@ -1675,7 +1731,8 @@ public static unsafe partial class DxgiDesktopCapturer
                 }
                 duplication = slot.Duplication!;
                 replacedLostLink = true;
-                attempt = -1;
+                look = -1;
+                waitStart = 0;
                 continue;
             }
             result.CheckError();
@@ -1730,7 +1787,7 @@ public static unsafe partial class DxgiDesktopCapturer
             }
         }
 
-        LastRefusal = $"no new frame from {slot.DeviceName} within 36 ms";
+        LastRefusal = $"no new frame from {slot.DeviceName} within {ColdFrameWaitMs} ms";
         return false;
     }
 

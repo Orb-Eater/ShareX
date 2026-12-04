@@ -124,6 +124,7 @@ namespace ShareX.ScreenCaptureLib
             Bitmap bitmap;
             if (HDRScreenshotColorCorrection)
             {
+                if (OperatingSystem.IsWindows()) DxgiDesktopCapturer.ForgetLink();
                 bitmap = CaptureRectangleGDI(handle, rect, false);
                 try
                 {
