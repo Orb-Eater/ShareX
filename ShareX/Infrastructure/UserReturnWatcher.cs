@@ -114,7 +114,7 @@ internal static class UserReturnWatcher
                 _registration = IntPtr.Zero;
             }
 
-            // Freed only after unregistering, which waits for a callback already running to return.
+            // Freed after unregistering; a callback still running never reads this block.
             if (_subscribeParameters != IntPtr.Zero)
             {
                 Marshal.FreeHGlobal(_subscribeParameters);

@@ -164,7 +164,7 @@ internal static class IdleMemoryCoordinator
     }
 
     /// <summary>
-    /// The user is back (a screen woke, or the session was unlocked): read the paged-out private pages back from the page
+    /// The user is back (a screen woke up): read the paged-out private pages back from the page
     /// file now, in the background, instead of when the next hotkey needs them. After hours idle those pages can be on a
     /// hard disk, and a first capture that faults them in one at a time took 1.6 s. Prefetched pages wait in standby
     /// memory, outside the working set, so the private working set (Task Manager's Memory) stays as low as it was. The
