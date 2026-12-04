@@ -77,6 +77,8 @@ public partial class RegionCaptureWindow : Window
     internal bool IsParkedForReuse { get; private set; }
     internal bool WasTrimmedForIdle { get; private set; }
     internal bool IsInternalMaintenanceShow { get; private set; }
+    /// <summary>A cloaked window would open invisible, so it must never be reused for a real capture.</summary>
+    internal bool IsCloakedForRehearsal => _cloakedForRehearsal;
     private DrawingRectangle _appliedScreenBounds;
 
     /// <summary>How the capture ended, for the log. Stays at its default when the window was closed from outside.</summary>
@@ -182,6 +184,8 @@ public partial class RegionCaptureWindow : Window
     private bool _geometryRejected;
     private bool _retryRequested;
     private bool _preserveRequestResourcesForRetry;
+    // True from the moment a start-up rehearsal cloaked this window until it is hidden and uncloaked again.
+    private bool _cloakedForRehearsal;
 
     internal bool GeometryRetryRequested => _retryRequested;
     internal bool PreservedRequestResourcesForRetry => _preserveRequestResourcesForRetry;
@@ -474,6 +478,10 @@ public partial class RegionCaptureWindow : Window
 
         _request.Diagnostics?.RecordShowStart();
         Show();
+        if (isWarmReuse)
+        {
+            SkipRedundantShowPaint();
+        }
         _request.Diagnostics?.RecordShowReturn();
 
         if (_request.Diagnostics != null && !_geometryRejected && !_disposed)
@@ -503,6 +511,32 @@ public partial class RegionCaptureWindow : Window
 
         return _completionSource.Task;
     }
+
+    /// <summary>
+    /// Show() leaves the whole window in the update region, so Windows sends WM_PAINT next. Avalonia answers that with
+    /// an immediate render that holds the UI thread until the render thread has drawn the frame already in flight plus
+    /// one more (about 3 ms at 5385x2520), although the batch Show() committed is the first frame anyway: the overlay's
+    /// content is a composition swapchain, nothing is painted through WM_PAINT. Validating the window drops that
+    /// redundant paint, so input, the magnifier and the HUD are handled as soon as the overlay appears. Only on the
+    /// warm reuse path: a window's very first show keeps Avalonia's default handling.
+    /// </summary>
+    private void SkipRedundantShowPaint()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        IntPtr handle = TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+        if (handle != IntPtr.Zero)
+        {
+            ValidateRect(handle, IntPtr.Zero);
+        }
+    }
+
+    [System.Runtime.InteropServices.LibraryImport("user32.dll")]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    private static partial bool ValidateRect(IntPtr hWnd, IntPtr lpRect);
 
     private void OnCompositorRendered(long attemptGeneration, long timestamp)
     {
@@ -1488,16 +1522,17 @@ public partial class RegionCaptureWindow : Window
                 return;
             }
 
+            if (req.Prewarm && _cloakedForRehearsal)
+            {
+                await RunCloakedRehearsalAsync(req, vm, generation);
+                return;
+            }
+
             if (req.Prewarm)
             {
                 try
                 {
-                    Compositor? compositor = ElementComposition.GetElementVisual(this)?.Compositor;
-                    if (compositor != null)
-                    {
-                        InvalidateVisual();
-                        await Task.WhenAny(compositor.RequestCompositionBatchCommitAsync().Rendered, Task.Delay(500));
-                    }
+                    await WaitForRenderedFrameAsync(500);
                 }
                 catch
                 {
@@ -1637,6 +1672,158 @@ public partial class RegionCaptureWindow : Window
                 _startupException = ex;
                 CancelCapture("the window failed to open");
             }
+        }
+    }
+
+    /// <summary>
+    /// Start-up rehearsal of a whole capture while the window is cloaked: the same placement, geometry check, layout,
+    /// toolbar position, HUD, magnifier and window detection as a first real open, rendered at full size, then parked.
+    /// The first real capture then reuses a window whose swapchain size, shaders, glyphs and code paths are all warm,
+    /// instead of paying for them while the user waits. Input, focus, the Escape hook and the cursor clip stay off: the
+    /// window is never registered as an active capture, is not topmost and is skipped by hit testing while cloaked.
+    /// </summary>
+    private async Task RunCloakedRehearsalAsync(AvaloniaRegionCaptureRequest req, MainViewModel? vm, long generation)
+    {
+        // A user capture that starts meanwhile gets its own window; stop rehearsing so it never waits behind this one.
+        bool StillCurrent() => ReferenceEquals(_request, req) && generation == Volatile.Read(ref _sessionGeneration) &&
+            IsActiveSession(vm) && !_geometryRejected && RegionCaptureIntegration.ActiveWindowCount == 0;
+
+        bool verified = false;
+        string? mismatch = null;
+        try
+        {
+            ApplyPixelSize();
+            Helpers.EnsureWindowPosition(this, req.ScreenBounds.X, req.ScreenBounds.Y);
+            _appliedScreenBounds = req.ScreenBounds;
+            if (GetRenderScaling() != _appliedPixelScaling)
+            {
+                UpdatePixelTransforms();
+            }
+
+            if (VerifyWindowGeometry(out mismatch))
+            {
+                // Display diagnostics keep the first full-desktop open of each overlay window; for a rehearsed window
+                // that is this one, since the captures after it reuse the verified window and record nothing.
+                IntPtr trackedHandle = TryGetPlatformHandle()?.Handle ?? _anchoredHandle;
+                WindowGeometryLog.Record(this, "Region capture (start-up rehearsal)", req.ScreenBounds,
+                    new System.Drawing.Size(_imageWidth, _imageHeight), GetGeometryChecks, trackDpiChanges: true,
+                    isStillValid: h => h != IntPtr.Zero && h == trackedHandle && ReferenceEquals(_request, req) &&
+                                       generation == Volatile.Read(ref _sessionGeneration) && !WasTrimmedForIdle &&
+                                       IsActiveSession(vm) && !_geometryRejected);
+
+                DrawingPoint cursorPosition = CaptureHelpers.GetCursorPosition();
+                _lastPointerPoint = ClampPoint(new Point(
+                    cursorPosition.X - req.ScreenBounds.X,
+                    cursorPosition.Y - req.ScreenBounds.Y));
+                UpdateToolbarPosition(new PixelPoint(cursorPosition.X, cursorPosition.Y));
+
+                TaskCompletionSource<bool> settled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                Avalonia.Threading.Dispatcher.UIThread.Post(() => settled.TrySetResult(true), Avalonia.Threading.DispatcherPriority.Loaded);
+                await settled.Task;
+
+                if (StillCurrent() && VerifyWindowGeometry(out mismatch))
+                {
+                    verified = true;
+                    _geometryVerified = true;
+                    HasVerifiedFullDesktopSession = true;
+
+                    // Frame 1 at full size: overlay, toolbar and text shaders, layout at the real size.
+                    await WaitForRenderedFrameAsync(1000);
+
+                    if (StillCurrent())
+                    {
+                        // What a real capture draws right after frame 1: magnifier readback, pointer info text and,
+                        // once the window list arrives, the hovered window highlight.
+                        UpdateHud(_lastPointerPoint);
+                        await LoadWindowRegionsAsync(vm, generation);
+                        if (StillCurrent())
+                        {
+                            await WaitForRenderedFrameAsync(1000);
+                        }
+                    }
+
+                    if (StillCurrent())
+                    {
+                        // Park shrunk, as the idle release would: the full-size buffers are only needed while drawing,
+                        // so they are given back now instead of after the first quiet period. The first capture then
+                        // grows the window back, overlapped with its desktop acquisition, like any capture after idle.
+                        Width = 1;
+                        Height = 1;
+                        Helpers.EnsureWindowPosition(this, -32000, -32000);
+                        await WaitForRenderedFrameAsync(500);
+                        await WaitForRenderedFrameAsync(500);
+                        WasTrimmedForIdle = true;
+                    }
+                }
+            }
+
+            if (!verified && mismatch != null)
+            {
+                DebugHelper.WriteLine($"Region capture rehearsal skipped: {mismatch}");
+            }
+        }
+        catch (Exception ex)
+        {
+            verified = false;
+            DebugHelper.WriteException(ex, "Region capture rehearsal failed.");
+        }
+        finally
+        {
+            if (ReferenceEquals(_request, req) && generation == Volatile.Read(ref _sessionGeneration) && !_disposed)
+            {
+                EndReason = "prewarm";
+                _closing = true;
+                _pendingResult = null;
+                _geometryVerified = false;
+                if (AllowReuse && verified)
+                {
+                    ParkWindowForReuse();
+                }
+                else
+                {
+                    HasVerifiedFullDesktopSession = false;
+                    AllowReuse = false;
+                    BeginRetireAndClose();
+                }
+            }
+        }
+    }
+
+    private async Task WaitForRenderedFrameAsync(int timeoutMs)
+    {
+        Compositor? compositor = ElementComposition.GetElementVisual(this)?.Compositor;
+        if (compositor != null)
+        {
+            InvalidateVisual();
+            await Task.WhenAny(compositor.RequestCompositionBatchCommitAsync().Rendered, Task.Delay(timeoutMs));
+        }
+    }
+
+    /// <summary>
+    /// Sets DWMWA_CLOAK and reads DWMWA_CLOAKED back, so a silent no-op is reported as a failure. A cloaked window is still
+    /// composed by DWM and renders normally, but it is never drawn on screen and WindowFromPoint skips it.
+    /// </summary>
+    private static bool TrySetCloaked(IntPtr handle, bool cloaked)
+    {
+        if (!OperatingSystem.IsWindows() || handle == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        try
+        {
+            int value = cloaked ? 1 : 0;
+            if (NativeMethods.DwmSetWindowAttribute(handle, (int)DWMWINDOWATTRIBUTE.DWMWA_CLOAK, ref value, sizeof(int)) != 0)
+            {
+                return false;
+            }
+
+            return NativeMethods.DwmGetWindowAttribute(handle, (int)DWMWINDOWATTRIBUTE.DWMWA_CLOAKED, out int state, sizeof(int)) == 0 &&
+                (state != 0) == cloaked;
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -3818,9 +4005,26 @@ public partial class RegionCaptureWindow : Window
             {
                 IsInternalMaintenanceShow = false;
             }
+
+            // Uncloak only once hidden, so a rehearsed window is never drawn; the next Show() then appears normally.
+            // If Windows refuses, the window stays marked cloaked and the throw below retires it instead of parking it.
+            if (_cloakedForRehearsal)
+            {
+                if (!TrySetCloaked(TryGetPlatformHandle()?.Handle ?? IntPtr.Zero, false))
+                {
+                    throw new InvalidOperationException("The rehearsed region capture window could not be uncloaked.");
+                }
+
+                _cloakedForRehearsal = false;
+            }
             ReleaseCursorClip();
             RegionCaptureIntegration.UnregisterWindow(this);
             _request?.Diagnostics?.PublishOnce();
+
+            // The window list is rebuilt on the next open; a parked window need not keep a stale copy alive.
+            _windows = Array.Empty<SimpleWindowInfo>();
+            _hoverCandidate = null;
+            _selectedCandidate = null;
 
             ClearDeferredCursorVisual();
             if (!_cursorPromotedToAnnotation)
@@ -4117,7 +4321,10 @@ public partial class RegionCaptureWindow : Window
         DisableWindowTransitions();
         _request.Diagnostics?.RecordFixedScaleApplied(handle);
 
-        if (_request.Prewarm)
+        // A rehearsal opens at the real bounds, so it may only go ahead once Windows confirms the window is cloaked.
+        _cloakedForRehearsal = _request.Prewarm && _request.Rehearsal && TrySetCloaked(handle, true);
+
+        if (_request.Prewarm && !_cloakedForRehearsal)
         {
             Topmost = false;
             ShowActivated = false;
@@ -4126,6 +4333,15 @@ public partial class RegionCaptureWindow : Window
             Height = 64 / scaling;
             Helpers.EnsureWindowPosition(this, _request.ScreenBounds.X, -32000);
             WasTrimmedForIdle = true;
+        }
+        else if (_cloakedForRehearsal)
+        {
+            // Not topmost and never activated: the cloaked window must not change z-order or focus for anyone.
+            Topmost = false;
+            ShowActivated = false;
+            ApplyPixelSize();
+            Helpers.EnsureWindowPosition(this, _request.ScreenBounds.X, _request.ScreenBounds.Y);
+            _appliedScreenBounds = _request.ScreenBounds;
         }
         else
         {

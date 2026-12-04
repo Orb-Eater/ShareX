@@ -46,6 +46,7 @@ namespace ShareX;
 internal static class StartupWarmupCoordinator
 {
     private static readonly TimeSpan StartupDelay = TimeSpan.FromSeconds(1);
+    private const int StartupReleaseDelayMs = 1500;
     private static readonly object Sync = new();
     private static CancellationTokenSource? _cts;
     private static bool _scheduled;
@@ -200,6 +201,19 @@ internal static class StartupWarmupCoordinator
             if (ShouldSkipOffUi(token)) return false;
 
             WarmUpPngEncoderInert();
+            if (ShouldSkipOffUi(token)) return false;
+
+            try
+            {
+                RegionCaptureIntegration.WarmUpCaptureInterop();
+                // The bulk prefetch that wakes paged-out memory at the start of every capture after an idle release.
+                InteropWarmup.Prelink(typeof(IdleMemoryCoordinator), "PrefetchVirtualMemory", "GetCurrentProcess");
+            }
+            catch (Exception e)
+            {
+                DebugHelper.WriteException(e, "Capture interop warm-up failed.");
+            }
+
             return !ShouldSkipOffUi(token);
         }, CancellationToken.None).ConfigureAwait(false);
 
@@ -219,17 +233,46 @@ internal static class StartupWarmupCoordinator
                     return;
                 }
 
-                // Off-screen 64x64 ANGLE prewarm parks a tiny 1x1 hidden window with ActiveWindowCount == 0
-                // so Capture #1 avoids cold EGL/shader/XAML/JIT overhead without inflating idle RAM.
-                await RegionCaptureIntegration.WarmUpParkedAsync(token);
+                // Rehearse a whole capture with the default task settings' options in a cloaked window at the real
+                // desktop bounds, then park it shrunk to 1x1, so capture #1 opens like any capture after an idle
+                // release. With a game or other fullscreen app in front, only the small off-screen prewarm runs.
+                await RegionCaptureIntegration.WarmUpParkedAsync(token, GetRehearsalOptions());
                 Interlocked.Increment(ref _warmupCompletedCount);
                 DebugHelper.WriteLine($"Region capture warm-up: {Stopwatch.GetElapsedTime(start).TotalMilliseconds:0} ms");
-                IdleMemoryCoordinator.Schedule();
+                // Release the rehearsal's full-size buffers within seconds rather than after the usual quiet period.
+                IdleMemoryCoordinator.Schedule(StartupReleaseDelayMs);
             }, DispatcherPriority.ApplicationIdle);
         }
         catch (Exception e)
         {
             DebugHelper.WriteException(e, "Region capture UI warm-up failed.");
+        }
+    }
+
+    /// <summary>
+    /// The options a region capture with the default task settings uses (TaskSettings.CaptureSettingsReference and
+    /// ToolsSettingsReference resolve to these for default hotkeys), or null when no rehearsal should run.
+    /// </summary>
+    private static RegionCaptureRehearsalOptions? GetRehearsalOptions()
+    {
+        try
+        {
+            TaskSettings? defaults = ApplicationState.DefaultTaskSettings;
+            if (defaults?.CaptureSettings?.RegionCaptureOptions == null || defaults.ToolsSettings?.ImageEditorOptions == null ||
+                IdleMemoryCoordinator.IsForegroundFullscreen())
+            {
+                return null;
+            }
+
+            return new RegionCaptureRehearsalOptions(
+                defaults.CaptureSettings.RegionCaptureOptions,
+                defaults.ToolsSettings.ImageEditorOptions,
+                EnableAnnotations: defaults.AdvancedSettings == null || !defaults.AdvancedSettings.RegionCaptureDisableAnnotation);
+        }
+        catch (Exception e)
+        {
+            DebugHelper.WriteException(e, "Region capture rehearsal options unavailable.");
+            return null;
         }
     }
 

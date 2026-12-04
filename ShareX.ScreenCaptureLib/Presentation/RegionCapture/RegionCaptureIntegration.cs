@@ -1007,6 +1007,7 @@ public static class RegionCaptureIntegration
                             parked.HasOpenedOnce &&
                             parked.IsParkedForReuse &&
                             !parked.IsInternalMaintenanceShow &&
+                            !parked.IsCloakedForRehearsal &&
                             !parked.IsVisible &&
                             parked.TryGetPlatformHandle() != null &&
                             _parkedBounds == request.ScreenBounds &&
@@ -1246,11 +1247,16 @@ public static class RegionCaptureIntegration
     private static long ElapsedMilliseconds(long start) => (long)System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds;
 
     /// <summary>
-    /// Opens a tiny 64x64 off-screen prewarm overlay once on Windows (at y=-32000, non-activated, never on user monitors)
-    /// to initialize ANGLE EGL, Skia GrContext, shaders, XAML, and DPI locking, then parks the hidden 1x1 window so the
-    /// very first user capture hits the warm reusable path with zero idle ActiveWindowCount.
+    /// Warms the overlay once at start-up and parks the window for reuse, with zero idle ActiveWindowCount.
+    /// <para>
+    /// With <paramref name="rehearsal"/> (the user's own capture options) the window rehearses a whole capture at the
+    /// real desktop bounds while DWM-cloaked: full-size swapchain, every overlay element and its shaders, the geometry
+    /// check, magnifier and window detection, so the first real capture opens like any later one. The options are
+    /// used exactly as the first real capture would use them. Without it, or when the window cannot be cloaked, a tiny
+    /// 64x64 window opens off-screen (y=-32000, non-activated) to initialize ANGLE, Skia, XAML and DPI locking only.
+    /// </para>
     /// </summary>
-    public static async Task WarmUpParkedAsync(CancellationToken token = default)
+    public static async Task WarmUpParkedAsync(CancellationToken token = default, RegionCaptureRehearsalOptions? rehearsal = null)
     {
         if (token.IsCancellationRequested || Volatile.Read(ref _shutdown) != 0 ||
             HasUserCaptureActivity || IsCaptureInFlight || ActiveWindowCount > 0)
@@ -1264,7 +1270,9 @@ public static class RegionCaptureIntegration
             return;
         }
 
-        Rectangle screenBounds = CaptureHelpers.GetScreenBounds();
+        Rectangle screenBounds = rehearsal?.RegionCaptureOptions.ActiveMonitorMode == true
+            ? CaptureHelpers.GetActiveScreenBounds()
+            : CaptureHelpers.GetScreenBounds();
         if (screenBounds.Width <= 0 || screenBounds.Height <= 0 || screenBounds.Y < -31900)
         {
             WarmUp();
@@ -1274,17 +1282,36 @@ public static class RegionCaptureIntegration
         DxgiGpuDesktopSnapshot? warmupGpu = DxgiDesktopCapturer.TryCreateWarmupGpuSnapshot(screenBounds);
         SKBitmap? tiny = warmupGpu == null ? new SKBitmap(new SKImageInfo(64, 64, SKColorType.Bgra8888, SKAlphaType.Premul)) : null;
         tiny?.Erase(new SKColor(32, 32, 32, 255));
+
+        if (rehearsal != null && warmupGpu != null)
+        {
+            // Rehearse the cursor capture of a real DXGI capture too (read-only: the current cursor shape and the
+            // warm-up snapshot), so its first conversion is not paid inside the first capture's acquisition.
+            try
+            {
+                if (TryCaptureCursorForGpuSnapshot(warmupGpu, screenBounds, out SKBitmap? cursor, out _))
+                {
+                    cursor?.Dispose();
+                }
+            }
+            catch (Exception e)
+            {
+                DebugHelper.WriteException(e, "Cursor capture warm-up failed.");
+            }
+        }
         AvaloniaRegionCaptureRequest prewarmRequest = new()
         {
             GpuSnapshot = warmupGpu,
             Screenshot = tiny,
             ScreenshotIsOpaque = true,
             ScreenBounds = screenBounds,
-            RegionCaptureOptions = new RegionCaptureOptions { DetectWindows = false, ShowMagnifier = false, ShowInfo = false },
-            ImageEditorOptions = new ImageEditorOptions(),
-            EnableAnnotations = true,
-            AllowMultipleRegions = false,
-            Prewarm = true
+            RegionCaptureOptions = rehearsal?.RegionCaptureOptions ??
+                new RegionCaptureOptions { DetectWindows = false, ShowMagnifier = false, ShowInfo = false },
+            ImageEditorOptions = rehearsal?.ImageEditorOptions ?? new ImageEditorOptions(),
+            EnableAnnotations = rehearsal?.EnableAnnotations ?? true,
+            AllowMultipleRegions = rehearsal != null,
+            Prewarm = true,
+            Rehearsal = rehearsal != null
         };
 
         try
@@ -1297,6 +1324,31 @@ public static class RegionCaptureIntegration
             DebugHelper.WriteException(e, "Region capture off-screen prewarm failed; falling back to hidden warm-up.");
             WarmUp();
         }
+    }
+
+    /// <summary>
+    /// Builds, off the UI thread, the P/Invoke stubs a first capture would otherwise JIT while the user waits: focus
+    /// and foreground (ShareX's and Avalonia's own), the cursor clip, the Escape keyboard hook, cursor capture and
+    /// window detection. Prelinking calls none of the functions.
+    /// </summary>
+    public static void WarmUpCaptureInterop()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        InteropWarmup.Prelink(typeof(NativeMethods),
+            "BringWindowToTop", "SetForegroundWindow", "GetForegroundWindow", "GetCursorPos", "ClipCursor",
+            "GetCursorInfo", "CopyIcon", "GetIconInfo", "DeleteObject", "DestroyIcon", "DrawIconEx",
+            "EnumWindows", "EnumChildWindows", "IsWindowVisible", "IsWindow", "IsIconic", "IsZoomed",
+            "DwmIsCompositionEnabled", "DwmGetWindowAttribute", "GetClassName", "GetClientRect", "ClientToScreen",
+            "GetWindowRect", "GetWindowLong", "GetWindowText", "GetWindowTextLength");
+        InteropWarmup.PrelinkAll(typeof(WindowsRegionEscapeHook));
+
+        // Window.Activate() and Focus() go through Avalonia's internal Win32 interop; skipped quietly if it is renamed.
+        InteropWarmup.Prelink(Type.GetType("Avalonia.Win32.Interop.UnmanagedMethods, Avalonia.Win32", throwOnError: false),
+            "SetFocus", "SetForegroundWindow", "SetActiveWindow", "BringWindowToTop", "GetForegroundWindow");
     }
 
     /// <summary>
