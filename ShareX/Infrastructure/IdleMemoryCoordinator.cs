@@ -519,7 +519,11 @@ internal static class IdleMemoryCoordinator
                         Volatile.Read(ref _shutdown) == 0;
                     if (stillQuiet)
                     {
-                        Volatile.Write(ref _pagedOut, pagedRanges);
+                        // Two releases with no wake between them (the start-up release and its follow-up) must keep
+                        // both lists: this pass only sees pages touched again since the last one, and Wake() must
+                        // still prefetch everything that is out.
+                        MemoryRange[]? earlier = Volatile.Read(ref _pagedOut);
+                        Volatile.Write(ref _pagedOut, earlier != null ? UnionRanges(earlier, pagedRanges) : pagedRanges);
                     }
                 }
 

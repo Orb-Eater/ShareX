@@ -1687,7 +1687,8 @@ public partial class RegionCaptureWindow : Window
     /// Start-up rehearsal of a whole capture while the window is cloaked: the same placement, geometry check, layout,
     /// toolbar position, HUD, magnifier and window detection as a first real open, rendered at full size, then parked
     /// shrunk to 1x1. The first real capture then reuses a window whose XAML, layout, shaders, CPU glyph cache and code
-    /// paths are warm, and only regrows its swapchain (overlapped with the desktop acquisition), as after any idle release.
+    /// paths are warm; it regrows its swapchain (overlapped with the desktop acquisition) and re-uploads the glyphs it
+    /// draws, as after any idle release.
     /// Input, focus, the Escape hook and the cursor clip stay off: the window is never registered as an active capture,
     /// is not topmost, cannot be activated or hit while cloaked, and its input handlers are closed.
     /// </summary>
