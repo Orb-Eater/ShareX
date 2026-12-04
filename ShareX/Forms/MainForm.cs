@@ -86,11 +86,13 @@ internal sealed class MainForm
         }
 
         hotkeyManager.UpdateHotkeys(ApplicationState.HotkeysConfig.Hotkeys, !StartupOptions.IgnoreHotkeyWarning);
+        ShareX.ScreenCaptureLib.Presentation.RegionCapture.RegionCaptureIntegration.EnableTimingLog();
         DebugHelper.WriteLine("HotkeyManager started.");
     }
 
     private async void HandleHotkeys(HotkeySettings hotkeySetting)
     {
+        ShareX.ScreenCaptureLib.Presentation.RegionCapture.RegionCaptureIntegration.NoteHotkey();
         IdleMemoryCoordinator.Wake();
         DebugHelper.WriteLine("Hotkey triggered. " + hotkeySetting);
         await TaskHelpers.ExecuteJob(hotkeySetting.TaskSettings);
