@@ -179,14 +179,15 @@ internal static class IdleMemoryCoordinator
         CancelQuietly(previousDrift);
     }
 
-    internal static void Schedule() => Schedule(QuietDelayMilliseconds);
+    internal static void Schedule() => ScheduleAfter(QuietDelayMilliseconds);
 
     /// <summary>
     /// Runs the idle release once ShareX has been quiet for <paramref name="quietDelayMs"/>. The start-up warm-up asks for
     /// a short delay: its rehearsal window is already parked at 1x1, and the release frees the full-size buffers the
     /// rehearsal drew with right away instead of holding them through the first seconds of tray idle.
+    /// (Not a Schedule overload: tests and tools find Schedule() by name.)
     /// </summary>
-    internal static void Schedule(int quietDelayMs)
+    internal static void ScheduleAfter(int quietDelayMs)
     {
         if (Volatile.Read(ref _shutdown) != 0 || ApplicationLifecycle.IsClosing)
         {
@@ -1353,7 +1354,7 @@ internal static class IdleMemoryCoordinator
             gr.Flush(submit: true);
             // Free every GPU resource nothing still uses, the text and path atlases included (Skia's
             // freeGpuResources). PurgeUnusedResources keeps the atlases, and once a capture has drawn its HUD and
-            // toolbar text they hold about 15 MB of commit through ANGLE for the whole tray idle. Compiled shaders
+            // toolbar text they hold about 18 MB of commit through ANGLE for the whole tray idle. Compiled shaders
             // and the CPU glyph cache stay, so the next capture only re-uploads the few glyphs it draws.
             gr.PurgeResources();
             TrimAngleD3D11Device(lease);

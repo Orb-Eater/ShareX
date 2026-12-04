@@ -46,7 +46,7 @@ namespace ShareX;
 internal static class StartupWarmupCoordinator
 {
     private static readonly TimeSpan StartupDelay = TimeSpan.FromSeconds(1);
-    private const int StartupReleaseDelayMs = 1500;
+    private const int StartupReleaseDelayMs = 200;
     private static readonly object Sync = new();
     private static CancellationTokenSource? _cts;
     private static bool _scheduled;
@@ -239,8 +239,10 @@ internal static class StartupWarmupCoordinator
                 await RegionCaptureIntegration.WarmUpParkedAsync(token, GetRehearsalOptions());
                 Interlocked.Increment(ref _warmupCompletedCount);
                 DebugHelper.WriteLine($"Region capture warm-up: {Stopwatch.GetElapsedTime(start).TotalMilliseconds:0} ms");
-                // Release the rehearsal's full-size buffers within seconds rather than after the usual quiet period.
-                IdleMemoryCoordinator.Schedule(StartupReleaseDelayMs);
+                // The rehearsal's full-size GPU buffers keep about 350 MB of commit (barely any of it resident) until
+                // the idle release trims the devices, so run that release right away instead of after the usual quiet
+                // period. Start-up's own work is over by now: this runs after the start-up delay and the off-UI part.
+                IdleMemoryCoordinator.ScheduleAfter(StartupReleaseDelayMs);
             }, DispatcherPriority.ApplicationIdle);
         }
         catch (Exception e)
