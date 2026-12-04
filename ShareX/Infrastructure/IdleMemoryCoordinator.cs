@@ -99,10 +99,9 @@ internal static class IdleMemoryCoordinator
     private static bool _tidyDeferLogged;
 
     private static int _releaseCompletedCount;
-    // Set by ScheduleStartupRelease: the next janitor frame frees every unused GPU resource (atlases too), and the next
-    // completed release schedules one more usual release.
-    private static int _purgeAllGpuResourcesPending;
-    private static int _followUpReleasePending;
+    // Set by ScheduleStartupRelease, cleared when that release completes or once the user has captured: the first release
+    // before any user capture frees every unused GPU resource (atlases too) and is followed by one usual release.
+    private static int _startupReleasePending;
     private static int _releaseSkippedCount;
     private static int _heapTidyCount;
     private static int _tidyDeferredCount;
@@ -193,8 +192,7 @@ internal static class IdleMemoryCoordinator
     /// </summary>
     internal static void ScheduleStartupRelease(int quietDelayMs)
     {
-        Volatile.Write(ref _purgeAllGpuResourcesPending, 1);
-        Volatile.Write(ref _followUpReleasePending, 1);
+        Volatile.Write(ref _startupReleasePending, 1);
         ScheduleAfter(quietDelayMs);
     }
 
@@ -289,8 +287,7 @@ internal static class IdleMemoryCoordinator
         Interlocked.Exchange(ref _pagedOut, null);
         Volatile.Write(ref _releaseCompletedCount, 0);
         Volatile.Write(ref _releaseSkippedCount, 0);
-        Volatile.Write(ref _purgeAllGpuResourcesPending, 0);
-        Volatile.Write(ref _followUpReleasePending, 0);
+        Volatile.Write(ref _startupReleasePending, 0);
         Volatile.Write(ref _heapTidyCount, 0);
         Volatile.Write(ref _tidyDeferredCount, 0);
         Volatile.Write(ref _tidyRetryAttemptCount, 0);
@@ -408,6 +405,15 @@ internal static class IdleMemoryCoordinator
                 return;
             }
 
+            // The start-up release is the first release before any user capture (see ScheduleStartupRelease). Once
+            // the user has captured, the atlases are that capture's and the usual release applies.
+            bool startupRelease = Volatile.Read(ref _startupReleasePending) != 0;
+            if (startupRelease && RegionCaptureIntegration.HasUserCaptureActivity)
+            {
+                Volatile.Write(ref _startupReleasePending, 0);
+                startupRelease = false;
+            }
+
             // Shrink any parked reusable overlay swapchain from full desktop size down to 1x1 off-screen first.
             await RegionCaptureIntegration.TrimParkedWindowForIdleAsync();
             if (!CanReleaseOnUi(ticket, token))
@@ -418,7 +424,7 @@ internal static class IdleMemoryCoordinator
 
             // Flush Skia and trim ANGLE's D3D11 device via a nonactivating offscreen 1x1 janitor frame when
             // placement strictly outside all displays is verified.
-            await RenderJanitorTrimFrameAsync(ticket, token);
+            await RenderJanitorTrimFrameAsync(ticket, token, purgeAllGpuResources: startupRelease);
             if (!CanReleaseOnUi(ticket, token))
             {
                 Interlocked.Increment(ref _releaseSkippedCount);
@@ -517,12 +523,13 @@ internal static class IdleMemoryCoordinator
                     }
                 }
 
-                if (stillQuiet)
+                // After the start-up release, the follow-up release below starts its own drift monitor.
+                if (stillQuiet && !startupRelease)
                 {
                     int gen0AtTrim = GC.CollectionCount(0);
                     StartIdleDriftMonitor(ticket, gen0AtTrim);
                 }
-                else if (pagedRanges != null && Volatile.Read(ref _shutdown) == 0)
+                else if (!stillQuiet && pagedRanges != null && Volatile.Read(ref _shutdown) == 0)
                 {
                     Prefetch(pagedRanges);
                 }
@@ -530,7 +537,18 @@ internal static class IdleMemoryCoordinator
 
             Interlocked.Increment(ref _releaseCompletedCount);
 
-            if (deferTidy && !token.IsCancellationRequested)
+            if (startupRelease)
+            {
+                // The start-up release runs while the rest of start-up may still be finishing; that work touches pages
+                // again, so one usual release after the usual quiet period trims the working set back to where it was
+                // (and re-arms the drift monitor and a deferred tidy, which this one leaves to it).
+                Volatile.Write(ref _startupReleasePending, 0);
+                if (!token.IsCancellationRequested)
+                {
+                    Schedule();
+                }
+            }
+            else if (deferTidy && !token.IsCancellationRequested)
             {
                 ScheduleDeferredTidyRetry(
                     ticket,
@@ -538,13 +556,6 @@ internal static class IdleMemoryCoordinator
                     Math.Max(0, TidyRetryDelayMilliseconds),
                     deferReason,
                     deferredByMouseHook);
-            }
-
-            // The early start-up release runs while the rest of start-up may still be finishing; that work touches pages
-            // again, so one more release after the usual quiet period trims the working set back to where it was.
-            if (Interlocked.Exchange(ref _followUpReleasePending, 0) != 0 && !token.IsCancellationRequested)
-            {
-                Schedule();
             }
         }
         catch (OperationCanceledException)
@@ -1292,11 +1303,15 @@ internal static class IdleMemoryCoordinator
         }
     }
 
-    private static async Task RenderJanitorTrimFrameAsync(long ticket, CancellationToken token)
+    private static async Task RenderJanitorTrimFrameAsync(long ticket, CancellationToken token, bool purgeAllGpuResources = false)
     {
         if (!OperatingSystem.IsWindows()) return;
 
         Window window = CreateJanitorWindow(new PixelPoint(JanitorOffscreenMinCoord, JanitorOffscreenMinCoord));
+        if (window.Content is AngleTrimControl trimControl)
+        {
+            trimControl.PurgeAllGpuResources = purgeAllGpuResources;
+        }
 
         if (!TrySelectOffscreenPosition(window, out PixelPoint safePosition))
         {
@@ -1352,10 +1367,12 @@ internal static class IdleMemoryCoordinator
 
     private sealed class AngleTrimControl : Control
     {
-        public override void Render(DrawingContext context) => context.Custom(new AngleTrimOperation());
+        public bool PurgeAllGpuResources { get; set; }
+
+        public override void Render(DrawingContext context) => context.Custom(new AngleTrimOperation(PurgeAllGpuResources));
     }
 
-    private sealed class AngleTrimOperation : ICustomDrawOperation
+    private sealed class AngleTrimOperation(bool purgeAllGpuResources) : ICustomDrawOperation
     {
         private static readonly Guid IID_IDXGIDevice3 = new("6007896c-3244-4afd-bf18-a6d3beda5023");
         // IDXGIDevice3::Trim: IUnknown(3) + IDXGIObject(4) + IDXGIDevice(5) + IDXGIDevice1(2) + IDXGIDevice2(3) = slot 17.
@@ -1376,7 +1393,7 @@ internal static class IdleMemoryCoordinator
             if (gr == null || gr.IsAbandoned) return;
 
             gr.Flush(submit: true);
-            if (Interlocked.Exchange(ref _purgeAllGpuResourcesPending, 0) != 0)
+            if (purgeAllGpuResources)
             {
                 // After the start-up rehearsal only: free every GPU resource nothing still uses, the text and path
                 // atlases included (Skia's freeGpuResources). The rehearsal's HUD and toolbar text left them holding
