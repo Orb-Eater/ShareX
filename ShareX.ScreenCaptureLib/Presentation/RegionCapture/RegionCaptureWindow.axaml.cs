@@ -164,6 +164,9 @@ public partial class RegionCaptureWindow : Window
     // Scrolling the magnifier away only hides it for this capture and never changes the saved setting.
     private bool _magnifierHiddenByWheel;
     private bool _keyboardInputEnabled;
+    // Keys already down when the overlay became interactive (the hotkey's own keys): their key repeats and releases are
+    // not overlay actions, so they are ignored until each is released. Keys pressed after that work at once.
+    private readonly HashSet<Key> _keysHeldAtOpen = [];
     private bool _suppressNextEscapeKeyUp;
     private bool _pendingEscapeCancel;
     private bool _isMovingSelectionDuringCreation;
@@ -306,6 +309,7 @@ public partial class RegionCaptureWindow : Window
         _requiresReplacementGpuPreviewForRetry = false;
         _retireAndCloseStarted = false;
         _keyboardInputEnabled = false;
+        _keysHeldAtOpen.Clear();
         _suppressNextEscapeKeyUp = false;
         _pendingEscapeCancel = false;
         _compositorRenderedTimestamp = 0;
@@ -918,6 +922,47 @@ public partial class RegionCaptureWindow : Window
         TryHandleEscapeCancellation(deferCancelUntilKeyUp: false);
     }
 
+    // Keys whose held state is checked when the overlay opens: the ones it acts on, letters and digits (the editor's
+    // tool hotkeys), function keys and the modifiers. Avalonia's Key enum keeps A-Z, D0-D9, NumPad0-9 and F1-F24 in order.
+    private static readonly (Key Key, int VirtualKey)[] KeysCheckedAtOpen = BuildKeysCheckedAtOpen();
+
+    private static (Key Key, int VirtualKey)[] BuildKeysCheckedAtOpen()
+    {
+        List<(Key, int)> keys =
+        [
+            (Key.Tab, 0x09), (Key.Enter, 0x0D), (Key.Space, 0x20), (Key.PageUp, 0x21), (Key.PageDown, 0x22),
+            (Key.End, 0x23), (Key.Home, 0x24), (Key.Left, 0x25), (Key.Up, 0x26), (Key.Right, 0x27), (Key.Down, 0x28),
+            (Key.PrintScreen, 0x2C), (Key.Insert, 0x2D), (Key.Delete, 0x2E), (Key.Back, 0x08), (Key.OemTilde, 0xC0),
+            (Key.LWin, 0x5B), (Key.RWin, 0x5C), (Key.LeftShift, 0xA0), (Key.RightShift, 0xA1),
+            (Key.LeftCtrl, 0xA2), (Key.RightCtrl, 0xA3), (Key.LeftAlt, 0xA4), (Key.RightAlt, 0xA5)
+        ];
+        for (int i = 0; i < 26; i++) keys.Add((Key.A + i, 0x41 + i));
+        for (int i = 0; i < 10; i++) keys.Add((Key.D0 + i, 0x30 + i));
+        for (int i = 0; i < 10; i++) keys.Add((Key.NumPad0 + i, 0x60 + i));
+        for (int i = 0; i < 24; i++) keys.Add((Key.F1 + i, 0x70 + i));
+        return keys.ToArray();
+    }
+
+    private void RecordKeysHeldAtOpen()
+    {
+        _keysHeldAtOpen.Clear();
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        foreach ((Key key, int virtualKey) in KeysCheckedAtOpen)
+        {
+            if ((GetAsyncKeyState(virtualKey) & 0x8000) != 0)
+            {
+                _keysHeldAtOpen.Add(key);
+            }
+        }
+    }
+
+    [System.Runtime.InteropServices.LibraryImport("user32.dll")]
+    private static partial short GetAsyncKeyState(int vKey);
+
     protected override void OnKeyDown(KeyEventArgs e)
     {
         if (e.Key == Key.Escape && !e.Handled && TryHandleEscapeCancellation(e.Source, e.KeyModifiers, deferCancelUntilKeyUp: true))
@@ -932,6 +977,13 @@ public partial class RegionCaptureWindow : Window
             {
                 e.Handled = true;
             }
+            return;
+        }
+
+        if (_keysHeldAtOpen.Contains(e.Key))
+        {
+            // A key repeat of a key held since before the overlay opened (for example the hotkey's): not an action here.
+            e.Handled = true;
             return;
         }
 
@@ -1022,6 +1074,15 @@ public partial class RegionCaptureWindow : Window
 
     protected override void OnKeyUp(KeyEventArgs e)
     {
+        // The release of a key held since before the overlay opened ends its exclusion. Modifier releases still update
+        // the selection below; any other such release is not an action here.
+        if (_keysHeldAtOpen.Remove(e.Key) &&
+            e.Key is not (Key.LeftShift or Key.RightShift or Key.LeftCtrl or Key.RightCtrl))
+        {
+            e.Handled = true;
+            return;
+        }
+
         base.OnKeyUp(e);
 
         if ((_interaction is RegionInteraction.Creating or RegionInteraction.PendingHover) &&
@@ -1660,15 +1721,10 @@ public partial class RegionCaptureWindow : Window
                 UpdateHud(_lastPointerPoint);
             }
 
-            int inputDelay = Math.Max(0, RegionCaptureOptions.InputDelay);
-            if (inputDelay > 0)
-            {
-                await Task.Delay(inputDelay);
-            }
-
             if (ReferenceEquals(_request, req) && generation == Volatile.Read(ref _sessionGeneration) &&
                 IsActiveSession(vm) && _geometryVerified && !_geometryRejected)
             {
+                RecordKeysHeldAtOpen();
                 _keyboardInputEnabled = true;
             }
         }
@@ -2008,6 +2064,7 @@ public partial class RegionCaptureWindow : Window
         _geometryRejected = true;
         _geometryVerified = false;
         _keyboardInputEnabled = false;
+        _keysHeldAtOpen.Clear();
         _closing = true;
         RegionCaptureIntegration.NotifyWindowClosing(this, triggeredByEscape: false);
         _pendingResult = null;
@@ -2921,9 +2978,10 @@ public partial class RegionCaptureWindow : Window
             return;
         }
 
-        // Modifier keys alone are not an interaction, e.g. holding Shift while moving to another monitor.
-        if (_keyboardInputEnabled && e.Key is not (Key.LeftShift or Key.RightShift or Key.LeftCtrl or Key.RightCtrl or
-            Key.LeftAlt or Key.RightAlt or Key.LWin or Key.RWin))
+        // Modifier keys alone are not an interaction, e.g. holding Shift while moving to another monitor; nor are the
+        // key repeats of a key held since before the overlay opened.
+        if (_keyboardInputEnabled && !_keysHeldAtOpen.Contains(e.Key) && e.Key is not (Key.LeftShift or Key.RightShift or
+            Key.LeftCtrl or Key.RightCtrl or Key.LeftAlt or Key.RightAlt or Key.LWin or Key.RWin))
         {
             _captureToolbarFollowsPointer = false;
         }
@@ -4095,6 +4153,7 @@ public partial class RegionCaptureWindow : Window
         _pendingResult = null;
         Exception? parkError = null;
         _keyboardInputEnabled = false;
+        _keysHeldAtOpen.Clear();
         _suppressNextEscapeKeyUp = false;
         _pendingEscapeCancel = false;
         Interlocked.Increment(ref _sessionGeneration);
