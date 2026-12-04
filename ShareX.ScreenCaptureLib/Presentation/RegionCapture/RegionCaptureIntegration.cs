@@ -579,6 +579,10 @@ public static class RegionCaptureIntegration
                 return null;
             }
         }
+        else if (OperatingSystem.IsWindows())
+        {
+            DxgiDesktopCapturer.ForgetLink();
+        }
 
         double dxgiMs = System.Diagnostics.Stopwatch.GetElapsedTime(acquireStart).TotalMilliseconds;
         if (gpuSnapshot != null)

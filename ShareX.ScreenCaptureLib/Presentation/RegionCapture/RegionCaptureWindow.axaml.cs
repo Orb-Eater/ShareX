@@ -758,6 +758,7 @@ public partial class RegionCaptureWindow : Window
     private void OnWindowActivated(object? sender, EventArgs e)
     {
         _windowDeactivated = false;
+        ForgetReleasedHeldKeys();
         UpdateEscapeHookState();
         if (_clipCursorEnabled)
         {
@@ -922,8 +923,9 @@ public partial class RegionCaptureWindow : Window
         TryHandleEscapeCancellation(deferCancelUntilKeyUp: false);
     }
 
-    // Keys whose held state is checked when the overlay opens: the ones it acts on, letters and digits (the editor's
-    // tool hotkeys), function keys and the modifiers. Avalonia's Key enum keeps A-Z, D0-D9, NumPad0-9 and F1-F24 in order.
+    // Keys whose held state is checked when the overlay opens: every key a hotkey or the overlay can use (letters,
+    // digits, punctuation, numpad, function keys, modifiers and the rest). Avalonia's Key enum keeps A-Z, D0-D9, NumPad0-9
+    // and F1-F24 in order. All ~120 checks take about 20 us.
     private static readonly (Key Key, int VirtualKey)[] KeysCheckedAtOpen = BuildKeysCheckedAtOpen();
 
     private static (Key Key, int VirtualKey)[] BuildKeysCheckedAtOpen()
@@ -934,7 +936,13 @@ public partial class RegionCaptureWindow : Window
             (Key.End, 0x23), (Key.Home, 0x24), (Key.Left, 0x25), (Key.Up, 0x26), (Key.Right, 0x27), (Key.Down, 0x28),
             (Key.PrintScreen, 0x2C), (Key.Insert, 0x2D), (Key.Delete, 0x2E), (Key.Back, 0x08), (Key.OemTilde, 0xC0),
             (Key.LWin, 0x5B), (Key.RWin, 0x5C), (Key.LeftShift, 0xA0), (Key.RightShift, 0xA1),
-            (Key.LeftCtrl, 0xA2), (Key.RightCtrl, 0xA3), (Key.LeftAlt, 0xA4), (Key.RightAlt, 0xA5)
+            (Key.LeftCtrl, 0xA2), (Key.RightCtrl, 0xA3), (Key.LeftAlt, 0xA4), (Key.RightAlt, 0xA5),
+            (Key.OemSemicolon, 0xBA), (Key.OemPlus, 0xBB), (Key.OemComma, 0xBC), (Key.OemMinus, 0xBD),
+            (Key.OemPeriod, 0xBE), (Key.OemQuestion, 0xBF), (Key.OemOpenBrackets, 0xDB), (Key.OemPipe, 0xDC),
+            (Key.OemCloseBrackets, 0xDD), (Key.OemQuotes, 0xDE), (Key.OemBackslash, 0xE2),
+            (Key.Multiply, 0x6A), (Key.Add, 0x6B), (Key.Separator, 0x6C), (Key.Subtract, 0x6D), (Key.Decimal, 0x6E),
+            (Key.Divide, 0x6F), (Key.Apps, 0x5D), (Key.Pause, 0x13), (Key.CapsLock, 0x14), (Key.NumLock, 0x90),
+            (Key.Scroll, 0x91)
         ];
         for (int i = 0; i < 26; i++) keys.Add((Key.A + i, 0x41 + i));
         for (int i = 0; i < 10; i++) keys.Add((Key.D0 + i, 0x30 + i));
@@ -956,6 +964,24 @@ public partial class RegionCaptureWindow : Window
             if ((GetAsyncKeyState(virtualKey) & 0x8000) != 0)
             {
                 _keysHeldAtOpen.Add(key);
+            }
+        }
+    }
+
+    // A held key's release can go to another window while the overlay is not active (activation refused, or taken away):
+    // on activation, keys that are no longer down stop being ignored, so their next press is not lost.
+    private void ForgetReleasedHeldKeys()
+    {
+        if (_keysHeldAtOpen.Count == 0 || !OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        foreach ((Key key, int virtualKey) in KeysCheckedAtOpen)
+        {
+            if (_keysHeldAtOpen.Contains(key) && (GetAsyncKeyState(virtualKey) & 0x8000) == 0)
+            {
+                _keysHeldAtOpen.Remove(key);
             }
         }
     }
