@@ -1041,6 +1041,7 @@ public static class RegionCaptureIntegration
                         {
                             window = parked;
                             window.AllowReuse = true;
+                            request.Diagnostics?.RecordWindowReused();
                             window.RebindForReuse(request, canRetryGeometryMismatch: canRetry);
                             reused = true;
                             Interlocked.Increment(ref _reusedWindowCount);

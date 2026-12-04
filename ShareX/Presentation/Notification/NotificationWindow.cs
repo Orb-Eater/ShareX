@@ -60,13 +60,17 @@ public partial class NotificationWindow : Window
     private static int _pendingShows;
     private const uint WDA_NONE = 0x00000000;
     private const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
+    // Windows applies a display affinity change from the next frame it composes; 50 ms covers that on any screen.
+    private const double ExclusionTakesEffectMs = 50;
+    private static int _exclusionRefusalLogged;
 
-    [System.Runtime.InteropServices.DllImport("user32.dll")]
-    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
-    private static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint affinity);
-
-    // True while Windows leaves this toast out of every screen capture (DXGI, GDI, Windows.Graphics.Capture).
+    // True while Windows leaves this toast out of every screen capture (DXGI, GDI, Windows.Graphics.Capture), and since
+    // when, if it was turned on while the toast was already on screen.
     private bool _excludedFromCapture;
+    private long _excludedSince;
+
+    private bool IsExcludedFromCaptureNow => _excludedFromCapture &&
+        (_excludedSince == 0 || Stopwatch.GetElapsedTime(_excludedSince).TotalMilliseconds >= ExclusionTakesEffectMs);
 
     private readonly DispatcherTimer _durationTimer;
     private readonly DispatcherTimer _fadeTimer;
@@ -193,7 +197,7 @@ public partial class NotificationWindow : Window
         bool wasVisible = false;
         void CloseVisible()
         {
-            wasVisible = _instance is { IsVisible: true, _excludedFromCapture: false };
+            wasVisible = _instance is { IsVisible: true } && !_instance.IsExcludedFromCaptureNow;
             _instance?.Close();
         }
 
@@ -224,12 +228,26 @@ public partial class NotificationWindow : Window
 
         if (exclude)
         {
-            _excludedFromCapture = SetWindowDisplayAffinity(handle, WDA_EXCLUDEFROMCAPTURE);
+            bool wasExcluded = _excludedFromCapture;
+            _excludedFromCapture = NativeMethods.SetWindowDisplayAffinity(handle, WDA_EXCLUDEFROMCAPTURE);
+            if (!_excludedFromCapture)
+            {
+                if (Interlocked.Exchange(ref _exclusionRefusalLogged, 1) == 0)
+                {
+                    DebugHelper.WriteLine("Toast: Windows refused to keep it out of screen captures (error " +
+                        System.Runtime.InteropServices.Marshal.GetLastPInvokeError() + "); captures wait for it to close instead.");
+                }
+            }
+            else if (!wasExcluded && IsVisible)
+            {
+                _excludedSince = Stopwatch.GetTimestamp();
+            }
         }
         else
         {
-            SetWindowDisplayAffinity(handle, WDA_NONE);
+            NativeMethods.SetWindowDisplayAffinity(handle, WDA_NONE);
             _excludedFromCapture = false;
+            _excludedSince = 0;
         }
     }
 
