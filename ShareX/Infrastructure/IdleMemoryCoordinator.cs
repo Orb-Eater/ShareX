@@ -256,13 +256,58 @@ internal static class IdleMemoryCoordinator
         _ = RunWhenQuietAsync(ticket, cts, Math.Max(0, quietDelayMs));
     }
 
+    // The user's choice (2026-12-04): keep the screen-capture link open between captures, closed while a fullscreen app
+    // or game is in front. Costs the duplications plus one last-frame texture per screen in graphics memory while idle.
+    internal static bool KeepScreenLinkOpen { get; set; } = true;
+    private const int ScreenLinkKeeperIntervalMs = 1000;
+    private static Timer? _screenLinkKeeper;
+
+    private static void StartScreenLinkKeeper()
+    {
+        lock (Sync)
+        {
+            if (Volatile.Read(ref _shutdown) != 0) return;
+            _screenLinkKeeper ??= new Timer(static _ => KeepScreenLink(), null, ScreenLinkKeeperIntervalMs, ScreenLinkKeeperIntervalMs);
+        }
+    }
+
+    // Once a second: a fullscreen app or game in front closes the link (an open one can cost it frame time); otherwise
+    // the link is kept usable (new frames cached, dropped links replaced). Captures in progress are left alone.
+    private static void KeepScreenLink()
+    {
+        if (Volatile.Read(ref _shutdown) != 0 || !OperatingSystem.IsWindows() ||
+            RegionCaptureIntegration.IsCaptureInFlight || RegionCaptureIntegration.ActiveWindowCount > 0)
+        {
+            return;
+        }
+
+        try
+        {
+            if (IsForegroundFullscreen())
+            {
+                DxgiDesktopCapturer.ReleaseLink();
+            }
+            else
+            {
+                DxgiDesktopCapturer.RefreshLink();
+            }
+        }
+        catch (Exception e)
+        {
+            DebugHelper.WriteException(e, "Screen link keeper failed.");
+        }
+    }
+
     internal static void Shutdown()
     {
         CancellationTokenSource? previous;
         CancellationTokenSource? previousRetry;
         CancellationTokenSource? previousDrift;
+        Timer? linkKeeper;
         lock (Sync)
         {
+            linkKeeper = _screenLinkKeeper;
+            _screenLinkKeeper = null;
             Volatile.Write(ref _shutdown, 1);
             Interlocked.Increment(ref _ticket);
             previous = _delayCts;
@@ -275,6 +320,7 @@ internal static class IdleMemoryCoordinator
         CancelQuietly(previous);
         CancelQuietly(previousRetry);
         CancelQuietly(previousDrift);
+        linkKeeper?.Dispose();
         Interlocked.Exchange(ref _pagedOut, null);
         if (OperatingSystem.IsWindows())
         {
@@ -463,7 +509,14 @@ internal static class IdleMemoryCoordinator
             FastPngWriter.ReleaseBuffers();
             if (OperatingSystem.IsWindows())
             {
-                DxgiDesktopCapturer.TrimIdle();
+                // The screen link (desktop duplication) stays open across idle unless a fullscreen app is in front, so the
+                // next capture starts warm; the keeper below closes it for fullscreen apps and keeps it usable.
+                bool keepLink = KeepScreenLinkOpen && !IsForegroundFullscreen();
+                DxgiDesktopCapturer.TrimIdle(keepLink);
+                if (KeepScreenLinkOpen && DxgiDesktopCapturer.IsLinkWanted)
+                {
+                    StartScreenLinkKeeper();
+                }
             }
 
             // Captures leave big finished buffers on the large-object heap (a PNG encoded into a growing stream drops
