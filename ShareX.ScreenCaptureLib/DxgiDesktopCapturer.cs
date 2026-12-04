@@ -293,7 +293,7 @@ public static unsafe partial class DxgiDesktopCapturer
                 IntPtr bitmap = info.hbmColor != IntPtr.Zero ? info.hbmColor : info.hbmMask;
                 if (bitmap != IntPtr.Zero)
                 {
-                    Size size = WindowsImageInterop.GetBitmapSize(bitmap);
+                    System.Drawing.Size size = WindowsImageInterop.GetBitmapSize(bitmap);
                     // A monochrome cursor stores its AND and XOR masks stacked in one bitmap of twice the height.
                     int height = info.hbmColor != IntPtr.Zero ? size.Height : size.Height / 2;
                     if (size.Width > 0 && height > 0)
