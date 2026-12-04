@@ -92,8 +92,9 @@ namespace ShareX
                 await NotificationWindow.CloseActiveWindowForCaptureAsync() && OperatingSystem.IsWindows())
             {
                 // The toast is gone from the next frame Windows composes, but a screen duplication kept warm from the last
-                // capture can still hand back the frame before it. Wait for that next composition (one refresh at most).
-                await Task.Run(() => DwmFlush());
+                // capture can still hand back the frame before it. Wait for that next composition: one refresh, and never
+                // more than 50 ms (DWM may not compose at all while the screens are off).
+                await Task.WhenAny(Task.Run(() => DwmFlush()), Task.Delay(50));
             }
 
             if (taskSettings.CaptureSettings.CaptureAutoHideDesktopIcons && !CaptureHelpers.IsActiveWindowFullscreen() && DesktopIconManager.AreDesktopIconsVisible())
