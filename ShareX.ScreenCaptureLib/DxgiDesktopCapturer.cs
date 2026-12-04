@@ -1887,7 +1887,6 @@ public static unsafe partial class DxgiDesktopCapturer
         public IDXGIAdapter1 Adapter { get; } = adapter;
         public ID3D11Device? Device { get; private set; }
         public ID3D11DeviceContext? Context { get; private set; }
-        internal int PooledTileSetCount => _tileTexturePool.Count;
         public void Retain() => Interlocked.Increment(ref _references);
 
         /// <summary>Takes a free texture pair of exactly this size. Caller holds <see cref="SyncLock"/>.</summary>
@@ -1910,9 +1909,10 @@ public static unsafe partial class DxgiDesktopCapturer
 
         /// <summary>
         /// Keeps a disposed tile's pair for the next capture, or frees it when the pool is full or this session is
-        /// gone. ANGLE has already torn down its bindings by then (the overlay retires them before the snapshot), and
-        /// the next writer is this device's own context, so the reuse is ordered after every earlier read.
-        /// Caller holds <see cref="SyncLock"/>.
+        /// gone. ANGLE has torn down its bindings by then (the overlay retires them before the snapshot, and a snapshot
+        /// whose teardown was abandoned or timed out forbids pooling, so its tiles never get here), and the next writer
+        /// is this device's own context, so the reuse is ordered after every earlier read. Caller holds
+        /// <see cref="SyncLock"/>.
         /// </summary>
         public void ReturnTileTextures(TileTextureSet set)
         {
@@ -1933,7 +1933,8 @@ public static unsafe partial class DxgiDesktopCapturer
             {
                 _tileTexturePool.Add(set);
 
-                // Re-armed by every return, so when it fires every pair left has gone unused for the whole hold.
+                // Re-armed by every return, so when it fires the pairs left have gone unused for about the hold (one returned
+                // while the callback already waits for the lock is freed early; that only costs a re-allocation).
                 _tileTexturePoolExpiry ??= new Timer(static state => ((AdapterSession)state!).ExpireTileTexturePool(),
                     this, Timeout.Infinite, Timeout.Infinite);
                 _tileTexturePoolExpiry.Change(PooledTileSetHoldMilliseconds, Timeout.Infinite);
@@ -2336,6 +2337,9 @@ internal sealed class DxgiGpuOutputTile : IDisposable
 
     /// <summary>Hand the texture pair back to the adapter's pool on dispose instead of freeing it.</summary>
     internal bool ReturnTexturesToPool { get; init; }
+    private int _poolingForbidden;
+
+    internal void ForbidPooling() => Volatile.Write(ref _poolingForbidden, 1);
 
     internal DxgiGpuOutputTile(
         DxgiDesktopCapturer.AdapterSession adapter,
@@ -2367,7 +2371,7 @@ internal sealed class DxgiGpuOutputTile : IDisposable
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             IntPtr handle = Interlocked.Exchange(ref _previewHandle, IntPtr.Zero);
-            if (ReturnTexturesToPool)
+            if (ReturnTexturesToPool && Volatile.Read(ref _poolingForbidden) == 0)
             {
                 // Before Adapter.Release(): a session whose last reference this was frees the pair with its pool.
                 Adapter.ReturnTileTextures(new DxgiDesktopCapturer.TileTextureSet(
@@ -2423,6 +2427,15 @@ public sealed class DxgiGpuDesktopSnapshot : IDisposable
     public int Height => VirtualBounds.Height;
     internal IReadOnlyList<DxgiGpuOutputTile> Tiles => _tiles;
     internal bool IsDisposed => Volatile.Read(ref _refCount) <= 0;
+
+    /// <summary>Free this snapshot's textures on dispose instead of pooling them (ANGLE may still hold them open).</summary>
+    internal void ForbidTexturePooling()
+    {
+        foreach (DxgiGpuOutputTile tile in _tiles)
+        {
+            tile.ForbidPooling();
+        }
+    }
 
     /// <summary>
     /// Retains an additional reference for an in-flight off-UI readback (such as deferred overlay Ctrl+C)

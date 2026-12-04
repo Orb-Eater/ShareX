@@ -242,7 +242,12 @@ internal static class StartupWarmupCoordinator
                 // The rehearsal's full-size GPU buffers keep about 350 MB of commit (barely any of it resident) until
                 // the idle release trims the devices, so run that release right away instead of after the usual quiet
                 // period. Start-up's own work is over by now: this runs after the start-up delay and the off-UI part.
-                IdleMemoryCoordinator.ScheduleAfter(StartupReleaseDelayMs);
+                // If the user captured meanwhile, the end of that capture already set the usual release: keep it, so
+                // a follow-up capture still finds everything warm.
+                if (!RegionCaptureIntegration.HasUserCaptureActivity)
+                {
+                    IdleMemoryCoordinator.ScheduleAfter(StartupReleaseDelayMs);
+                }
             }, DispatcherPriority.ApplicationIdle);
         }
         catch (Exception e)
