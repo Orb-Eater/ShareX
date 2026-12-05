@@ -145,7 +145,8 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
         public event EventHandler<CommitTextEditorsEventArgs>? CommitActiveTextEditorsRequested;
         /// <summary>Raised when the exit actions (save and/or copy on close) start.</summary>
         public event EventHandler? ExitActionsStarting;
-        /// <summary>Raised when the exit actions end without closing the editor (the save failed or the prompt was cancelled).</summary>
+        /// <summary>Raised when the exit actions end without closing the editor, including when a failed save hands over to
+        /// the confirmation prompt (raised as the prompt opens, before the user chooses).</summary>
         public event EventHandler? ExitActionsStopped;
 
         public sealed class CommitTextEditorsEventArgs : EventArgs
