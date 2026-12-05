@@ -74,9 +74,10 @@ public static unsafe partial class DxgiDesktopCapturer
     // open links that one of them closed meanwhile. Under SyncLock.
     private static int _linkCloseCount;
     // How many adapters the keeper is making a device for outside SyncLock right now (AdapterSession.DeviceBeingMade).
-    // While it is above 0, no capture calls into any graphics card: not the one being built (its driver is inside
+    // While it is above 0, nothing calls into any graphics card: not the one being built (its driver is inside
     // D3D11CreateDevice), not another one (the layout check would ask every card for its screens), and not a fresh
-    // read of the screens (the same card under a new adapter object). Captures go to GDI instead. Under SyncLock.
+    // read of the screens (the same card under a new adapter object). Captures go to GDI instead; another keeper tick and
+    // the start-up warm-ups do nothing, so only one build runs at a time. Under SyncLock.
     private static int _devicesBeingMade;
 
     /// <summary>
@@ -135,8 +136,7 @@ public static unsafe partial class DxgiDesktopCapturer
     private sealed class LinkWork(double lockWaitMs)
     {
         public double LockWaitMs = lockWaitMs, ScreensMs, DevicesMs, UnusedDevicesMs, LinksMs, FirstPictureMs;
-        // Devices: made and put to use. UnusedDevices: made by the keeper but freed at hand-over (the screens were read
-        // again meanwhile, or ShareX is closing).
+        // Devices: made and put to use. UnusedDevices: made by the keeper but freed at hand-over (ShareX is closing).
         public int Devices, UnusedDevices, Links, LostLinks;
         public bool ScreensRead;
 
@@ -437,7 +437,8 @@ public static unsafe partial class DxgiDesktopCapturer
         if (!OperatingSystem.IsWindows()) return;
         lock (SyncLock)
         {
-            if (_shutdown) return;
+            // The keeper is making a device: reading the screens again could make a second one on the same card.
+            if (_shutdown || _devicesBeingMade > 0) return;
             try
             {
                 EnsureTopologyLocked(out _);
@@ -1302,7 +1303,8 @@ public static unsafe partial class DxgiDesktopCapturer
 
         lock (SyncLock)
         {
-            if (_shutdown) return null;
+            // As in WarmUpDevice: no screen read or device while the keeper is making one.
+            if (_shutdown || _devicesBeingMade > 0) return null;
 
             try
             {
@@ -1458,7 +1460,9 @@ public static unsafe partial class DxgiDesktopCapturer
     /// replaces a link Windows dropped (lock screen, UAC prompt, display change), re-reading the screen layout first if
     /// it changed. Does nothing before the first capture DXGI served, and skips when a capture holds the lock.
     /// A graphics device it needs is made outside the lock (D3D11CreateDevice once took 2.5 s here, and a capture or
-    /// exit arriving then waited for all of it); every capture meanwhile goes to GDI without calling into a graphics card.
+    /// exit arriving then waited for all of it); every capture meanwhile goes to GDI without calling into a graphics card,
+    /// and another tick does nothing (it neither reads the screens again nor makes a second device): the first tick after
+    /// the build does that.
     /// </summary>
     public static void RefreshLink()
     {
@@ -1469,7 +1473,7 @@ public static unsafe partial class DxgiDesktopCapturer
         int closeCount = 0;
         try
         {
-            if (_shutdown || !_linkWanted) return;
+            if (_shutdown || !_linkWanted || _devicesBeingMade > 0) return;
             ResetCursorExtentLocked();
             bool retryAllowed = Stopwatch.GetTimestamp() >= Volatile.Read(ref _linkRetryAfter);
             if (ScreensChangedSinceReadLocked())
@@ -1570,9 +1574,9 @@ public static unsafe partial class DxgiDesktopCapturer
     }
 
     // Makes the marked adapters' devices with SyncLock free, so a capture or Shutdown arriving meanwhile does not wait for
-    // D3D11CreateDevice; then, under the lock again, hands each device to its adapter (or frees it, when the screens were
-    // read again or ShareX is closing) and makes the links, unless something closed the links meanwhile (a fullscreen app
-    // in front, an idle release): the next tick does that.
+    // D3D11CreateDevice; then, under the lock again, hands each device to its adapter (or frees it, when ShareX is closing;
+    // nothing reads the screens again while a build runs) and makes the links, unless something closed the links meanwhile
+    // (a fullscreen app in front, an idle release) or the screens changed: the next tick does that.
     private static void MakeDevicesOutsideLock(List<AdapterSession> adapters, LinkWork work, int closeCount)
     {
         var made = new (ID3D11Device? Device, ID3D11DeviceContext? Context, double Ms)[adapters.Count];
@@ -1581,7 +1585,7 @@ public static unsafe partial class DxgiDesktopCapturer
             long start = Stopwatch.GetTimestamp();
             try
             {
-                // The session was retained under the lock, so its adapter stays alive even if the screens are read again.
+                // The session was retained under the lock, so its adapter stays alive even if Shutdown frees the adapters.
                 if (AdapterSession.TryCreateDevice(adapters[i].Adapter, out ID3D11Device? device, out ID3D11DeviceContext? context))
                 {
                     made[i] = (device, context, MsSince(start));
@@ -2929,8 +2933,8 @@ public static unsafe partial class DxgiDesktopCapturer
         }
 
         /// <summary>
-        /// Takes a device the keeper made outside the lock, unless this session was let go meanwhile (screens read again,
-        /// shutdown) or already has one. Caller holds <see cref="SyncLock"/>; on false the caller disposes the device.
+        /// Takes a device the keeper made outside the lock, unless this session was let go meanwhile (shutdown) or already
+        /// has one. Caller holds <see cref="SyncLock"/>; on false the caller disposes the device.
         /// </summary>
         public bool TryAdoptDevice(ID3D11Device device, ID3D11DeviceContext context)
         {
