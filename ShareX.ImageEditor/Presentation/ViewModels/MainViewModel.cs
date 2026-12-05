@@ -285,6 +285,8 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
                 return;
             }
 
+            CommitActiveTextEditorsRequested?.Invoke(this, EventArgs.Empty);
+
             TaskResult = EditorTaskResult.Cancel;
 
             if (!UseContinueWorkflow && HasPreviewImage && _hasUnsavedClipboardChanges && Options.AutoCopyImageToClipboardOnExit && CanCopy())
