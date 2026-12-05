@@ -75,7 +75,7 @@ internal static class MemoryGrowthLog
     private static long _baselineTicks;
     private static string _baselineName = "";
     private static bool _lineWritten;
-    // A check that fails is logged once per starting point; while the same failure repeats, later checks retry quietly.
+    // A check that fails is logged once per starting point; later failures (of any kind) retry quietly until it moves.
     private static bool _failureLogged;
 
     internal static void Start()
