@@ -41,38 +41,34 @@ namespace ShareX.ImageEditor.Presentation.Controllers;
 public partial class EditorSelectionController
 {
     private TextBox? _balloonTextEditor;
-    private Action? _commitActiveBalloonEditor;
+    private Func<bool>? _commitActiveBalloonEditor;
     private Action? _dismissActiveBalloonEditor;
 
     // The box a finished text is being edited in (ShowTextEditor), and that text's control.
     private TextBox? _textEditorBox;
     private OutlinedTextControl? _textEditorTarget;
-    private Action? _commitActiveTextEditor;
+    private Func<bool>? _commitActiveTextEditor;
     private Action? _dismissActiveTextEditor;
 
     /// <summary>
     /// Commits any open inline text or speech-balloon editor synchronously (same as finishing via LostFocus).
-    /// Returns true if at least one active editor was committed.
+    /// Returns true if at least one of them changed its text.
     /// </summary>
     public bool CommitActiveTextEditors()
     {
-        bool committed = false;
+        bool changedText = false;
 
-        if (_commitActiveTextEditor != null)
+        if (_commitActiveTextEditor is { } commitText && commitText())
         {
-            var commit = _commitActiveTextEditor;
-            commit();
-            committed = true;
+            changedText = true;
         }
 
-        if (_commitActiveBalloonEditor != null)
+        if (_commitActiveBalloonEditor is { } commitBalloon && commitBalloon())
         {
-            var commit = _commitActiveBalloonEditor;
-            commit();
-            committed = true;
+            changedText = true;
         }
 
-        return committed;
+        return changedText;
     }
 
     /// <summary>
@@ -175,9 +171,10 @@ public partial class EditorSelectionController
         // TextChanged is also raised for the initial text, which must not undo a size drawn or set by hand.
         string? fittedText = textBox.Text;
 
-        void CompleteEditing()
+        // Returns true when the balloon's text changed.
+        bool CompleteEditing()
         {
-            if (completed) return;
+            if (completed) return false;
             completed = true;
 
             if (lostFocusHandler != null) textBox.LostFocus -= lostFocusHandler;
@@ -209,6 +206,7 @@ public partial class EditorSelectionController
             }
 
             _view.ScheduleAutoExpandCanvas(annotation);
+            return textChanged;
         }
 
         lostFocusHandler = (s, args) => CompleteEditing();
@@ -368,9 +366,10 @@ public partial class EditorSelectionController
         bool completed = false;
         EventHandler<FocusChangedEventArgs>? lostFocusHandler = null;
 
-        void CompleteEditing()
+        // Returns true when the text changed.
+        bool CompleteEditing()
         {
-            if (completed) return;
+            if (completed) return false;
             completed = true;
 
             if (lostFocusHandler != null) textBox.LostFocus -= lostFocusHandler;
@@ -409,6 +408,7 @@ public partial class EditorSelectionController
             UpdateHoverOutline();
 
             _view.ScheduleAutoExpandCanvas(annotation);
+            return textChanged;
         }
 
         lostFocusHandler = (s, args) => CompleteEditing();

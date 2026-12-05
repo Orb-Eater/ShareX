@@ -83,6 +83,8 @@ namespace ShareX.ImageEditor.Presentation.Views
         private bool _pendingZoomToFitOnOpen;
         private int _pendingZoomToFitRetryCount;
         private int _pendingAutoCopyImageVersion;
+        private int _queuedAutoCopyVersion; // the per-edit auto-copy still waiting to run (0: none)
+        private bool _autoCopyHeldForExit; // the exit actions dropped a waiting per-edit auto-copy
         private int _renderCorePending;
         private bool _overlayCanvasLayoutUpdatePending;
         private Rect? _lastOverlayCanvasRect;
@@ -1539,6 +1541,7 @@ namespace ShareX.ImageEditor.Presentation.Views
             }
 
             int version = ++_pendingAutoCopyImageVersion;
+            _queuedAutoCopyVersion = version;
 
             Dispatcher.UIThread.Post(async () =>
             {
@@ -1547,6 +1550,7 @@ namespace ShareX.ImageEditor.Presentation.Views
                     return;
                 }
 
+                _queuedAutoCopyVersion = 0;
                 AutoCopyImageToClipboard(vm);
             }, DispatcherPriority.Background);
         }
@@ -1919,6 +1923,7 @@ namespace ShareX.ImageEditor.Presentation.Views
         /// <summary>
         /// Commits any open inline text or speech-balloon editors, runs the core updates still waiting and lays the
         /// view out again, so close/exit checks and snapshots see the committed result.
+        /// Returns true when a commit added or changed text.
         /// </summary>
         internal bool CommitActiveTextEditors()
         {
@@ -1927,22 +1932,21 @@ namespace ShareX.ImageEditor.Presentation.Views
                 return false;
             }
 
-            bool committed = _inputController.CommitActiveCreationTextEditors();
+            bool addedText = _inputController.CommitActiveCreationTextEditors();
             if (_selectionController.CommitActiveTextEditors())
             {
-                committed = true;
+                addedText = true;
             }
 
             FlushPendingEditorSync();
 
-            if (committed)
-            {
-                // A just-committed text control is not measured yet (or still has its old text's size), and
-                // GetSnapshot's Measure/Arrange of PreviewFrame does not reach it: lay it out before the snapshot.
-                UpdateLayout();
-            }
+            // A text committed here, or by a focus change earlier in the same turn (a toolbar button press moves focus
+            // and commits before its click runs the task), is not measured yet or still has its old text's size, and
+            // GetSnapshot's Measure/Arrange of PreviewFrame does not reach it: lay the view out before the snapshot.
+            // Nothing to do when the layout is already current.
+            UpdateLayout();
 
-            return committed;
+            return addedText;
         }
 
         internal void FlushPendingEditorSync()
@@ -1965,9 +1969,29 @@ namespace ShareX.ImageEditor.Presentation.Views
         {
             // The exit copy will copy the final picture: drop a per-edit auto-copy still waiting, so the two cannot
             // both run (the exit save's await would otherwise let the per-edit copy run beside the exit copy).
-            if (sender is MainViewModel vm && vm.Options.AutoCopyImageToClipboardOnExit)
+            // If the close stops before the exit copy, OnExitActionsStopped puts it back.
+            _autoCopyHeldForExit = false;
+            if (sender is MainViewModel vm && vm.Options.AutoCopyImageToClipboardOnExit
+                && _queuedAutoCopyVersion != 0 && _queuedAutoCopyVersion == _pendingAutoCopyImageVersion)
             {
                 _pendingAutoCopyImageVersion++;
+                _queuedAutoCopyVersion = 0;
+                _autoCopyHeldForExit = true;
+            }
+        }
+
+        private void OnExitActionsStopped(object? sender, EventArgs e)
+        {
+            // The editor stays open and no exit copy ran: the per-edit auto-copy dropped at the start is owed again.
+            if (!_autoCopyHeldForExit)
+            {
+                return;
+            }
+
+            _autoCopyHeldForExit = false;
+            if (sender is MainViewModel vm && vm.HasUnsavedClipboardChanges)
+            {
+                QueueAutoCopyImageToClipboard(vm);
             }
         }
 

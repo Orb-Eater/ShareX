@@ -101,7 +101,7 @@ public class EditorInputController
     private Rect _cropDragStartRect;
     private readonly CropAdorner _cropAdorner = new();
     private Button? _cropConfirmButton;
-    private readonly List<(Action Commit, Action Dismiss)> _activeCreationTextEditors = new();
+    private readonly List<(Func<bool> Commit, Action Dismiss)> _activeCreationTextEditors = new();
 
     public EditorInputController(EditorView view, EditorSelectionController selectionController, EditorZoomController zoomController)
     {
@@ -112,22 +112,21 @@ public class EditorInputController
 
     /// <summary>
     /// Commits all active new-text creation TextBoxes synchronously (same as finishing via LostFocus).
-    /// Returns true if at least one active creation editor was committed.
+    /// Returns true if at least one of them added text (an empty box is dropped and adds none).
     /// </summary>
     public bool CommitActiveCreationTextEditors()
     {
-        if (_activeCreationTextEditors.Count == 0)
+        bool addedText = false;
+
+        foreach (var entry in _activeCreationTextEditors.ToArray())
         {
-            return false;
+            if (entry.Commit())
+            {
+                addedText = true;
+            }
         }
 
-        var entries = _activeCreationTextEditors.ToArray();
-        foreach (var entry in entries)
-        {
-            entry.Commit();
-        }
-
-        return true;
+        return addedText;
     }
 
     /// <summary>
@@ -1764,11 +1763,12 @@ public class EditorInputController
         Canvas.SetTop(textBox, _startPoint.Y);
 
         bool dismissed = false;
-        (Action Commit, Action Dismiss) activeEntry = default;
+        (Func<bool> Commit, Action Dismiss) activeEntry = default;
 
-        void CommitSelf()
+        // Returns true when the text was added to the image.
+        bool CommitSelf()
         {
-            if (dismissed) return;
+            if (dismissed) return false;
 
             if (textBox.Tag is TextAnnotation annotation)
             {
@@ -1848,6 +1848,7 @@ public class EditorInputController
 
                         // Replace the temporary growth with an exact, undoable fit.
                         _view?.FinishLiveTextExpansion(annotation);
+                        return true;
                     }
                     else
                     {
@@ -1855,6 +1856,8 @@ public class EditorInputController
                     }
                 }
             }
+
+            return false;
         }
 
         void OnCreationLostFocus(object? s, global::Avalonia.Interactivity.RoutedEventArgs args)
