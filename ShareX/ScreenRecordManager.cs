@@ -51,7 +51,7 @@ namespace ShareX
                 _isRecording = value;
                 if (value)
                 {
-                    IdleMemoryCoordinator.NotifyActivity();
+                    IdleMemoryCoordinator.NotifyOtherActivity();
                 }
                 else if (previous)
                 {

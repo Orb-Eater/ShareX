@@ -92,6 +92,26 @@ internal static class IdleMemoryCoordinator
     private static Window? _activeJanitorWindow;
     private static MemoryRange[]? _pagedOut;
 
+    // Pages kept in memory across idle because captures use them ("hot"), and every page the idle release paged out
+    // that has not been touched since ("out"; unlike _pagedOut, not cleared by a prefetch). Both sorted, non-overlapping,
+    // touched only on the UI thread. A page that was paged out and is back in memory at the next release after a
+    // capture was touched by that capture (or by work that runs anyway): it joins the hot set. Why: once other programs
+    // have used the memory for a while, pages ShareX paged out are no longer in RAM and a capture reads them back one by
+    // one from the page files (some on hard disks on some PCs). Real use: ~1 s from hotkey to overlay after 3 h idle
+    // (2026-12-05 00:09), most of it before the screen read even started.
+    private static MemoryRange[] _hot = [];
+    private static MemoryRange[] _out = [];
+    private static long _hotBytes;
+    private static long _hotBytesLogged;
+    // Set between two releases: a capture ran / something else ran (start-up counts as something else).
+    private static int _captureSinceRelease;
+    private static int _otherSinceRelease = 1;
+
+    /// <summary>Above this the hot set starts over from the last capture's pages (the cap keeps a long session with
+    /// many different jobs from slowly keeping everything).</summary>
+    internal const long HotSetCapBytes = 64L * 1024 * 1024;
+    internal static long HotBytes => Volatile.Read(ref _hotBytes);
+
     private static bool _tidyDeferred;
     private static bool _tidyDeferredByMouseHook;
     private static long _tidyDeferredTicket;
@@ -143,7 +163,7 @@ internal static class IdleMemoryCoordinator
 
         Window.WindowOpenedEvent.AddClassHandler<Window>((window, _) => OnWindowOpened(window));
         Window.WindowClosedEvent.AddClassHandler<Window>((window, _) => OnWindowClosed(window));
-        RegionCaptureIntegration.CaptureStarted += NotifyActivity;
+        RegionCaptureIntegration.CaptureStarted += NotifyCaptureActivity;
         RegionCaptureIntegration.CaptureEnded += Schedule;
         LowLevelMouseHooks.AllRemoved += OnMouseHooksCleared;
         if (OperatingSystem.IsWindows())
@@ -155,10 +175,14 @@ internal static class IdleMemoryCoordinator
     /// <summary>
     /// Prefetches any previously unlocked private pages back into working set in bulk on a worker thread so
     /// hotkeys, captures, and long-idle wakes never stall on one-page-at-a-time soft faults.
+    /// For a capture (<paramref name="forCapture"/>) this is skipped once captures' own pages are kept in memory (see
+    /// <see cref="HotBytes"/>): the capture needs little else, and a bulk read of everything paged out (~150 MB, partly
+    /// from page files on hard disks on some PCs) can make the capture's own few reads wait behind it.
     /// </summary>
-    internal static void Wake()
+    internal static void Wake(bool forCapture = false)
     {
         if (!OperatingSystem.IsWindows()) return;
+        if (forCapture && Volatile.Read(ref _hotBytes) > 0) return;
         MemoryRange[]? ranges = Interlocked.Exchange(ref _pagedOut, null);
         if (ranges != null) Prefetch(ranges);
     }
@@ -175,9 +199,34 @@ internal static class IdleMemoryCoordinator
         if (!OperatingSystem.IsWindows() || Volatile.Read(ref _shutdown) != 0) return;
         MemoryRange[]? ranges = Volatile.Read(ref _pagedOut);
         if (ranges != null) Prefetch(ranges);
+
+        // The screens are waking: let the screen link Windows dropped while they were off be made again now, in the
+        // background, rather than by the next capture (seen taking 0.86 s at a hotkey right after a return).
+        DxgiDesktopCapturer.NoteUserReturn();
+        if (KeepScreenLinkOpen && DxgiDesktopCapturer.IsLinkWanted)
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(static _ => KeepScreenLink(), null);
+        }
     }
 
-    internal static void NotifyActivity()
+    /// <summary>A capture (hotkey, region overlay, screenshot task) started: like <see cref="NotifyActivity"/>, and its
+    /// pages count toward the set kept in memory for the next capture.</summary>
+    internal static void NotifyCaptureActivity()
+    {
+        Volatile.Write(ref _captureSinceRelease, 1);
+        NotifyActivityCore(forCapture: true);
+    }
+
+    /// <summary>Something other than a capture ran (an editor, the main window, a recording): its pages are not learned.</summary>
+    internal static void NotifyOtherActivity()
+    {
+        Volatile.Write(ref _otherSinceRelease, 1);
+        NotifyActivity();
+    }
+
+    internal static void NotifyActivity() => NotifyActivityCore(forCapture: false);
+
+    private static void NotifyActivityCore(bool forCapture)
     {
         CancellationTokenSource? previous;
         CancellationTokenSource? previousRetry;
@@ -194,7 +243,7 @@ internal static class IdleMemoryCoordinator
 
         // Run Wake() AFTER incrementing _ticket under Sync so a concurrent PagePrivateDataOut() either
         // sees the new ticket and prefetches its own ranges, or already published them for Wake() to prefetch.
-        Wake();
+        Wake(forCapture);
         CancelQuietly(previous);
         CancelQuietly(previousRetry);
         CancelQuietly(previousDrift);
@@ -384,6 +433,12 @@ internal static class IdleMemoryCoordinator
         CancelQuietly(previousRetry);
         CancelQuietly(previousDrift);
         Interlocked.Exchange(ref _pagedOut, null);
+        _hot = [];
+        _out = [];
+        Volatile.Write(ref _hotBytes, 0);
+        Volatile.Write(ref _hotBytesLogged, 0);
+        Volatile.Write(ref _captureSinceRelease, 0);
+        Volatile.Write(ref _otherSinceRelease, 1);
         Volatile.Write(ref _releaseCompletedCount, 0);
         Volatile.Write(ref _releaseSkippedCount, 0);
         Volatile.Write(ref _startupReleasePending, 0);
@@ -424,11 +479,23 @@ internal static class IdleMemoryCoordinator
     private static void OnWindowOpened(Window window)
     {
         if (ReferenceEquals(window, _activeJanitorWindow)) return;
+        // The overlay, scrolling capture and the task-completed toast are part of a capture; any other window (editor,
+        // settings, main window) is not, and its pages are not learned as the captures' own.
+        bool partOfCapture = IsPartOfCapture(window);
+        if (!partOfCapture)
+        {
+            Volatile.Write(ref _otherSinceRelease, 1);
+        }
+
         if (HoldsImage(window))
         {
-            NotifyActivity();
+            if (partOfCapture) NotifyCaptureActivity();
+            else NotifyActivity();
         }
     }
+
+    private static bool IsPartOfCapture(Window window) => window.GetType().Name is
+        "RegionCaptureWindow" or "ScrollingCaptureWindow" or "ScrollingCaptureRegionWindow" or "NotificationWindow";
 
     private static void OnWindowClosed(Window window)
     {
@@ -609,7 +676,8 @@ internal static class IdleMemoryCoordinator
             }
 
             // Unlock resident non-shareable private pages into Windows standby/compressed RAM while leaving
-            // R2R shared DLL mappings resident, so idle PrivateWS drops below 9 MB and Wake() prefetches in bulk.
+            // R2R shared DLL mappings and the pages captures use (the hot set) resident, so idle PrivateWS drops to the
+            // hot set plus a few MB and Wake() prefetches the rest in bulk.
             if (OperatingSystem.IsWindows() &&
                 !deferTidy &&
                 CanReleaseOnUi(ticket, token) &&
@@ -617,7 +685,10 @@ internal static class IdleMemoryCoordinator
                 !ShareX.Tools.MouseHighlighterManager.IsManuallyActive &&
                 !TryGetTidyWaitReason(out _, out _))
             {
-                var pagedRanges = PagePrivateDataOut();
+                // Learn only from a period with a capture and nothing else (never from start-up).
+                bool capture = Interlocked.Exchange(ref _captureSinceRelease, 0) != 0;
+                bool other = Interlocked.Exchange(ref _otherSinceRelease, 0) != 0;
+                var pagedRanges = PagePrivateDataOut(learn: capture && !other && !startupRelease);
                 bool stillQuiet;
                 lock (Sync)
                 {
@@ -1688,7 +1759,7 @@ internal static class IdleMemoryCoordinator
         Dispatcher.UIThread.VerifyAccess();
         MemoryRange[]? earlier = Volatile.Read(ref _pagedOut);
         if (earlier == null) return;
-        MemoryRange[] again = PagePrivateDataOut();
+        MemoryRange[] again = PagePrivateDataOut(learn: false);
         if (again.Length == 0) return;
         if (Interlocked.CompareExchange(ref _pagedOut, UnionRanges(earlier, again), earlier) != earlier)
         {
@@ -1728,7 +1799,57 @@ internal static class IdleMemoryCoordinator
             preferLocal: false);
     }
 
-    private static MemoryRange[] PagePrivateDataOut()
+    /// <summary>
+    /// Pages out every resident private page except the hot set, and returns what it paged out. With
+    /// <paramref name="learn"/> (the period since the last release had a capture and nothing else), pages that were paged
+    /// out before and are back now join the hot set first. UI thread only.
+    /// </summary>
+    private static MemoryRange[] PagePrivateDataOut(bool learn)
+    {
+        MemoryRange[] resident = FindResidentPrivateRuns();
+        MemoryRange[] cameBack = IntersectRanges(resident, _out);
+        long hotBefore = Volatile.Read(ref _hotBytes);
+        // Hot pages no longer in memory (Windows trimmed them, or the memory was freed) count as paged out, so they can
+        // be learned again when a capture uses them.
+        MemoryRange[] hotGone = SubtractRanges(_hot, resident);
+        MemoryRange[] hot = IntersectRanges(_hot, resident);
+        if (learn)
+        {
+            hot = UnionRanges(hot, cameBack);
+            if (TotalBytes(hot) > HotSetCapBytes)
+            {
+                // Start over from this capture's own pages.
+                hot = TotalBytes(cameBack) <= HotSetCapBytes ? cameBack : [];
+            }
+        }
+
+        _hot = hot;
+        Volatile.Write(ref _hotBytes, TotalBytes(hot));
+
+        MemoryRange[] cold = SubtractRanges(resident, hot);
+        foreach (MemoryRange range in cold)
+        {
+            VirtualUnlock(range.VirtualAddress, range.NumberOfBytes);
+        }
+
+        _out = UnionRanges(UnionRanges(SubtractRanges(_out, resident), cold), hotGone);
+
+        // One line when the kept set changes, or when a capture still had to read a lot back; quiet otherwise.
+        long hotNow = Volatile.Read(ref _hotBytes);
+        long cameBackBytes = TotalBytes(cameBack);
+        if (Math.Abs(hotNow - Volatile.Read(ref _hotBytesLogged)) >= 4 * 1048576 || (learn && cameBackBytes >= 4 * 1048576))
+        {
+            Volatile.Write(ref _hotBytesLogged, hotNow);
+            DebugHelper.WriteLine($"Idle memory: {hotNow / 1048576.0:0.0} MB kept in RAM for captures (was " +
+                $"{hotBefore / 1048576.0:0.0}), {TotalBytes(cold) / 1048576.0:0.0} MB paged out; {cameBackBytes / 1048576.0:0.0} MB " +
+                "paged out earlier was used again since the last release.");
+        }
+
+        return cold;
+    }
+
+    // Every resident, non-shareable, unlocked, small private page, as address-ordered runs.
+    private static MemoryRange[] FindResidentPrivateRuns()
     {
         const long pageSize = 4096;
         const ulong resident = 1;
@@ -1764,7 +1885,6 @@ internal static class IdleMemoryCoordinator
                         }
                         else if (!counted && runStart != 0)
                         {
-                            VirtualUnlock((IntPtr)runStart, (IntPtr)(page - runStart));
                             ranges.Add(new MemoryRange { VirtualAddress = (IntPtr)runStart, NumberOfBytes = (IntPtr)(page - runStart) });
                             runStart = 0;
                         }
@@ -1778,6 +1898,65 @@ internal static class IdleMemoryCoordinator
         }
 
         return ranges.ToArray();
+    }
+
+    private static long TotalBytes(MemoryRange[] ranges)
+    {
+        long total = 0;
+        foreach (MemoryRange range in ranges) total += (long)range.NumberOfBytes;
+        return total;
+    }
+
+    // Both inputs address-ordered and non-overlapping; so is the result.
+    private static MemoryRange[] IntersectRanges(MemoryRange[] a, MemoryRange[] b)
+    {
+        List<MemoryRange> result = [];
+        int j = 0;
+        foreach (MemoryRange range in a)
+        {
+            long start = (long)range.VirtualAddress;
+            long end = start + (long)range.NumberOfBytes;
+            while (j < b.Length && (long)b[j].VirtualAddress + (long)b[j].NumberOfBytes <= start) j++;
+            for (int k = j; k < b.Length && (long)b[k].VirtualAddress < end; k++)
+            {
+                long overlapStart = Math.Max(start, (long)b[k].VirtualAddress);
+                long overlapEnd = Math.Min(end, (long)b[k].VirtualAddress + (long)b[k].NumberOfBytes);
+                if (overlapEnd > overlapStart)
+                {
+                    result.Add(new MemoryRange { VirtualAddress = (IntPtr)overlapStart, NumberOfBytes = (IntPtr)(overlapEnd - overlapStart) });
+                }
+            }
+        }
+        return result.ToArray();
+    }
+
+    // The parts of a not covered by b. Both inputs address-ordered and non-overlapping; so is the result.
+    private static MemoryRange[] SubtractRanges(MemoryRange[] a, MemoryRange[] b)
+    {
+        List<MemoryRange> result = [];
+        int j = 0;
+        foreach (MemoryRange range in a)
+        {
+            long start = (long)range.VirtualAddress;
+            long end = start + (long)range.NumberOfBytes;
+            while (j < b.Length && (long)b[j].VirtualAddress + (long)b[j].NumberOfBytes <= start) j++;
+            long cursor = start;
+            for (int k = j; k < b.Length && (long)b[k].VirtualAddress < end; k++)
+            {
+                long cutStart = (long)b[k].VirtualAddress;
+                long cutEnd = cutStart + (long)b[k].NumberOfBytes;
+                if (cutStart > cursor)
+                {
+                    result.Add(new MemoryRange { VirtualAddress = (IntPtr)cursor, NumberOfBytes = (IntPtr)(cutStart - cursor) });
+                }
+                cursor = Math.Max(cursor, cutEnd);
+            }
+            if (cursor < end)
+            {
+                result.Add(new MemoryRange { VirtualAddress = (IntPtr)cursor, NumberOfBytes = (IntPtr)(end - cursor) });
+            }
+        }
+        return result.ToArray();
     }
 
     [StructLayout(LayoutKind.Sequential)]

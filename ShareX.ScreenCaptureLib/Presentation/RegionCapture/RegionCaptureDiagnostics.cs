@@ -40,6 +40,7 @@ internal static class RegionCaptureDiagnostics
 {
     private static Action<RegionCaptureSessionDiagnostics>? _activeSink;
     private static long _pendingHotkeyTimestamp;
+    private static ResourceMark? _pendingHotkeyMark;
 
     public static Action<RegionCaptureSessionDiagnostics>? ActiveSink
     {
@@ -52,18 +53,121 @@ internal static class RegionCaptureDiagnostics
         Interlocked.CompareExchange(ref _activeSink, sink, null);
 
     /// <summary>A capture hotkey was pressed: a capture starting within 2 s counts its time from this moment.</summary>
-    public static void NoteHotkey() => Volatile.Write(ref _pendingHotkeyTimestamp, Stopwatch.GetTimestamp());
+    public static void NoteHotkey()
+    {
+        // Taken before the timestamp, so the counters cover all of the hotkey's time.
+        Volatile.Write(ref _pendingHotkeyMark, Volatile.Read(ref _activeSink) != null ? ResourceMark.Take() : null);
+        Volatile.Write(ref _pendingHotkeyTimestamp, Stopwatch.GetTimestamp());
+    }
 
     public static RegionCaptureSessionDiagnostics? StartIfEnabled(long requestStartTimestamp = 0)
     {
         long hotkey = Interlocked.Exchange(ref _pendingHotkeyTimestamp, 0);
+        ResourceMark? hotkeyMark = Interlocked.Exchange(ref _pendingHotkeyMark, null);
         Action<RegionCaptureSessionDiagnostics>? sink = Volatile.Read(ref _activeSink);
         if (sink == null) return null;
 
         long start = requestStartTimestamp != 0 ? requestStartTimestamp : Stopwatch.GetTimestamp();
         if (hotkey > start || start - hotkey > 2 * Stopwatch.Frequency) hotkey = 0;
-        return new RegionCaptureSessionDiagnostics(start, sink) { HotkeyTimestamp = hotkey };
+        return new RegionCaptureSessionDiagnostics(start, sink)
+        {
+            HotkeyTimestamp = hotkey,
+            StartMark = hotkey != 0 && hotkeyMark != null ? hotkeyMark : ResourceMark.Take()
+        };
     }
+}
+
+/// <summary>
+/// Process page faults and CPU time, and pages the whole system read from disk, at one moment. Two marks tell whether a
+/// slow capture waited on the disk (pages paged out while idle read back), worked the CPU, or waited on something else
+/// (the GPU, the compositor, a lock). The disk count is system-wide: other programs' reads in the same moment count too.
+/// </summary>
+internal sealed class ResourceMark
+{
+    private const int SystemPerformanceInformation = 2;
+    private const int PageReadCountOffset = 0x50;   // SYSTEM_PERFORMANCE_INFORMATION.PageReadCount
+    private const int PageReadIoCountOffset = 0x54; // SYSTEM_PERFORMANCE_INFORMATION.PageReadIoCount
+    private const int PerformanceInfoBytes = 1024;  // larger than the structure on every Windows 10/11 build
+
+    public uint PageFaults { get; private init; }
+    public uint SystemPagesRead { get; private init; }
+    public uint SystemPageReads { get; private init; }
+    public long CpuTicks { get; private init; }
+    public bool HasDiskCounts { get; private init; }
+
+    public static ResourceMark? Take()
+    {
+        if (!OperatingSystem.IsWindows()) return null;
+        try
+        {
+            IntPtr process = GetCurrentProcess();
+            ProcessMemoryCounters counters = new() { cb = (uint)System.Runtime.InteropServices.Marshal.SizeOf<ProcessMemoryCounters>() };
+            uint faults = GetProcessMemoryInfo(process, ref counters, counters.cb) ? counters.PageFaultCount : 0;
+            long cpu = GetProcessTimes(process, out _, out _, out long kernel, out long user) ? kernel + user : 0;
+
+            uint pagesRead = 0, pageReads = 0;
+            bool disk = false;
+            unsafe
+            {
+                byte* info = stackalloc byte[PerformanceInfoBytes];
+                if (NtQuerySystemInformation(SystemPerformanceInformation, info, PerformanceInfoBytes, out _) >= 0)
+                {
+                    pagesRead = *(uint*)(info + PageReadCountOffset);
+                    pageReads = *(uint*)(info + PageReadIoCountOffset);
+                    disk = true;
+                }
+            }
+
+            return new ResourceMark
+            {
+                PageFaults = faults,
+                SystemPagesRead = pagesRead,
+                SystemPageReads = pageReads,
+                CpuTicks = cpu,
+                HasDiskCounts = disk
+            };
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>"; 1234 page faults, 56 pages read from disk in 7 reads (system-wide), CPU 12.3 ms", or "" without marks.</summary>
+    public static string Describe(ResourceMark? start, ResourceMark? end)
+    {
+        if (start == null || end == null) return "";
+        string disk = start.HasDiskCounts && end.HasDiskCounts
+            ? $", {unchecked(end.SystemPagesRead - start.SystemPagesRead)} pages read from disk in " +
+              $"{unchecked(end.SystemPageReads - start.SystemPageReads)} reads (whole PC)"
+            : "";
+        double cpuMs = (end.CpuTicks - start.CpuTicks) / 10_000.0;
+        return $"; {unchecked(end.PageFaults - start.PageFaults)} page faults{disk}, CPU " +
+            cpuMs.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) + " ms";
+    }
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct ProcessMemoryCounters
+    {
+        public uint cb;
+        public uint PageFaultCount;
+        public UIntPtr PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage,
+            QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage, PagefileUsage, PeakPagefileUsage;
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "K32GetProcessMemoryInfo")]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    private static extern bool GetProcessMemoryInfo(IntPtr process, ref ProcessMemoryCounters counters, uint size);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    private static extern bool GetProcessTimes(IntPtr process, out long creation, out long exit, out long kernel, out long user);
+
+    [System.Runtime.InteropServices.DllImport("ntdll.dll")]
+    private static extern unsafe int NtQuerySystemInformation(int informationClass, byte* information, int length, out int returnLength);
 }
 
 internal sealed class RegionCaptureSessionDiagnostics(long requestStartTimestamp, Action<RegionCaptureSessionDiagnostics> sink)
@@ -74,6 +178,9 @@ internal sealed class RegionCaptureSessionDiagnostics(long requestStartTimestamp
     public long RequestStartTimestamp { get; } = requestStartTimestamp;
     /// <summary>When the hotkey that started this capture was handled, or 0 (not started by a hotkey).</summary>
     public long HotkeyTimestamp { get; init; }
+    /// <summary>Faults, disk reads and CPU at the line's starting point, and at its first frame (or when it closed).</summary>
+    public ResourceMark? StartMark { get; init; }
+    public ResourceMark? EndMark { get; private set; }
     public long AcquisitionStartTimestamp { get; private set; }
     public long AcquisitionEndTimestamp { get; private set; }
     public string AcquisitionBackend { get; private set; } = "None";
@@ -190,6 +297,7 @@ internal sealed class RegionCaptureSessionDiagnostics(long requestStartTimestamp
     {
         if (Interlocked.Exchange(ref _published, 1) == 0)
         {
+            EndMark = StartMark != null ? ResourceMark.Take() : null;
             _sink(this);
         }
     }
@@ -210,12 +318,19 @@ internal sealed class RegionCaptureSessionDiagnostics(long requestStartTimestamp
         long origin = HotkeyTimestamp != 0 ? HotkeyTimestamp : RequestStartTimestamp;
         string from = HotkeyTimestamp != 0 ? "the hotkey" : "the request";
         string window = WindowReused ? "reused window" : "new window";
+        // Inside "window", how long the UI thread took to pick the capture up; inside "first frame", the overlay's own
+        // drawing (the rest is the compositor and the GPU).
+        string uiWait = DispatchPostedTimestamp != 0 && UiThreadStartTimestamp != 0
+            ? $" (UI thread free after {Ms(DispatchPostedTimestamp, UiThreadStartTimestamp)})" : "";
+        string draw = FirstRenderStartTimestamp != 0 && FirstRenderEndTimestamp != 0
+            ? $" (drawing {Ms(FirstRenderStartTimestamp, FirstRenderEndTimestamp)})" : "";
         string phases = $"start {Ms(origin, AcquisitionStartTimestamp)}, screen read {Ms(AcquisitionStartTimestamp, AcquisitionEndTimestamp)} " +
-            $"{AcquisitionBackend}, window {Ms(AcquisitionEndTimestamp, ShowReturnTimestamp)}, " +
-            $"first frame {Ms(ShowReturnTimestamp, CompositorRenderedTimestamp)}";
+            $"{AcquisitionBackend}, window {Ms(AcquisitionEndTimestamp, ShowReturnTimestamp)}{uiWait}, " +
+            $"first frame {Ms(ShowReturnTimestamp, CompositorRenderedTimestamp)}{draw}";
+        string resources = ResourceMark.Describe(StartMark, EndMark);
         return CompositorRenderedTimestamp != 0
-            ? $"Region capture timing: first frame {Ms(origin, CompositorRenderedTimestamp)} ms after {from} ({phases}), {window}."
-            : $"Region capture timing: closed before its first frame ({phases}), {window}.";
+            ? $"Region capture timing: first frame {Ms(origin, CompositorRenderedTimestamp)} ms after {from} ({phases}), {window}{resources}."
+            : $"Region capture timing: closed before its first frame ({phases}), {window}{resources}.";
     }
 
     private static string Ms(long startTicks, long endTicks) => startTicks == 0 || endTicks == 0

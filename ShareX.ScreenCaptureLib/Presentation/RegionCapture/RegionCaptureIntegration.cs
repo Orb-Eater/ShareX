@@ -570,10 +570,12 @@ public static class RegionCaptureIntegration
         long acquireStart = System.Diagnostics.Stopwatch.GetTimestamp();
         DxgiGpuDesktopSnapshot? gpuSnapshot = null;
         string dxgiRefusal = "HDR color correction is on";
+        string dxgiDetail = "";
         if (!screenshot.HDRScreenshotColorCorrection && OperatingSystem.IsWindows())
         {
             gpuSnapshot = DxgiDesktopCapturer.TryCaptureGpuSnapshot(bounds, out bool cancelRequest);
             dxgiRefusal = DxgiDesktopCapturer.LastRefusal;
+            dxgiDetail = DxgiDesktopCapturer.LastReadDetail;
             if (cancelRequest)
             {
                 return null;
@@ -581,10 +583,12 @@ public static class RegionCaptureIntegration
         }
 
         double dxgiMs = System.Diagnostics.Stopwatch.GetElapsedTime(acquireStart).TotalMilliseconds;
+        // Where a slow screen read went (waiting for the keeper, links or devices made again, a first picture), if anywhere.
+        string readDetail = string.IsNullOrEmpty(dxgiDetail) ? "" : $" ({dxgiDetail})";
         if (gpuSnapshot != null)
         {
             diagnostics?.RecordAcquisitionEnd("DXGI-GPU-DualTexture");
-            DebugHelper.WriteLine($"Region capture screen read: DXGI, {dxgiMs:0.0} ms.");
+            DebugHelper.WriteLine($"Region capture screen read: DXGI, {dxgiMs:0.0} ms{readDetail}.");
             SKBitmap? cursor = null;
             Point position = Point.Empty;
 
@@ -628,7 +632,8 @@ public static class RegionCaptureIntegration
         diagnostics?.RecordAcquisitionEnd(screenshot.HDRScreenshotColorCorrection ? "GDI-HDR" : "GDI-CPU");
         // One line per fallback, so real use shows how often and why the slow path runs.
         DebugHelper.WriteLine($"Region capture screen read: GDI, {System.Diagnostics.Stopwatch.GetElapsedTime(gdiStart).TotalMilliseconds:0.0} ms " +
-            $"after DXGI gave nothing in {dxgiMs:0.0} ms ({(string.IsNullOrEmpty(dxgiRefusal) ? "no reason recorded" : dxgiRefusal)}).");
+            $"after DXGI gave nothing in {dxgiMs:0.0} ms ({(string.IsNullOrEmpty(dxgiRefusal) ? "no reason recorded" : dxgiRefusal)})" +
+            $"{(string.IsNullOrEmpty(dxgiDetail) ? "" : "; " + dxgiDetail)}.");
         if (pixels == null) return null;
 
         SKBitmap? gdiCursor = null;

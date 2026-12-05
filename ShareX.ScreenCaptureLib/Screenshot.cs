@@ -142,6 +142,7 @@ namespace ShareX.ScreenCaptureLib
                 bitmap = allowDxgi && OperatingSystem.IsWindows()
                     ? DxgiDesktopCapturer.TryCaptureToBitmap(rect, out cancelRequest) : null;
                 if (cancelRequest) return null;
+                string dxgiDetail = allowDxgi && OperatingSystem.IsWindows() ? DxgiDesktopCapturer.LastReadDetail : "";
                 if (bitmap == null)
                 {
                     double dxgiMs = System.Diagnostics.Stopwatch.GetElapsedTime(dxgiStart).TotalMilliseconds;
@@ -152,10 +153,19 @@ namespace ShareX.ScreenCaptureLib
                         // One line per fallback, so real use shows how often and why the slow path runs.
                         string refusal = DxgiDesktopCapturer.LastRefusal;
                         DebugHelper.WriteLine($"Screen capture read: GDI, {System.Diagnostics.Stopwatch.GetElapsedTime(gdiStart).TotalMilliseconds:0.0} ms " +
-                            $"after DXGI gave nothing in {dxgiMs:0.0} ms ({(string.IsNullOrEmpty(refusal) ? "no reason recorded" : refusal)}).");
+                            $"after DXGI gave nothing in {dxgiMs:0.0} ms ({(string.IsNullOrEmpty(refusal) ? "no reason recorded" : refusal)})" +
+                            $"{(string.IsNullOrEmpty(dxgiDetail) ? "" : "; " + dxgiDetail)}.");
                     }
 
                     return gdiBitmap;
+                }
+
+                // A DXGI read is logged only when it was slow or had to wait for or rebuild something.
+                double readMs = System.Diagnostics.Stopwatch.GetElapsedTime(dxgiStart).TotalMilliseconds;
+                if (readMs >= 20 || !string.IsNullOrEmpty(dxgiDetail))
+                {
+                    DebugHelper.WriteLine($"Screen capture read: DXGI, {readMs:0.0} ms" +
+                        $"{(string.IsNullOrEmpty(dxgiDetail) ? "" : " (" + dxgiDetail + ")")}.");
                 }
             }
 
