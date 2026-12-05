@@ -42,25 +42,37 @@ namespace ShareX;
 
 /// <summary>
 /// Diagnostics only (2026-12-05: a session grew to 157 GB of committed memory and a full graphics card, and the log did
-/// not show what was running). Once a minute it reads this process's committed memory; each time it has grown by
-/// <see cref="StepBytes"/> since the last line (or since the lowest point after it), it writes one log line: the
-/// memory, the largest blocks of committed memory grouped by size (a picture-sized block that keeps coming back points
-/// at its maker), what the screen-link keeper did since the last line, this process's graphics memory, and the open
-/// ShareX windows. Changes nothing; quiet while memory stays normal.
+/// not show what was running). Once a minute it reads this process's committed memory; each time it is
+/// <see cref="StepBytes"/> above the last line (or above the lowest reading since then), it writes one log line from
+/// the timer thread: the memory, the allocation sizes holding the most committed memory (a picture-sized block that
+/// keeps coming back points at its maker), this process's graphics memory, what the screen-link keeper did (with the
+/// period its counts cover), and the open ShareX windows (from the UI thread, waited for at most a second). Changes
+/// nothing; quiet while memory stays normal; nothing starts or is written once <see cref="Stop"/> ran.
 /// </summary>
 internal static class MemoryGrowthLog
 {
     private const int CheckIntervalMs = 60_000;
-    internal static long StepBytes { get; set; } = 1024L * 1024 * 1024;
+    private const long StepBytes = 1024L * 1024 * 1024;
+    // How long a line waits for the UI thread's window list before it is written without it.
+    private const int WindowListWaitMs = 1_000;
+    // How long Stop waits for a check that is already running; the check sees the stop at its next step and ends.
+    private const int StopWaitMs = 2_000;
 
     private static Timer? _timer;
-    private static long _baseline;
-    private static long _baselineTicks;
+    private static int _stopped;
+    private static readonly CancellationTokenSource StopSource = new();
     private static int _checking;
+    // The reading growth is measured from: the last line, or the lowest reading since then. Only the timer callback
+    // (one at a time, _checking) and Start (before the timer runs) write them.
+    private static long _baseline;
+    private static DateTime _baselineTime;
 
     internal static void Start()
     {
-        if (!OperatingSystem.IsWindows()) return;
+        // Not after Stop: ShareX can start closing while start-up still awaits (Program.StartApplicationAsync).
+        if (!OperatingSystem.IsWindows() || Volatile.Read(ref _stopped) != 0 || ApplicationLifecycle.IsClosing) return;
+
+        SetBaseline(GetCommittedBytes());
         Timer timer = new(static _ => Check(), null, Timeout.Infinite, Timeout.Infinite);
         if (Interlocked.CompareExchange(ref _timer, timer, null) != null)
         {
@@ -68,41 +80,89 @@ internal static class MemoryGrowthLog
             return;
         }
 
-        timer.Change(CheckIntervalMs, CheckIntervalMs);
+        // Stop ran between the check above and here: it found no timer, so this one goes now.
+        if (Volatile.Read(ref _stopped) != 0)
+        {
+            Interlocked.Exchange(ref _timer, null)?.Dispose();
+            return;
+        }
+
+        try
+        {
+            timer.Change(CheckIntervalMs, CheckIntervalMs);
+        }
+        catch (ObjectDisposedException)
+        {
+            // Stop took and freed it meanwhile.
+        }
     }
 
-    internal static void Stop() => Interlocked.Exchange(ref _timer, null)?.Dispose();
+    internal static void Stop()
+    {
+        if (Interlocked.Exchange(ref _stopped, 1) != 0) return;
+        StopSource.Cancel();
+        Timer? timer = Interlocked.Exchange(ref _timer, null);
+        if (timer == null) return;
+
+        // Waits, at most StopWaitMs, for a check already running (it ends at its next step without writing). The event is
+        // not disposed after a timeout: the timer may still signal it.
+        ManualResetEvent finished = new(false);
+        try
+        {
+            if (timer.Dispose(finished) && finished.WaitOne(StopWaitMs))
+            {
+                finished.Dispose();
+            }
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    private static void SetBaseline(long committed)
+    {
+        if (committed <= 0) return;
+        Volatile.Write(ref _baseline, committed);
+        _baselineTime = DateTime.Now;
+    }
 
     private static void Check()
     {
-        if (Interlocked.Exchange(ref _checking, 1) != 0) return;
+        if (Volatile.Read(ref _stopped) != 0 || Interlocked.Exchange(ref _checking, 1) != 0) return;
         try
         {
+            CancellationToken stop = StopSource.Token;
             long committed = GetCommittedBytes();
             if (committed <= 0) return;
 
             long baseline = Volatile.Read(ref _baseline);
             if (baseline == 0 || committed < baseline)
             {
-                // The first reading, or memory went down: measure growth from here.
-                Volatile.Write(ref _baseline, committed);
-                Volatile.Write(ref _baselineTicks, Environment.TickCount64);
+                // No reading yet, or memory went down: measure growth from here.
+                SetBaseline(committed);
                 return;
             }
 
             if (committed - baseline < StepBytes) return;
 
-            double minutes = (Environment.TickCount64 - Volatile.Read(ref _baselineTicks)) / 60000.0;
-            Volatile.Write(ref _baseline, committed);
-            Volatile.Write(ref _baselineTicks, Environment.TickCount64);
+            DateTime from = _baselineTime;
+            SetBaseline(committed);
+            string blocks = DescribeLargestBlocks();
+            stop.ThrowIfCancellationRequested();
+            string gpu = DescribeGpuMemory();
+            stop.ThrowIfCancellationRequested();
+            string keeper = DxgiDesktopCapturer.DescribeKeeperActivity();
+            string windows = ReadWindowList(stop);
+            stop.ThrowIfCancellationRequested();
 
-            string line = $"Memory growth: {committed / 1048576:N0} MB committed, up {(committed - baseline) / 1048576:N0} MB in " +
-                $"{minutes:0.0} min. Largest committed blocks by size: {DescribeLargestBlocks()}. Graphics memory of ShareX: " +
-                $"{DescribeGpuMemory()}. Screen link: {DxgiDesktopCapturer.DescribeKeeperActivity()}.";
-
-            // The window list belongs to the UI thread; a busy UI thread only delays the line.
-            Dispatcher.UIThread.Post(() => DebugHelper.WriteLine(line + " Open windows: " + DescribeWindows() + "."),
-                DispatcherPriority.Background);
+            DebugHelper.WriteLine($"Memory growth: {committed / 1048576:N0} MB committed, up {(committed - baseline) / 1048576:N0} MB " +
+                $"from {baseline / 1048576:N0} MB at {from:HH:mm:ss} ({(DateTime.Now - from).TotalMinutes:0.0} min ago; the last line " +
+                $"or the lowest reading since). Allocation sizes holding the most committed private memory (size x count): {blocks}. " +
+                $"Graphics memory of ShareX: {gpu}. Screen link {keeper}. Open windows: {windows}.");
+        }
+        catch (OperationCanceledException)
+        {
+            // Stopped (ShareX is closing): no line.
         }
         catch (Exception ex)
         {
@@ -114,17 +174,44 @@ internal static class MemoryGrowthLog
         }
     }
 
-    private static string DescribeWindows()
+    // The window list belongs to the UI thread. Asked for there and waited for at most WindowListWaitMs, so a hung or busy
+    // UI thread (perhaps the very state the line is about) cannot hold the line back; a stop ends the wait at once.
+    private static string ReadWindowList(CancellationToken stop)
     {
-        if (Application.Current?.ApplicationLifetime is not IClassicDesktopStyleApplicationLifetime desktop) return "unknown";
-        IEnumerable<string> shown = desktop.Windows.Where(static w => w.IsVisible).Select(static w => w.GetType().Name);
-        IEnumerable<string> hidden = desktop.Windows.Where(static w => !w.IsVisible).Select(static w => w.GetType().Name);
-        return $"shown [{string.Join(", ", shown)}], hidden [{string.Join(", ", hidden)}]";
+        try
+        {
+            System.Threading.Tasks.Task<string> list = Dispatcher.UIThread.InvokeAsync(DescribeWindows, DispatcherPriority.Normal).GetTask();
+            return list.Wait(WindowListWaitMs, stop) ? list.Result : $"not read (the UI thread did not answer within {WindowListWaitMs} ms)";
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return "not read (" + ex.GetType().Name + ")";
+        }
     }
 
-    // This process's graphics memory per hardware adapter as Windows counts it for the process (resident in graphics
-    // memory, and in system memory). Unlike Task Manager's "Dedicated GPU memory", it does not count a shared texture
-    // again each time it is opened.
+    // Runs on the UI thread, possibly after the line was written without it. Never throws.
+    private static string DescribeWindows()
+    {
+        try
+        {
+            if (Volatile.Read(ref _stopped) != 0) return "not read (stopping)";
+            if (Application.Current?.ApplicationLifetime is not IClassicDesktopStyleApplicationLifetime desktop) return "unknown";
+            IEnumerable<string> shown = desktop.Windows.Where(static w => w.IsVisible).Select(static w => w.GetType().Name);
+            IEnumerable<string> hidden = desktop.Windows.Where(static w => !w.IsVisible).Select(static w => w.GetType().Name);
+            return $"shown [{string.Join(", ", shown)}], hidden [{string.Join(", ", hidden)}]";
+        }
+        catch (Exception ex)
+        {
+            return "not read (" + ex.GetType().Name + ")";
+        }
+    }
+
+    // This process's graphics memory per hardware adapter as Windows counts it against the process's budget
+    // (QueryVideoMemoryInfo): "local" is the card's own memory on a separate card, and shared RAM on a built-in one.
     private static string DescribeGpuMemory()
     {
         try
@@ -141,8 +228,8 @@ internal static class MemoryGrowthLog
                     if (adapter3 == null) continue;
                     QueryVideoMemoryInfo local = adapter3.QueryVideoMemoryInfo(0, MemorySegmentGroup.Local);
                     QueryVideoMemoryInfo nonLocal = adapter3.QueryVideoMemoryInfo(0, MemorySegmentGroup.NonLocal);
-                    parts.Add($"{description.Description}: {local.CurrentUsage / 1048576:N0} MB in graphics memory, " +
-                        $"{nonLocal.CurrentUsage / 1048576:N0} MB in system memory");
+                    parts.Add($"{description.Description}: {local.CurrentUsage / 1048576:N0} MB local, " +
+                        $"{nonLocal.CurrentUsage / 1048576:N0} MB non-local (system memory)");
                 }
             }
 
