@@ -1932,10 +1932,10 @@ internal static class IdleMemoryCoordinator
         }
 
         MemoryRange[] overflow = usedByCapture != null ? UnionRanges(refused, movedOut) : _overflow;
-        // What the next capture reads back: the kept pages moved out (a capture may still need them) and the refused
-        // pages the set could take next time, which is at most the cap; a job's refused pages beyond that stay out.
+        // What the next capture reads back, at most the cap in total: first the kept pages moved out (a capture may
+        // still need them), then refused pages in the room left; a job's refused pages beyond that stay out.
         MemoryRange[] overflowToRead = usedByCapture != null
-            ? UnionRanges(TakeUpToBytes(refused, HotSetCapBytes), movedOut)
+            ? UnionRanges(movedOut, TakeUpToBytes(refused, Math.Max(0, HotSetCapBytes - TotalBytes(movedOut))))
             : _overflowToRead;
 
         _hot = hot;
