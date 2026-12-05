@@ -32,6 +32,7 @@ using Avalonia.OpenGL;
 using Avalonia.OpenGL.Egl;
 using Avalonia.Platform;
 using Avalonia.Skia;
+using Avalonia.Threading;
 using ShareX.HelpersLib;
 using ShareX.ImageEditor.Presentation.Controls;
 using SkiaSharp;
@@ -60,6 +61,18 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
     private const int EGL_BIND_TO_TEXTURE_RGBA = 0x303A;
     private const string RequiredD3DTextureClientBufferExtension = "EGL_ANGLE_d3d_texture_client_buffer";
 
+    // Teardown off the render thread never waits on the GPU without a deadline: an unbounded glFinish() there once
+    // hung while holding the EGL lock, so the render thread and then the UI thread waited behind it forever.
+    private const int GpuFenceTimeoutMs = 500;
+    private const int TeardownWaitTimeoutMs = 1000;
+
+    // OpenGL ES 3.0 sync objects (core in ES 3.0, which Avalonia's ANGLE contexts use).
+    private const uint GL_SYNC_GPU_COMMANDS_COMPLETE = 0x9117;
+    private const uint GL_SYNC_FLUSH_COMMANDS_BIT = 0x00000001;
+    private const uint GL_ALREADY_SIGNALED = 0x911A;
+    private const uint GL_TIMEOUT_EXPIRED = 0x911B;
+    private const uint GL_CONDITION_SATISFIED = 0x911C;
+
     // Scoped strictly to each live Avalonia EglDisplay object lifetime so recreated displays never inherit stale symbols/configs.
     private static readonly ConditionalWeakTable<EglDisplay, DisplayInteropCache> DisplayCaches = new();
 
@@ -70,6 +83,7 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
     private static int _contextReplacementReimportCount;
     private static int _renderThreadRetirementCount;
     private static int _lostContextAbandonmentCount;
+    private static int _offUiThreadTeardownCount;
 
     internal static int ActiveBindingCount => Volatile.Read(ref _activeBindingCount);
     internal static int GpuImportSuccessCount => Volatile.Read(ref _gpuImportSuccessCount);
@@ -79,6 +93,9 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
     internal static int RenderThreadRetirementCount => Volatile.Read(ref _renderThreadRetirementCount);
     internal static int LostContextAbandonmentCount => Volatile.Read(ref _lostContextAbandonmentCount);
 
+    /// <summary>Owner-context teardowns that ran off the UI thread because the UI thread could not take them.</summary>
+    internal static int OffUiThreadTeardownCount => Volatile.Read(ref _offUiThreadTeardownCount);
+
     internal static void ResetDiagnosticsCounters()
     {
         Volatile.Write(ref _gpuImportSuccessCount, 0);
@@ -87,6 +104,7 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         Volatile.Write(ref _contextReplacementReimportCount, 0);
         Volatile.Write(ref _renderThreadRetirementCount, 0);
         Volatile.Write(ref _lostContextAbandonmentCount, 0);
+        Volatile.Write(ref _offUiThreadTeardownCount, 0);
     }
 
     private readonly object _sync = new();
@@ -100,6 +118,7 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
     private List<DxgiPreviewResource>? _replacementPreviewResources;
     private List<DxgiPreviewResource>? _pendingReplacementResources;
     private List<Task>? _pendingCrossContextTeardowns;
+    private List<OwnerContextTeardown>? _ownerContextTeardowns;
     private bool _reimportInFlight;
     private bool _reimportFailed;
     private GRContext? _boundGrContext;
@@ -250,9 +269,81 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         DisplayInteropCache? DisplayCache,
         List<DxgiPreviewResource>? ReplacementResources);
 
-    private readonly record struct DeferredCrossContextTeardown(
-        DetachedBindings Bindings,
-        TaskCompletionSource Completion);
+    /// <summary>
+    /// One teardown of detached bindings on their owner context. It runs exactly once, on whichever thread claims it
+    /// first: the UI thread it was posted to, or a UI-thread <see cref="Dispose"/> that finds it still queued (so the
+    /// UI thread never waits for work queued to itself).
+    /// </summary>
+    private sealed class OwnerContextTeardown(DetachedBindings bindings, Action? onDone = null)
+    {
+        private readonly TaskCompletionSource _done = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _claimed;
+        private volatile bool _gpuWorkFinished;
+
+        public Task Completion => _done.Task;
+
+        /// <summary>True once ANGLE has provably finished all GPU work on the bindings (their textures may be pooled).</summary>
+        public bool GpuWorkFinished => _gpuWorkFinished;
+
+        public void TryRun()
+        {
+            if (Interlocked.Exchange(ref _claimed, 1) != 0) return;
+
+            try
+            {
+                if (!IsUiThread())
+                {
+                    Interlocked.Increment(ref _offUiThreadTeardownCount);
+                }
+
+                _gpuWorkFinished = TeardownBindingsOnOwnerOrLostContext(bindings.Bindings, bindings.OwnerGrContext,
+                    bindings.OwnerDisplay, bindings.OwnerContext, bindings.DisplayCache, bindings.ReplacementResources);
+            }
+            catch (Exception ex)
+            {
+                DebugHelper.WriteException(ex, "ANGLE owner-context teardown failed.");
+            }
+            finally
+            {
+                try { onDone?.Invoke(); } catch { }
+                _done.TrySetResult();
+            }
+        }
+    }
+
+    private static bool IsUiThread()
+    {
+        try
+        {
+            return Dispatcher.UIThread.CheckAccess();
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    // ANGLE teardown makes the owner context current, which takes its EGL lock. The render thread must not do that
+    // mid-frame, and a ThreadPool thread doing it is what hung before, so it runs on the UI thread, like a parked
+    // window's teardown. Only if the UI thread cannot be reached does it run on the ThreadPool, still with bounded
+    // GPU waits.
+    private static void StartOnUiThread(OwnerContextTeardown teardown)
+    {
+        if (IsUiThread())
+        {
+            teardown.TryRun();
+            return;
+        }
+
+        try
+        {
+            Dispatcher.UIThread.Post(teardown.TryRun, DispatcherPriority.Send);
+        }
+        catch
+        {
+            _ = Task.Run(teardown.TryRun);
+        }
+    }
 
     private DetachedBindings? DetachActiveBindingsLocked()
     {
@@ -289,7 +380,8 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
 
     public void Dispose()
     {
-        DetachedBindings? detached;
+        OwnerContextTeardown? ownTeardown = null;
+        OwnerContextTeardown[]? teardowns;
         List<DxgiPreviewResource>? pendingReplacements;
         Task[]? pendingTeardowns;
         SKImage? fallbackImage;
@@ -303,7 +395,15 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         {
             _retiring = true;
             _retired = true;
-            detached = DetachActiveBindingsLocked();
+            if (DetachActiveBindingsLocked() is { } active)
+            {
+                ownTeardown = new OwnerContextTeardown(active);
+                (_ownerContextTeardowns ??= []).Add(ownTeardown);
+            }
+
+            // A teardown another caller (or a context replacement) already started counts too: this call must not
+            // return, and let the caller pool the snapshot's textures, while that teardown still runs.
+            teardowns = _ownerContextTeardowns?.ToArray();
             pendingReplacements = _pendingReplacementResources;
             _pendingReplacementResources = null;
             pendingTeardowns = _pendingCrossContextTeardowns is { Count: > 0 }
@@ -318,22 +418,48 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         }
 
         DisposePreviewResources(pendingReplacements);
-        if (detached is { } active)
+        if (ownTeardown != null)
         {
-            TeardownBindingsOnOwnerOrLostContext(active.Bindings, active.OwnerGrContext, active.OwnerDisplay,
-                active.OwnerContext, active.DisplayCache, active.ReplacementResources);
+            StartOnUiThread(ownTeardown);
+        }
+
+        List<Task> waits = [];
+        if (teardowns != null)
+        {
+            bool onUiThread = IsUiThread();
+            foreach (OwnerContextTeardown teardown in teardowns)
+            {
+                if (onUiThread) teardown.TryRun();
+                waits.Add(teardown.Completion);
+            }
+        }
+
+        if (pendingTeardowns != null)
+        {
+            waits.AddRange(pendingTeardowns);
         }
 
         bool teardownsFinished = true;
-        if (pendingTeardowns != null)
+        if (waits.Count > 0)
         {
-            try { teardownsFinished = Task.WhenAll(pendingTeardowns).Wait(1000); } catch { teardownsFinished = false; }
+            try { teardownsFinished = Task.WhenAll(waits).Wait(TeardownWaitTimeoutMs); } catch { teardownsFinished = false; }
+        }
+
+        bool gpuWorkFinished = true;
+        if (teardowns != null)
+        {
+            foreach (OwnerContextTeardown teardown in teardowns)
+            {
+                gpuWorkFinished &= teardown.Completion.IsCompleted && teardown.GpuWorkFinished;
+            }
         }
 
         // The snapshot's texture pairs go back to a pool and the next capture writes into them, so they must not while
         // ANGLE may still hold them open: after bindings were abandoned (a lost or unusable context, counted globally,
-        // so any abandonment during this source's life counts) or a cross-context teardown did not finish in time.
-        if (!teardownsFinished || Volatile.Read(ref _lostContextAbandonmentCount) != _abandonmentsAtStart)
+        // so any abandonment during this source's life counts), a teardown did not finish in time, or ANGLE's GPU work
+        // on them was not seen to finish.
+        if (!teardownsFinished || !gpuWorkFinished ||
+            Volatile.Read(ref _lostContextAbandonmentCount) != _abandonmentsAtStart)
         {
             _snapshot.ForbidTexturePooling();
         }
@@ -355,7 +481,7 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
             return;
         }
 
-        DeferredCrossContextTeardown? deferredCrossContextTeardown = null;
+        OwnerContextTeardown? deferredCrossContextTeardown = null;
 
         try
         {
@@ -435,47 +561,10 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         }
         finally
         {
-            if (deferredCrossContextTeardown is { } crossContext)
+            if (deferredCrossContextTeardown != null)
             {
-                ScheduleDeferredCrossContextTeardown(crossContext);
+                StartOnUiThread(deferredCrossContextTeardown);
             }
-        }
-    }
-
-    private void ScheduleDeferredCrossContextTeardown(DeferredCrossContextTeardown deferred)
-    {
-        try
-        {
-            _ = Task.Run(() =>
-            {
-                try
-                {
-                    DetachedBindings active = deferred.Bindings;
-                    TeardownBindingsOnOwnerOrLostContext(
-                        active.Bindings,
-                        active.OwnerGrContext,
-                        active.OwnerDisplay,
-                        active.OwnerContext,
-                        active.DisplayCache,
-                        active.ReplacementResources);
-                }
-                finally
-                {
-                    lock (_sync)
-                    {
-                        _pendingCrossContextTeardowns?.Remove(deferred.Completion.Task);
-                    }
-                    deferred.Completion.TrySetResult();
-                }
-            });
-        }
-        catch
-        {
-            lock (_sync)
-            {
-                _pendingCrossContextTeardowns?.Remove(deferred.Completion.Task);
-            }
-            deferred.Completion.TrySetResult();
         }
     }
 
@@ -581,9 +670,9 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         }
     }
 
-    private DeferredCrossContextTeardown? StartAsyncContextReplacementLocked(ISkiaSharpApiLease lease)
+    private OwnerContextTeardown? StartAsyncContextReplacementLocked(ISkiaSharpApiLease lease)
     {
-        DeferredCrossContextTeardown? deferred = null;
+        OwnerContextTeardown? deferred = null;
         if (DetachActiveBindingsLocked() is { } old)
         {
             bool ownerLost = old.OwnerGrContext == null || old.OwnerGrContext.IsAbandoned ||
@@ -605,9 +694,17 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
                 // A distinct live EglContext (even a shared one) must not have old.OwnerGrContext flushed
                 // while another context is current, nor be made current while holding _sync and an active
                 // ISkiaSharpApiLease; track and defer its teardown until both _sync and the lease are released.
-                TaskCompletionSource completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
-                (_pendingCrossContextTeardowns ??= []).Add(completion.Task);
-                deferred = new DeferredCrossContextTeardown(old, completion);
+                OwnerContextTeardown? teardown = null;
+                teardown = new OwnerContextTeardown(old, () =>
+                {
+                    lock (_sync)
+                    {
+                        _pendingCrossContextTeardowns?.Remove(teardown!.Completion);
+                    }
+                });
+                (_pendingCrossContextTeardowns ??= []).Add(teardown.Completion);
+                (_ownerContextTeardowns ??= []).Add(teardown);
+                deferred = teardown;
             }
         }
 
@@ -1167,7 +1264,8 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         return true;
     }
 
-    private static void TeardownBindingsOnOwnerOrLostContext(
+    /// <summary>Returns true only when ANGLE's GPU work on the bindings was seen to finish.</summary>
+    private static bool TeardownBindingsOnOwnerOrLostContext(
         List<TileBinding> bindings,
         GRContext? ownerGrContext,
         EglDisplay? ownerDisplay,
@@ -1179,6 +1277,7 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
             ownerDisplay == null || ownerDisplay.IsLost ||
             ownerContext == null || ownerContext.IsLost;
 
+        bool gpuWorkFinished = false;
         if (contextLost || displayCache == null)
         {
             // Explicit lost-context contract: never delete GL/EGL objects through an unrelated context.
@@ -1195,13 +1294,20 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         }
         else
         {
-            DestroyOrAbandonOnOwnerContext(ownerGrContext, ownerContext!, displayCache, bindings);
+            gpuWorkFinished = DestroyOrAbandonOnOwnerContext(ownerGrContext, ownerContext!, displayCache, bindings);
         }
 
         ReleaseNativeOwners(bindings, replacementResources);
+        return gpuWorkFinished;
     }
 
-    private static void DestroyOrAbandonOnOwnerContext(
+    /// <summary>
+    /// Tears the bindings down on their owner context (not the render thread) and returns true only when ANGLE's GPU
+    /// work on them was seen to finish. The owner context, and with it the EGL lock the render thread needs, is held
+    /// only for short steps: never across a GPU wait, and every GPU wait has a deadline. A synchronous Skia flush or
+    /// glFinish() has none, and once never returned while holding that lock.
+    /// </summary>
+    private static bool DestroyOrAbandonOnOwnerContext(
         GRContext? ownerGrContext,
         EglContext ownerContext,
         DisplayInteropCache displayCache,
@@ -1210,16 +1316,19 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         if (ownerContext.IsLost || ownerContext.Display.IsLost)
         {
             AbandonBindingsLocked(bindings);
-            return;
+            return false;
         }
 
+        // Step 1: submit Skia's queued draws without waiting, free Skia's wrappers, and fence the submitted work.
+        GlFenceApi? fenceApi = null;
+        IntPtr fence = IntPtr.Zero;
         try
         {
             using (ownerContext.EnsureCurrent())
             {
                 if (ownerGrContext != null && !ownerGrContext.IsAbandoned)
                 {
-                    try { ownerGrContext.Flush(submit: true, synchronous: true); } catch { }
+                    try { ownerGrContext.Flush(submit: true, synchronous: false); } catch { }
                 }
 
                 foreach (TileBinding b in bindings)
@@ -1230,30 +1339,87 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
                     b.BackendTexture = null;
                 }
 
-                if (!ownerContext.IsLost && !ownerContext.Display.IsLost)
+                fenceApi = GlFenceApi.TryGet(ownerContext);
+                if (fenceApi != null)
                 {
-                    try
-                    {
-                        ownerContext.GlInterface.Finish();
-                        DestroyEglAndGlObjects(ownerContext, displayCache, bindings);
-                    }
-                    finally
-                    {
-                        if (ownerGrContext != null && !ownerGrContext.IsAbandoned)
-                        {
-                            try { ownerGrContext.ResetContext(GRGlBackendState.TextureBinding); } catch { }
-                        }
-                    }
-                }
-                else
-                {
-                    AbandonBindingsLocked(bindings);
+                    fence = fenceApi.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
                 }
             }
         }
         catch
         {
             AbandonBindingsLocked(bindings);
+            return false;
+        }
+
+        // Step 2: wait for the fence, up to a deadline, without holding the context between checks.
+        bool gpuWorkFinished = fence != IntPtr.Zero && WaitForFence(ownerContext, fenceApi!, fence);
+
+        // Step 3: destroy. GL and EGL defer freeing objects the GPU still uses, so this is safe even when the wait
+        // ran out; the caller then keeps the textures out of the pool.
+        try
+        {
+            using (ownerContext.EnsureCurrent())
+            {
+                if (fence != IntPtr.Zero)
+                {
+                    try { fenceApi!.DeleteSync(fence); } catch { }
+                }
+
+                if (ownerContext.IsLost || ownerContext.Display.IsLost)
+                {
+                    AbandonBindingsLocked(bindings);
+                    return false;
+                }
+
+                try
+                {
+                    DestroyEglAndGlObjects(ownerContext, displayCache, bindings);
+                }
+                finally
+                {
+                    if (ownerGrContext != null && !ownerGrContext.IsAbandoned)
+                    {
+                        try { ownerGrContext.ResetContext(GRGlBackendState.TextureBinding); } catch { }
+                    }
+                }
+            }
+        }
+        catch
+        {
+            AbandonBindingsLocked(bindings);
+            return false;
+        }
+
+        return gpuWorkFinished;
+    }
+
+    private static bool WaitForFence(EglContext ownerContext, GlFenceApi fenceApi, IntPtr fence)
+    {
+        long deadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency * GpuFenceTimeoutMs / 1000;
+        uint flags = GL_SYNC_FLUSH_COMMANDS_BIT;
+        while (true)
+        {
+            uint status;
+            try
+            {
+                if (ownerContext.IsLost || ownerContext.Display.IsLost) return false;
+
+                using (ownerContext.EnsureCurrent())
+                {
+                    status = fenceApi.ClientWaitSync(fence, flags, 0);
+                }
+            }
+            catch
+            {
+                return false;
+            }
+
+            if (status is GL_ALREADY_SIGNALED or GL_CONDITION_SATISFIED) return true;
+            if (status != GL_TIMEOUT_EXPIRED || Stopwatch.GetTimestamp() >= deadline) return false;
+
+            flags = 0;
+            Thread.Sleep(1);
         }
     }
 
@@ -1467,6 +1633,63 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         public int TexHeight;
     }
 
+    /// <summary>The GL fence entry points of one context's <see cref="GlInterface"/>; null on a context without them.</summary>
+    private sealed class GlFenceApi
+    {
+        private static readonly ConditionalWeakTable<GlInterface, GlFenceApi?[]> Cache = new();
+
+        private GlFenceApi(GlFenceSyncDelegate fenceSync, GlClientWaitSyncDelegate clientWaitSync, GlDeleteSyncDelegate deleteSync)
+        {
+            FenceSync = fenceSync;
+            ClientWaitSync = clientWaitSync;
+            DeleteSync = deleteSync;
+        }
+
+        public GlFenceSyncDelegate FenceSync { get; }
+        public GlClientWaitSyncDelegate ClientWaitSync { get; }
+        public GlDeleteSyncDelegate DeleteSync { get; }
+
+        public static GlFenceApi? TryGet(EglContext context)
+        {
+            if (context.Version.Major < 3) return null;
+
+            // A one-element array so a context without the entry points is cached as null too.
+            return Cache.GetValue(context.GlInterface, static gl => [Resolve(gl)])[0];
+        }
+
+        private static GlFenceApi? Resolve(GlInterface gl)
+        {
+            try
+            {
+                IntPtr fenceSync = gl.GetProcAddress("glFenceSync");
+                IntPtr clientWaitSync = gl.GetProcAddress("glClientWaitSync");
+                IntPtr deleteSync = gl.GetProcAddress("glDeleteSync");
+                if (fenceSync == IntPtr.Zero || clientWaitSync == IntPtr.Zero || deleteSync == IntPtr.Zero)
+                {
+                    return null;
+                }
+
+                return new GlFenceApi(
+                    Marshal.GetDelegateForFunctionPointer<GlFenceSyncDelegate>(fenceSync),
+                    Marshal.GetDelegateForFunctionPointer<GlClientWaitSyncDelegate>(clientWaitSync),
+                    Marshal.GetDelegateForFunctionPointer<GlDeleteSyncDelegate>(deleteSync));
+            }
+            catch
+            {
+                return null;
+            }
+        }
+    }
+
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate int EglReleaseTexImageDelegate(IntPtr dpy, IntPtr surface, int buffer);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate IntPtr GlFenceSyncDelegate(uint condition, uint flags);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate uint GlClientWaitSyncDelegate(IntPtr sync, uint flags, ulong timeout);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void GlDeleteSyncDelegate(IntPtr sync);
 }
