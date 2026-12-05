@@ -48,8 +48,8 @@ namespace ShareX;
 /// keeps coming back points at its maker), this process's graphics memory, what the screen-link keeper did (with the
 /// period its counts cover), and the open ShareX windows (from the UI thread, waited for at most a second). A part that
 /// cannot be read says so in its place; the starting point moves only once a line is written. Changes nothing; quiet
-/// while memory stays normal. Nothing starts once <see cref="Stop"/> ran; a check already running ends at its next step
-/// without writing, and Stop waits for it (at most <see cref="StopWaitMs"/>).
+/// while memory stays normal. Nothing starts once <see cref="Stop"/> ran. A check already running ends at its next step
+/// without writing; one already writing its line finishes it. Stop waits for either, at most <see cref="StopWaitMs"/>.
 /// </summary>
 internal static class MemoryGrowthLog
 {
@@ -110,8 +110,8 @@ internal static class MemoryGrowthLog
         Timer? timer = Interlocked.Exchange(ref _timer, null);
         if (timer == null) return;
 
-        // Waits, at most StopWaitMs, for a check already running (it ends at its next step without writing). The event is
-        // not disposed after a timeout: the timer may still signal it.
+        // Waits, at most StopWaitMs, for a check already running (it ends at its next step without writing, or finishes a
+        // line it is already writing). The event is not disposed after a timeout: the timer may still signal it.
         ManualResetEvent finished = new(false);
         try
         {
