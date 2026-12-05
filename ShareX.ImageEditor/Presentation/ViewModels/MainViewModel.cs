@@ -142,6 +142,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
         public event EventHandler? FlattenRequested;
         public event EventHandler? DeselectRequested;
         public event EventHandler? CanvasFocusRequested;
+        public event EventHandler? CommitActiveTextEditorsRequested;
         public event EventHandler? PasteRequested;
         public event EventHandler? DuplicateRequested;
         public event EventHandler? CutAnnotationRequested;
@@ -214,6 +215,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
                 return;
             }
 
+            CommitActiveTextEditorsRequested?.Invoke(this, EventArgs.Empty);
             TaskResult = EditorTaskResult.Continue;
             CloseRequested?.Invoke(this, EventArgs.Empty);
         }
@@ -246,6 +248,8 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
             {
                 CloseModal();
             }
+
+            CommitActiveTextEditorsRequested?.Invoke(this, EventArgs.Empty);
 
             TaskResult = EditorTaskResult.Cancel;
 

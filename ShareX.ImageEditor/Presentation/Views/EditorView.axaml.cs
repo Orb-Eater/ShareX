@@ -63,6 +63,7 @@ namespace ShareX.ImageEditor.Presentation.Views
         private readonly EditorInputController _inputController;
 
         internal EditorCore EditorCore => _editorCore;
+        internal bool IsWorkspaceDisposed => _workspaceDisposed;
 
         // SIP0018: Hybrid Rendering
         private SKCanvasControl? _canvasControl;
@@ -75,6 +76,11 @@ namespace ShareX.ImageEditor.Presentation.Views
         private bool _isWorkspaceHostMode;
         private bool _workspaceDisposed;
         private bool _suppressNextHistoryDirtyMark;
+        private bool _pendingCoreImageChanged;
+        private bool _pendingCoreImageSkipVmSync;
+        private bool _pendingAnnotationsRestored;
+        private bool _pendingHistoryChanged;
+        private bool _pendingHistoryDirtyMark;
         private bool _pendingZoomToFitOnOpen;
         private int _pendingZoomToFitRetryCount;
         private int _pendingAutoCopyImageVersion;
@@ -126,72 +132,67 @@ namespace ShareX.ImageEditor.Presentation.Views
                 bool skipVmSync = _skipNextCoreImageChanged;
                 _skipNextCoreImageChanged = false;
 
-                Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+                if (Dispatcher.UIThread.CheckAccess())
                 {
-                    if (_workspaceDisposed) return;
-                    if (_canvasControl != null)
+                    _pendingCoreImageChanged = true;
+                    _pendingCoreImageSkipVmSync = skipVmSync;
+                    Dispatcher.UIThread.Post(ProcessPendingCoreImageChanged);
+                }
+                else
+                {
+                    Dispatcher.UIThread.Post(() =>
                     {
-                        _canvasControl.Initialize((int)_editorCore.CanvasSize.Width, (int)_editorCore.CanvasSize.Height);
-                        RenderCore();
-                        if (DataContext is MainViewModel vm)
-                        {
-                            UpdateViewModelHistoryState(vm);
-                            UpdateViewModelMetadata(vm);
-                            vm.SyncImageDimensions(_editorCore.CanvasSize.Width, _editorCore.CanvasSize.Height);
-                            ApplyPendingCanvasHold(); // a text's canvas growth: the picture keeps its place
-
-                            // Sync Core image back to VM if change originated from Core (Undo/Redo, Core Crop)
-                            if (!_isWorkspaceHostMode && !_isSyncingFromVM && !_isSyncingToVM && _editorCore.SourceImage != null)
-                            {
-                                if (skipVmSync)
-                                {
-                                    return;
-                                }
-
-                                try
-                                {
-                                    _isSyncingToVM = true;
-                                    vm.UpdatePreviewImageOnly(_editorCore.SourceImage, syncSourceState: true);
-
-                                    // Core-driven destructive image changes resize the backing bitmap
-                                    // before the VM size bindings have updated the layout container.
-                                    // Queue one more redraw after the render pass so the raster layer
-                                    // is repainted against the settled post-resize bounds.
-                                    Avalonia.Threading.Dispatcher.UIThread.Post(RenderCore, DispatcherPriority.Render);
-                                }
-                                finally
-                                {
-                                    _isSyncingToVM = false;
-                                }
-                            }
-                        }
-                    }
-                });
+                        _pendingCoreImageChanged = true;
+                        _pendingCoreImageSkipVmSync = skipVmSync;
+                        ProcessPendingCoreImageChanged();
+                    });
+                }
             };
-            _editorCore.AnnotationsRestored += () => Avalonia.Threading.Dispatcher.UIThread.Post(OnAnnotationsRestored);
+            _editorCore.AnnotationsRestored += () =>
+            {
+                if (Dispatcher.UIThread.CheckAccess())
+                {
+                    _pendingAnnotationsRestored = true;
+                    Dispatcher.UIThread.Post(ProcessPendingAnnotationsRestored);
+                }
+                else
+                {
+                    Dispatcher.UIThread.Post(() =>
+                    {
+                        _pendingAnnotationsRestored = true;
+                        ProcessPendingAnnotationsRestored();
+                    });
+                }
+            };
             _editorCore.AnnotationOrderChanged += () => Avalonia.Threading.Dispatcher.UIThread.Post(OnAnnotationOrderChanged);
             _editorCore.HistoryChanged += () =>
             {
                 bool suppressDirtyMark = _suppressNextHistoryDirtyMark;
                 _suppressNextHistoryDirtyMark = false;
 
-                Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+                if (Dispatcher.UIThread.CheckAccess())
                 {
-                    if (_workspaceDisposed) return;
-                    if (DataContext is MainViewModel vm)
+                    _pendingHistoryChanged = true;
+                    if (!suppressDirtyMark)
                     {
-                        UpdateViewModelHistoryState(vm);
-                        vm.RecalculateNumberCounter(_editorCore.Annotations);
+                        _pendingHistoryDirtyMark = true;
+                    }
 
+                    Dispatcher.UIThread.Post(ProcessPendingHistoryChanged);
+                }
+                else
+                {
+                    Dispatcher.UIThread.Post(() =>
+                    {
+                        _pendingHistoryChanged = true;
                         if (!suppressDirtyMark)
                         {
-                            // Mark as dirty when history changes due to a user edit.
-                            vm.IsDirty = true;
+                            _pendingHistoryDirtyMark = true;
                         }
 
-                        QueueAutoCopyImageToClipboard(vm);
-                    }
-                });
+                        ProcessPendingHistoryChanged();
+                    });
+                }
             };
 
             // Capture wheel events in tunneling phase so ScrollViewer doesn't scroll when using Ctrl+wheel zoom.
@@ -1342,6 +1343,11 @@ namespace ShareX.ImageEditor.Presentation.Views
             _editorContextMenu?.Close();
 
             _pendingAutoExpandAnnotations.Clear();
+            _pendingCoreImageChanged = false;
+            _pendingCoreImageSkipVmSync = false;
+            _pendingAnnotationsRestored = false;
+            _pendingHistoryChanged = false;
+            _pendingHistoryDirtyMark = false;
             ReleaseCanvasHold();
             _inputController.DismissActiveCreationTextEditor();
             _selectionController.DismissActiveTextEditors();
@@ -1392,6 +1398,11 @@ namespace ShareX.ImageEditor.Presentation.Views
             _effectBrowserPanel?.CancelPendingSearchFocus();
             _cancelPendingImageInsertion?.Invoke();
             _pendingAutoExpandAnnotations.Clear();
+            _pendingCoreImageChanged = false;
+            _pendingCoreImageSkipVmSync = false;
+            _pendingAnnotationsRestored = false;
+            _pendingHistoryChanged = false;
+            _pendingHistoryDirtyMark = false;
             ReleaseCanvasHold();
             _inputController.DismissActiveCreationTextEditor();
             _selectionController.DismissActiveTextEditors();
@@ -1908,6 +1919,134 @@ namespace ShareX.ImageEditor.Presentation.Views
         private void OnCanvasFocusRequested(object? sender, EventArgs e)
         {
             this.Focus();
+        }
+
+        /// <summary>
+        /// Commits any open inline text or speech-balloon editors and flushes pending canvas/history sync
+        /// synchronously so close/exit checks and snapshots see the committed result.
+        /// </summary>
+        internal bool CommitActiveTextEditors()
+        {
+            if (_workspaceDisposed)
+            {
+                return false;
+            }
+
+            bool committed = _inputController.CommitActiveCreationTextEditors();
+            if (_selectionController.CommitActiveTextEditors())
+            {
+                committed = true;
+            }
+
+            FlushPendingEditorSync();
+            return committed;
+        }
+
+        internal void FlushPendingEditorSync()
+        {
+            if (_workspaceDisposed)
+            {
+                return;
+            }
+
+            FlushPendingAutoExpand();
+            ProcessPendingCoreImageChanged();
+            ProcessPendingAnnotationsRestored();
+            ProcessPendingHistoryChanged();
+        }
+
+        internal void NotifyAnnotationTextEdited(MainViewModel vm)
+        {
+            QueueAutoCopyImageToClipboard(vm);
+        }
+
+        private void ProcessPendingCoreImageChanged()
+        {
+            if (!_pendingCoreImageChanged)
+            {
+                return;
+            }
+
+            bool skipVmSync = _pendingCoreImageSkipVmSync;
+            _pendingCoreImageChanged = false;
+            _pendingCoreImageSkipVmSync = false;
+
+            if (_workspaceDisposed) return;
+            if (_canvasControl != null)
+            {
+                _canvasControl.Initialize((int)_editorCore.CanvasSize.Width, (int)_editorCore.CanvasSize.Height);
+                RenderCore();
+                if (DataContext is MainViewModel vm)
+                {
+                    UpdateViewModelHistoryState(vm);
+                    UpdateViewModelMetadata(vm);
+                    vm.SyncImageDimensions(_editorCore.CanvasSize.Width, _editorCore.CanvasSize.Height);
+                    ApplyPendingCanvasHold(); // a text's canvas growth: the picture keeps its place
+
+                    // Sync Core image back to VM if change originated from Core (Undo/Redo, Core Crop)
+                    if (!_isWorkspaceHostMode && !_isSyncingFromVM && !_isSyncingToVM && _editorCore.SourceImage != null)
+                    {
+                        if (skipVmSync)
+                        {
+                            return;
+                        }
+
+                        try
+                        {
+                            _isSyncingToVM = true;
+                            vm.UpdatePreviewImageOnly(_editorCore.SourceImage, syncSourceState: true);
+
+                            // Core-driven destructive image changes resize the backing bitmap
+                            // before the VM size bindings have updated the layout container.
+                            // Queue one more redraw after the render pass so the raster layer
+                            // is repainted against the settled post-resize bounds.
+                            Avalonia.Threading.Dispatcher.UIThread.Post(RenderCore, DispatcherPriority.Render);
+                        }
+                        finally
+                        {
+                            _isSyncingToVM = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        private void ProcessPendingAnnotationsRestored()
+        {
+            if (!_pendingAnnotationsRestored)
+            {
+                return;
+            }
+
+            _pendingAnnotationsRestored = false;
+            OnAnnotationsRestored();
+        }
+
+        private void ProcessPendingHistoryChanged()
+        {
+            if (!_pendingHistoryChanged)
+            {
+                return;
+            }
+
+            bool markDirty = _pendingHistoryDirtyMark;
+            _pendingHistoryChanged = false;
+            _pendingHistoryDirtyMark = false;
+
+            if (_workspaceDisposed) return;
+            if (DataContext is MainViewModel vm)
+            {
+                UpdateViewModelHistoryState(vm);
+                vm.RecalculateNumberCounter(_editorCore.Annotations);
+
+                if (markDirty)
+                {
+                    // Mark as dirty when history changes due to a user edit.
+                    vm.IsDirty = true;
+                }
+
+                QueueAutoCopyImageToClipboard(vm);
+            }
         }
 
         private Color SKColorToAvalonia(SKColor color)
