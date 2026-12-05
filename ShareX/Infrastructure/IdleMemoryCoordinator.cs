@@ -102,6 +102,13 @@ internal static class IdleMemoryCoordinator
     // show whether paging is what it was.
     private static MemoryRange[] _hot = [];
     private static MemoryRange[] _out = [];
+    // Capture pages the full hot set had no room for at the last release that learned: pages the capture brought back
+    // that did not fit under the cap, plus kept pages moved out to make room for them (see PagePrivateDataOut). They
+    // are paged out like the rest (a subset of _out), but the next capture's Wake() reads just these back in bulk, so a
+    // full hot set does not leave a capture faulting its own pages in one by one. Touched only on the UI thread.
+    private static MemoryRange[] _overflow = [];
+    // _overflow as published by the last release for the next capture's Wake(), which takes it (like _pagedOut).
+    private static MemoryRange[]? _overflowForCapture;
     private static long _hotBytes;
     private static long _hotBytesLogged;
     // Set between two releases: a capture ran / something else ran (start-up counts as something else).
@@ -110,7 +117,8 @@ internal static class IdleMemoryCoordinator
 
     /// <summary>Maximum private RAM kept in the hot set (the cap keeps a long session with many different jobs from
     /// slowly keeping everything). On overflow, existing hot pages are kept and newly learned pages fill only the
-    /// remaining headroom up to this cap.</summary>
+    /// remaining headroom up to this cap; the rest is read back in bulk by the next capture. Once captures bring back
+    /// the same pages that did not fit twice in a row, kept pages make room for them (see PagePrivateDataOut).</summary>
     internal const long HotSetCapBytes = 64L * 1024 * 1024;
     // Below this a hot set is too small to stand for a capture (for example before the first capture or after Windows
     // trims or GC frees most of it): captures still prefetch.
@@ -187,12 +195,21 @@ internal static class IdleMemoryCoordinator
     /// hotkeys, captures, and long-idle wakes never stall on one-page-at-a-time soft faults.
     /// For a capture (<paramref name="forCapture"/>) this is skipped once captures' own pages are kept in memory (see
     /// <see cref="HotBytes"/>): the capture needs little else, and a bulk read of everything paged out (~150 MB, partly
-    /// from page files on hard disks on some PCs) can make the capture's own few reads wait behind it.
+    /// from page files on hard disks on some PCs) can make the capture's own few reads wait behind it. Only the capture
+    /// pages the hot set had no room for (<see cref="_overflow"/>) are read back then.
     /// </summary>
     internal static void Wake(bool forCapture = false)
     {
         if (!OperatingSystem.IsWindows()) return;
-        if (forCapture && Volatile.Read(ref _hotBytes) >= HotSetMinBytes) return;
+        if (forCapture && Volatile.Read(ref _hotBytes) >= HotSetMinBytes)
+        {
+            MemoryRange[]? overflow = Interlocked.Exchange(ref _overflowForCapture, null);
+            if (overflow != null) Prefetch(overflow);
+            return;
+        }
+
+        // The overflow is part of everything paged out, read back below.
+        Interlocked.Exchange(ref _overflowForCapture, null);
         MemoryRange[]? ranges = Interlocked.Exchange(ref _pagedOut, null);
         if (ranges != null) Prefetch(ranges);
     }
@@ -408,6 +425,7 @@ internal static class IdleMemoryCoordinator
         CancelQuietly(previousDrift);
         linkKeeper?.Dispose();
         Interlocked.Exchange(ref _pagedOut, null);
+        Interlocked.Exchange(ref _overflowForCapture, null);
         if (OperatingSystem.IsWindows())
         {
             UserReturnWatcher.Stop();
@@ -443,8 +461,10 @@ internal static class IdleMemoryCoordinator
         CancelQuietly(previousRetry);
         CancelQuietly(previousDrift);
         Interlocked.Exchange(ref _pagedOut, null);
+        Interlocked.Exchange(ref _overflowForCapture, null);
         _hot = [];
         _out = [];
+        _overflow = [];
         Volatile.Write(ref _hotBytes, 0);
         Volatile.Write(ref _hotBytesLogged, 0);
         Volatile.Write(ref _captureSinceRelease, 0);
@@ -735,7 +755,8 @@ internal static class IdleMemoryCoordinator
                     if (stillQuiet)
                     {
                         // Everything that is out now (this pass and earlier ones, minus what came back or was freed), for
-                        // Wake() and the screen-on prefetch.
+                        // Wake() and the screen-on prefetch; and the part the next capture reads back (see _overflow).
+                        Volatile.Write(ref _overflowForCapture, _overflow);
                         Volatile.Write(ref _pagedOut, _out);
                     }
                 }
@@ -1803,7 +1824,11 @@ internal static class IdleMemoryCoordinator
         if (earlier == null) return;
         MemoryRange[] again = PagePrivateDataOut(usedByCapture: null);
         // Published even when nothing new went out: the list may have dropped freed memory or gained trimmed hot pages.
-        if (Interlocked.CompareExchange(ref _pagedOut, _out, earlier) != earlier && again.Length > 0)
+        if (Interlocked.CompareExchange(ref _pagedOut, _out, earlier) == earlier)
+        {
+            Volatile.Write(ref _overflowForCapture, _overflow);
+        }
+        else if (again.Length > 0)
         {
             Prefetch(again);
         }
@@ -1844,7 +1869,8 @@ internal static class IdleMemoryCoordinator
     /// <summary>
     /// Pages out every resident private page except the hot set, and returns what it paged out. With
     /// <paramref name="usedByCapture"/> (paged-out pages a capture brought back, read at the start of the release that
-    /// follows a period with a capture and nothing else), those pages join the hot set first. UI thread only.
+    /// follows a period with a capture and nothing else), those pages join the hot set first, as far as the cap allows;
+    /// what has no room becomes the overflow the next capture reads back (see _overflow). UI thread only.
     /// </summary>
     private static MemoryRange[] PagePrivateDataOut(MemoryRange[]? usedByCapture, double snapshotMs = 0)
     {
@@ -1856,6 +1882,21 @@ internal static class IdleMemoryCoordinator
         MemoryRange[] keptHot = IntersectRanges(_hot, resident);
         MemoryRange[] learned = usedByCapture != null ? IntersectRanges(usedByCapture, resident) : [];
         MemoryRange[] hot = MergeHotSet(keptHot, learned, HotSetCapBytes);
+
+        // Hot pages leave the set only when Windows trims them or the memory is freed, so a full set can hold pages
+        // captures no longer use while a capture's own pages find no room. When the last two releases that learned
+        // both had no room for the same 4 MB or more, the set makes room: this capture's pages first, then kept pages
+        // up to the cap (lowest addresses first: nothing says which kept pages captures still use). The kept pages
+        // moved out join the overflow, so if a capture still needs them, it reads them back in bulk and learns them again.
+        MemoryRange[] refused = SubtractRanges(learned, hot);
+        if (TotalBytes(IntersectRanges(refused, _overflow)) >= HotSetMinBytes)
+        {
+            hot = MergeHotSet(TakeUpToBytes(learned, HotSetCapBytes), keptHot, HotSetCapBytes);
+            refused = SubtractRanges(learned, hot);
+        }
+
+        MemoryRange[] movedOut = SubtractRanges(keptHot, hot);
+        MemoryRange[] overflow = usedByCapture != null ? UnionRanges(refused, movedOut) : _overflow;
 
         _hot = hot;
         Volatile.Write(ref _hotBytes, TotalBytes(hot));
@@ -1869,6 +1910,8 @@ internal static class IdleMemoryCoordinator
         // Out = out before, minus what is in memory again, plus what was just paged out or lost from the hot set; freed
         // memory is dropped, so prefetches and learning never look at addresses that are gone.
         _out = IntersectRanges(UnionRanges(UnionRanges(SubtractRanges(_out, resident), cold), hotGone), committed);
+        // Every overflow page is resident and not hot here, so paged out just now; a later pass drops what was freed.
+        _overflow = IntersectRanges(overflow, _out);
 
         // One line when the kept set changes, or when a capture still brought a lot back; quiet otherwise.
         long hotNow = Volatile.Read(ref _hotBytes);
@@ -1876,9 +1919,12 @@ internal static class IdleMemoryCoordinator
         if (Math.Abs(hotNow - Volatile.Read(ref _hotBytesLogged)) >= 4 * 1048576 || learnedBytes >= 4 * 1048576)
         {
             Volatile.Write(ref _hotBytesLogged, hotNow);
+            long movedOutBytes = TotalBytes(movedOut);
             DebugHelper.WriteLine($"Idle memory: {hotNow / 1048576.0:0.0} MB kept in RAM for captures (was " +
                 $"{hotBefore / 1048576.0:0.0}), {TotalBytes(cold) / 1048576.0:0.0} MB paged out; the last capture brought back " +
-                $"{learnedBytes / 1048576.0:0.0} MB that had been paged out (reading that took {snapshotMs:0.0} ms).");
+                $"{learnedBytes / 1048576.0:0.0} MB that had been paged out, {TotalBytes(refused) / 1048576.0:0.0} MB of it " +
+                $"refused by the {HotSetCapBytes / 1048576} MB cap (reading that took {snapshotMs:0.0} ms)" +
+                (movedOutBytes > 0 ? $"; {movedOutBytes / 1048576.0:0.0} MB of older kept pages moved out to make room." : "."));
         }
 
         return cold;
@@ -2001,9 +2047,12 @@ internal static class IdleMemoryCoordinator
     // Combines surviving hot pages (keptHot) with newly learned capture pages without exceeding capBytes.
     // On overflow, keptHot is preserved (not wiped) and newly learned pages fill only the remaining headroom up to
     // capBytes; any learned pages that do not fit stay cold so PagePrivateDataOut keeps tracking them in _out.
+    // Which learned pages get the headroom is by lowest address, not by how much the capture used them.
     // Both inputs must be address-ordered and non-overlapping; so is the result.
     private static MemoryRange[] MergeHotSet(MemoryRange[] keptHot, MemoryRange[] learned, long capBytes = HotSetCapBytes)
     {
+        // Defensive only, never true in the app: the cap is HotSetCapBytes, and the hot set (and the first argument
+        // when the set makes room) is never over it, as it is only ever written through this function.
         if (capBytes <= 0)
         {
             return [];
