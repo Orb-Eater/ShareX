@@ -74,10 +74,11 @@ public static unsafe partial class DxgiDesktopCapturer
     // open links that one of them closed meanwhile. Under SyncLock.
     private static int _linkCloseCount;
     // How many adapters the keeper is making a device for outside SyncLock right now (AdapterSession.DeviceBeingMade).
-    // While it is above 0, nothing calls into any graphics card: not the one being built (its driver is inside
-    // D3D11CreateDevice), not another one (the layout check would ask every card for its screens), and not a fresh
-    // read of the screens (the same card under a new adapter object). Captures go to GDI instead; another keeper tick and
-    // the start-up warm-ups do nothing, so only one build runs at a time. Under SyncLock.
+    // While it is above 0, no capture, keeper tick or start-up warm-up calls into any graphics card: not the one being
+    // built (its driver is inside D3D11CreateDevice), not another one (the layout check would ask every card for its
+    // screens), and not a fresh read of the screens (the same card under a new adapter object). Captures go to GDI
+    // instead; another keeper tick and the warm-ups do nothing, so only one build runs at a time. Shutdown, TrimIdle,
+    // ReleaseLink and reads from an already-taken snapshot still use devices that exist. Under SyncLock.
     private static int _devicesBeingMade;
 
     /// <summary>
