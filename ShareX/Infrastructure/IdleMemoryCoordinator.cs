@@ -112,8 +112,8 @@ internal static class IdleMemoryCoordinator
     // Also the record of what was refused last time, which tells when captures keep needing the same pages. Touched
     // only on the UI thread.
     private static MemoryRange[] _overflow = [];
-    // The part of _overflow the next capture reads back: the kept pages moved out to make room, plus the refused pages
-    // up to HotSetCapBytes, the most the set could take at the next release. A job that brings back more than the cap
+    // The part of _overflow the next capture reads back, at most HotSetCapBytes in total: the kept pages moved out to
+    // make room first, then refused pages in the room left (the most the set could take at the next release). A job that brings back more than the cap
     // leaves an overflow larger than the set can ever hold; reading all of it back at a capture would only make the
     // capture's own reads wait. Touched only on the UI thread.
     private static MemoryRange[] _overflowToRead = [];
