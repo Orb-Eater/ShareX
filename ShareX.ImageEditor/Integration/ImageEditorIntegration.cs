@@ -115,6 +115,7 @@ namespace ShareX.ImageEditor.Integration
             Dispatcher.UIThread.Post(() =>
             {
                 EditorWindow? createdWindow = null;
+                bool openFailed = false;
 
                 try
                 {
@@ -152,6 +153,12 @@ namespace ShareX.ImageEditor.Integration
 
                     window.Closed += (s, a) =>
                     {
+                        // A window closed by the clean-up below must not report a cancel in place of the open error.
+                        if (openFailed)
+                        {
+                            return;
+                        }
+
                         SKBitmap? result = null;
 
                         if (window.DataContext is MainViewModel vm)
@@ -175,11 +182,12 @@ namespace ShareX.ImageEditor.Integration
                 }
                 catch (Exception ex)
                 {
-                    tcs.TrySetException(ex);
+                    openFailed = true;
 
-                    if (createdWindow != null)
+                    // Clean up first, then wake the caller: it frees the image the window was given.
+                    try
                     {
-                        try
+                        if (createdWindow != null)
                         {
                             if (createdWindow.IsVisible)
                             {
@@ -190,9 +198,15 @@ namespace ShareX.ImageEditor.Integration
                                 (createdWindow.DataContext as IDisposable)?.Dispose();
                             }
                         }
-                        catch
-                        {
-                        }
+                    }
+                    catch (Exception cleanupException)
+                    {
+                        EditorServices.ReportWarning(nameof(ImageEditorIntegration),
+                            "Failed to clean up the image editor window after it failed to open.", cleanupException);
+                    }
+                    finally
+                    {
+                        tcs.TrySetException(ex);
                     }
                 }
             });

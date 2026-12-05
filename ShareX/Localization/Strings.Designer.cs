@@ -5190,6 +5190,11 @@ namespace ShareX.Localization {
                 return ResourceManager.GetString("TaskHelpers_FileDoesNotExist", resourceCulture);
             }
         }
+        public static string TaskHelpers_ImageEditorOpenFailed {
+            get {
+                return ResourceManager.GetString("TaskHelpers_ImageEditorOpenFailed", resourceCulture);
+            }
+        }
         public static string TaskHelpers_AddCustomUploaderConfirmation {
             get {
                 return ResourceManager.GetString("TaskHelpers_AddCustomUploaderConfirmation", resourceCulture);

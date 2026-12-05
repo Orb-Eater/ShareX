@@ -1532,7 +1532,7 @@ namespace ShareX
 
             try
             {
-                MessageBox.Show("Failed to open image editor.\r\n\r\n" + e, "ShareX - " + ShareX.HelpersLib.Localization.Strings.Error,
+                MessageBox.Show(Strings.TaskHelpers_ImageEditorOpenFailed + "\r\n\r\n" + e, "ShareX - " + ShareX.HelpersLib.Localization.Strings.Error,
                     MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             catch (Exception dialogException)
