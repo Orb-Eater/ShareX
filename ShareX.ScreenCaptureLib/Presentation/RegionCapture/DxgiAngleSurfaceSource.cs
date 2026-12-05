@@ -96,6 +96,15 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
     /// <summary>Owner-context teardowns that ran off the UI thread because the UI thread could not take them.</summary>
     internal static int OffUiThreadTeardownCount => Volatile.Read(ref _offUiThreadTeardownCount);
 
+    private static int _forceGpuFenceTimeoutForTesting;
+
+    /// <summary>Tests only: every teardown fence reads as not yet signalled, so the fence deadline path runs.</summary>
+    internal static bool ForceGpuFenceTimeoutForTesting
+    {
+        get => Volatile.Read(ref _forceGpuFenceTimeoutForTesting) != 0;
+        set => Volatile.Write(ref _forceGpuFenceTimeoutForTesting, value ? 1 : 0);
+    }
+
     internal static void ResetDiagnosticsCounters()
     {
         Volatile.Write(ref _gpuImportSuccessCount, 0);
@@ -119,6 +128,9 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
     private List<DxgiPreviewResource>? _pendingReplacementResources;
     private List<Task>? _pendingCrossContextTeardowns;
     private List<OwnerContextTeardown>? _ownerContextTeardowns;
+    // A finished context-replacement teardown leaves the list; if ANGLE's GPU work on it was not seen to finish, this
+    // remembers it so Dispose still keeps the snapshot's textures out of the pool.
+    private bool _finishedTeardownLeftGpuWork;
     private bool _reimportInFlight;
     private bool _reimportFailed;
     private GRContext? _boundGrContext;
@@ -285,9 +297,10 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         /// <summary>True once ANGLE has provably finished all GPU work on the bindings (their textures may be pooled).</summary>
         public bool GpuWorkFinished => _gpuWorkFinished;
 
-        public void TryRun()
+        /// <summary>Runs the teardown unless another thread already claimed it. Returns true if this call ran it.</summary>
+        public bool TryRun()
         {
-            if (Interlocked.Exchange(ref _claimed, 1) != 0) return;
+            if (Interlocked.Exchange(ref _claimed, 1) != 0) return false;
 
             try
             {
@@ -308,6 +321,8 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
                 try { onDone?.Invoke(); } catch { }
                 _done.TrySetResult();
             }
+
+            return true;
         }
     }
 
@@ -325,8 +340,9 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
 
     // ANGLE teardown makes the owner context current, which takes its EGL lock. The render thread must not do that
     // mid-frame, and a ThreadPool thread doing it is what hung before, so it runs on the UI thread, like a parked
-    // window's teardown. Only if the UI thread cannot be reached does it run on the ThreadPool, still with bounded
-    // GPU waits.
+    // window's teardown. Only if the UI thread cannot be reached does it run elsewhere, still with bounded GPU waits:
+    // on the ThreadPool when posting throws, or on the disposing thread when the UI thread does not start it in time
+    // (see Dispose).
     private static void StartOnUiThread(OwnerContextTeardown teardown)
     {
         if (IsUiThread())
@@ -337,11 +353,25 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
 
         try
         {
-            Dispatcher.UIThread.Post(teardown.TryRun, DispatcherPriority.Send);
+            Dispatcher.UIThread.Post(() => teardown.TryRun(), DispatcherPriority.Send);
         }
         catch
         {
-            _ = Task.Run(teardown.TryRun);
+            _ = Task.Run(() => teardown.TryRun());
+        }
+    }
+
+    private static bool WaitAll(List<Task> waits, int timeoutMs)
+    {
+        if (waits.Count == 0) return true;
+
+        try
+        {
+            return Task.WhenAll(waits).Wait(timeoutMs);
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -382,6 +412,7 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
     {
         OwnerContextTeardown? ownTeardown = null;
         OwnerContextTeardown[]? teardowns;
+        bool finishedTeardownLeftGpuWork;
         List<DxgiPreviewResource>? pendingReplacements;
         Task[]? pendingTeardowns;
         SKImage? fallbackImage;
@@ -404,6 +435,7 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
             // A teardown another caller (or a context replacement) already started counts too: this call must not
             // return, and let the caller pool the snapshot's textures, while that teardown still runs.
             teardowns = _ownerContextTeardowns?.ToArray();
+            finishedTeardownLeftGpuWork = _finishedTeardownLeftGpuWork;
             pendingReplacements = _pendingReplacementResources;
             _pendingReplacementResources = null;
             pendingTeardowns = _pendingCrossContextTeardowns is { Count: > 0 }
@@ -423,10 +455,10 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
             StartOnUiThread(ownTeardown);
         }
 
+        bool onUiThread = IsUiThread();
         List<Task> waits = [];
         if (teardowns != null)
         {
-            bool onUiThread = IsUiThread();
             foreach (OwnerContextTeardown teardown in teardowns)
             {
                 if (onUiThread) teardown.TryRun();
@@ -439,13 +471,25 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
             waits.AddRange(pendingTeardowns);
         }
 
-        bool teardownsFinished = true;
-        if (waits.Count > 0)
+        bool teardownsFinished = WaitAll(waits, TeardownWaitTimeoutMs);
+        if (!teardownsFinished && !onUiThread && teardowns != null)
         {
-            try { teardownsFinished = Task.WhenAll(waits).Wait(TeardownWaitTimeoutMs); } catch { teardownsFinished = false; }
+            // The UI thread did not start them in time: it is blocked, or its dispatcher no longer runs work (app
+            // shutdown calls ForceRetireGpuResourcesOffThread exactly when it could not reach the UI thread). Run every
+            // teardown nobody has started on this thread instead; each of its GPU waits has a deadline.
+            bool ranHere = false;
+            foreach (OwnerContextTeardown teardown in teardowns)
+            {
+                ranHere |= teardown.TryRun();
+            }
+
+            if (ranHere)
+            {
+                teardownsFinished = WaitAll(waits, 0);
+            }
         }
 
-        bool gpuWorkFinished = true;
+        bool gpuWorkFinished = !finishedTeardownLeftGpuWork;
         if (teardowns != null)
         {
             foreach (OwnerContextTeardown teardown in teardowns)
@@ -700,6 +744,11 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
                     lock (_sync)
                     {
                         _pendingCrossContextTeardowns?.Remove(teardown!.Completion);
+                        _ownerContextTeardowns?.Remove(teardown!);
+                        if (!teardown!.GpuWorkFinished)
+                        {
+                            _finishedTeardownLeftGpuWork = true;
+                        }
                     }
                 });
                 (_pendingCrossContextTeardowns ??= []).Add(teardown.Completion);
@@ -1415,6 +1464,7 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
                 return false;
             }
 
+            if (Volatile.Read(ref _forceGpuFenceTimeoutForTesting) != 0) status = GL_TIMEOUT_EXPIRED;
             if (status is GL_ALREADY_SIGNALED or GL_CONDITION_SATISFIED) return true;
             if (status != GL_TIMEOUT_EXPIRED || Stopwatch.GetTimestamp() >= deadline) return false;
 
