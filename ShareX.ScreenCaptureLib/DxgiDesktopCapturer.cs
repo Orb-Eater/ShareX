@@ -1359,31 +1359,72 @@ public static unsafe partial class DxgiDesktopCapturer
     private static int _trimIdleCount;
     internal static int TrimIdleCount => Volatile.Read(ref _trimIdleCount);
 
-    // What the idle keeper did since the last memory-growth log line (see DescribeKeeperActivity). Written under SyncLock.
-    private static int _keeperTicks, _keeperLinksMade, _keeperDevicesMade, _keeperLostLinks;
+    // What the idle keeper did since _keeperCountsSince (see DescribeKeeperActivity). All written under SyncLock. The
+    // per-screen counts are kept by screen name, not on the OutputSlot, so re-reading the screens does not drop them.
+    private static int _keeperTicks, _keeperLinksMade, _keeperDevicesMade, _keeperDevicesUnused, _keeperLostLinks;
+    private static DateTime _keeperCountsSince = DateTime.Now;
+    private static readonly Dictionary<string, KeeperScreenCounts> _keeperScreens = new(StringComparer.OrdinalIgnoreCase);
+
+    private sealed class KeeperScreenCounts
+    {
+        // New frames the keeper took: copied into the cache, refused by the copy (unexpected format or size), or not
+        // copied for protected content or a cursor that may be drawn in.
+        public int Copied, Refused, Protected, Cursor;
+    }
+
+    private static KeeperScreenCounts KeeperCountsLocked(OutputSlot slot)
+    {
+        if (!_keeperScreens.TryGetValue(slot.DeviceName, out KeeperScreenCounts? counts))
+        {
+            counts = new KeeperScreenCounts();
+            _keeperScreens[slot.DeviceName] = counts;
+        }
+
+        return counts;
+    }
+
+    // Adds one keeper tick's links and devices, once: RefreshLink calls it when the tick ends there, MakeDevicesOutsideLock
+    // when the tick ends there (it adds to the same LinkWork). Caller holds SyncLock.
+    private static void CountKeeperWorkLocked(LinkWork work)
+    {
+        _keeperLinksMade += work.Links;
+        _keeperDevicesMade += work.Devices;
+        _keeperDevicesUnused += work.UnusedDevices;
+    }
 
     /// <summary>
-    /// For the memory-growth log line: what the screen-link keeper did since the last call (ticks, new frames copied and
-    /// refused per screen, links and devices made, lost links) and the live GPU snapshots. Resets the activity counts.
-    /// Never waits for a capture: returns "busy" when one holds the lock.
+    /// For the memory-growth log line: what the screen-link keeper did since the time it names (ticks, links and devices
+    /// made, lost links, and per screen the new frames copied, refused by the copy, or not copied for protected content
+    /// or the cursor), and the live GPU snapshots. Starts the counts again from now. Never waits for a capture: returns
+    /// "busy" when one holds the lock, and then keeps the counts and their start time for the next call.
     /// </summary>
     public static string DescribeKeeperActivity()
     {
         if (!OperatingSystem.IsWindows()) return "";
-        if (!Monitor.TryEnter(SyncLock)) return "busy (a capture or keeper tick holds the screen link)";
+        if (!Monitor.TryEnter(SyncLock)) return "busy (a capture or keeper tick holds the screen link; counts kept for the next line)";
         try
         {
-            List<string> parts = [$"{_keeperTicks} keeper ticks", $"link wanted {_linkWanted}"];
-            foreach (OutputSlot slot in _outputs)
+            DateTime now = DateTime.Now;
+            List<string> parts =
+            [
+                $"since {_keeperCountsSince:HH:mm:ss} ({(now - _keeperCountsSince).TotalMinutes:0.0} min): {_keeperTicks} keeper ticks",
+                IsLinkWanted ? "link wanted" : "link not wanted",
+                $"{_keeperLinksMade} links made, {_keeperDevicesMade} devices made, {_keeperDevicesUnused} made but freed unused, " +
+                    $"{_keeperLostLinks} links lost" + (_devicesBeingMade > 0 ? $", {_devicesBeingMade} devices being made" : "")
+            ];
+
+            foreach ((string screen, KeeperScreenCounts counts) in _keeperScreens)
             {
-                parts.Add($"{slot.DeviceName}: {slot.KeeperFramesCopied} frames copied, {slot.KeeperFramesProtected} with protected " +
-                    $"content, {slot.KeeperFramesCursor} with the cursor drawn in, link {(slot.Duplication != null ? "open" : "closed")}");
-                slot.KeeperFramesCopied = slot.KeeperFramesProtected = slot.KeeperFramesCursor = 0;
+                OutputSlot? slot = _outputs.FirstOrDefault(s => string.Equals(s.DeviceName, screen, StringComparison.OrdinalIgnoreCase));
+                parts.Add($"{screen}: {counts.Copied} frames copied, {counts.Refused} refused (format or size), " +
+                    $"{counts.Protected} with protected content, {counts.Cursor} with the cursor drawn in, link " +
+                    (slot == null ? "gone" : slot.Duplication != null ? "open" : "closed"));
+                counts.Copied = counts.Refused = counts.Protected = counts.Cursor = 0;
             }
 
-            parts.Add($"{_keeperLinksMade} links and {_keeperDevicesMade} devices made, {_keeperLostLinks} links lost");
             parts.Add($"{Volatile.Read(ref _liveSnapshotCount)} live GPU snapshots");
-            _keeperTicks = _keeperLinksMade = _keeperDevicesMade = _keeperLostLinks = 0;
+            _keeperTicks = _keeperLinksMade = _keeperDevicesMade = _keeperDevicesUnused = _keeperLostLinks = 0;
+            _keeperCountsSince = now;
             return string.Join("; ", parts);
         }
         finally
@@ -1532,9 +1573,8 @@ public static unsafe partial class DxgiDesktopCapturer
         }
         finally
         {
-            _keeperLinksMade += work.Links;
-            _keeperDevicesMade += work.Devices;
-            _keeperLostLinks += work.LostLinks;
+            // A tick that hands devices to MakeDevicesOutsideLock goes on there (with this same LinkWork): counted there.
+            if (devicesToMake == null) CountKeeperWorkLocked(work);
             _work = null;
             Monitor.Exit(SyncLock);
         }
@@ -1690,6 +1730,7 @@ public static unsafe partial class DxgiDesktopCapturer
                     DisposeQuietly(made[i].Device);
                     ReleaseQuietly(adapters[i]);
                 }
+                CountKeeperWorkLocked(work);
                 _work = null;
             }
         }
@@ -1796,11 +1837,24 @@ public static unsafe partial class DxgiDesktopCapturer
 
                 bool cursorMayBeDrawnIn = TryQueryCursorMayBeOnOutput(slot.Bounds) &&
                     (!slot.HasPointerState || !slot.SeparatePointerVisible);
-                if (info.ProtectedContentMaskedOut) slot.KeeperFramesProtected++;
-                else if (cursorMayBeDrawnIn) slot.KeeperFramesCursor++;
-                else slot.KeeperFramesCopied++;
-                slot.HasInitialFrame = !info.ProtectedContentMaskedOut && !cursorMayBeDrawnIn &&
-                    CopyDesktopResourceToCacheLocked(slot, resource);
+                KeeperScreenCounts counts = KeeperCountsLocked(slot);
+                bool copied = false;
+                if (info.ProtectedContentMaskedOut)
+                {
+                    counts.Protected++;
+                }
+                else if (cursorMayBeDrawnIn)
+                {
+                    counts.Cursor++;
+                }
+                else
+                {
+                    copied = CopyDesktopResourceToCacheLocked(slot, resource);
+                    if (copied) counts.Copied++;
+                    else counts.Refused++;
+                }
+
+                slot.HasInitialFrame = copied;
                 return true;
             }
         }
@@ -3113,12 +3167,6 @@ public static unsafe partial class DxgiDesktopCapturer
         public bool HasInitialFrame { get; set; }
         public bool HasPointerState { get; set; }
         public bool SeparatePointerVisible { get; set; }
-
-        // New frames the idle keeper took since the last memory-growth log line: copied into the cache, or refused for
-        // protected content or a cursor that may be drawn in. Written under SyncLock.
-        public int KeeperFramesCopied { get; set; }
-        public int KeeperFramesProtected { get; set; }
-        public int KeeperFramesCursor { get; set; }
 
         public bool Matches(OutputDescription desc) =>
             desc.AttachedToDesktop && desc.Rotation == Rotation &&
