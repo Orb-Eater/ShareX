@@ -83,10 +83,26 @@ internal static class SingleInstanceCommandRouter
 
     internal static void ArgumentsReceived(string[] arguments)
     {
-        IdleMemoryCoordinator.Wake();
+        // A capture started from the command line (a Stream Deck button, a script) is handled like a capture hotkey.
+        IdleMemoryCoordinator.Wake(forCapture: IsCaptureCommand(arguments));
         string formattedArguments = arguments == null ? "null" : $"\"{string.Join(" ", arguments)}\"";
         DebugHelper.WriteLine("Arguments received: " + formattedArguments);
         _ = DispatchWhenReadyAsync(arguments);
+    }
+
+    private static bool IsCaptureCommand(string[]? arguments)
+    {
+        if (arguments == null) return false;
+        foreach (string argument in arguments)
+        {
+            if (argument.Length > 1 && argument[0] == '-' &&
+                Enum.TryParse(argument.AsSpan(1), ignoreCase: true, out HotkeyType job) && IdleMemoryCoordinator.IsCaptureJob(job))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static async Task DispatchWhenReadyAsync(string[]? arguments)

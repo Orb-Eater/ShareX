@@ -568,6 +568,10 @@ internal static class IdleMemoryCoordinator
         Dispatcher.UIThread.VerifyAccess();
 
         bool acquired = false;
+        // Once this release has done its own work (overlay trim, GPU flush, maybe a heap tidy) without paging out, the
+        // pages it touched would look like the next capture's: that period is then not learned (see finally).
+        bool releaseWorked = false;
+        bool pagedOut = false;
         try
         {
             await ReleaseGate.WaitAsync(token);
@@ -589,12 +593,27 @@ internal static class IdleMemoryCoordinator
             }
 
             // Which paged-out pages the capture brought back, read before this release's own work (overlay trim, GPU
-            // flush, heap tidy) touches more of them: only the capture's pages are learned (see _hot).
-            MemoryRange[]? usedByCapture = OperatingSystem.IsWindows() && !startupRelease &&
-                Volatile.Read(ref _captureSinceRelease) != 0 && Volatile.Read(ref _otherSinceRelease) == 0
-                ? IntersectRanges(FindResidentPrivateRuns().Resident, _out) : null;
+            // flush, heap tidy) touches more of them: only the capture's pages are learned (see _hot). The address-space
+            // walk runs off the UI thread; it reads no UI state.
+            MemoryRange[]? usedByCapture = null;
+            double snapshotMs = 0;
+            if (OperatingSystem.IsWindows() && !startupRelease &&
+                Volatile.Read(ref _captureSinceRelease) != 0 && Volatile.Read(ref _otherSinceRelease) == 0)
+            {
+                long snapshotStart = System.Diagnostics.Stopwatch.GetTimestamp();
+                MemoryRange[] residentNow = (await Task.Run(() => FindResidentPrivateRuns())).Resident;
+                snapshotMs = System.Diagnostics.Stopwatch.GetElapsedTime(snapshotStart).TotalMilliseconds;
+                if (!CanReleaseOnUi(ticket, token))
+                {
+                    Interlocked.Increment(ref _releaseSkippedCount);
+                    return;
+                }
+
+                usedByCapture = IntersectRanges(residentNow, _out);
+            }
 
             // Shrink any parked reusable overlay swapchain from full desktop size down to 1x1 off-screen first.
+            releaseWorked = true;
             await RegionCaptureIntegration.TrimParkedWindowForIdleAsync();
             if (!CanReleaseOnUi(ticket, token))
             {
@@ -699,11 +718,12 @@ internal static class IdleMemoryCoordinator
                 !ShareX.Tools.MouseHighlighterManager.IsManuallyActive &&
                 !TryGetTidyWaitReason(out _, out _))
             {
-                // Learn only from a period with a capture and nothing else (never from start-up); any activity since the
-                // snapshot above would have changed the ticket and stopped this release.
+                // Learn only from a period with a capture and nothing else (never from start-up). The flags are read again
+                // here: a window opened since the snapshot sets "other" without stopping this release.
                 bool capture = Interlocked.Exchange(ref _captureSinceRelease, 0) != 0;
                 bool other = Interlocked.Exchange(ref _otherSinceRelease, 0) != 0;
-                var pagedRanges = PagePrivateDataOut(capture && !other ? usedByCapture : null);
+                var pagedRanges = PagePrivateDataOut(capture && !other ? usedByCapture : null, snapshotMs);
+                pagedOut = true;
                 bool stillQuiet;
                 lock (Sync)
                 {
@@ -763,6 +783,11 @@ internal static class IdleMemoryCoordinator
         }
         finally
         {
+            if (releaseWorked && !pagedOut)
+            {
+                Volatile.Write(ref _otherSinceRelease, 1);
+            }
+
             if (acquired)
             {
                 ReleaseGate.Release();
@@ -1047,6 +1072,8 @@ internal static class IdleMemoryCoordinator
             }
 
             Volatile.Write(ref _tidyDeferredByMouseHook, false);
+            // A full collection touches the whole live heap: those pages must not be learned as the next capture's.
+            Volatile.Write(ref _otherSinceRelease, 1);
             if (await Task.Run(TidyHeap))
             {
                 ClearDeferredTidyOnComplete(ticket, cts);
@@ -1773,8 +1800,8 @@ internal static class IdleMemoryCoordinator
         MemoryRange[]? earlier = Volatile.Read(ref _pagedOut);
         if (earlier == null) return;
         MemoryRange[] again = PagePrivateDataOut(usedByCapture: null);
-        if (again.Length == 0) return;
-        if (Interlocked.CompareExchange(ref _pagedOut, _out, earlier) != earlier)
+        // Published even when nothing new went out: the list may have dropped freed memory or gained trimmed hot pages.
+        if (Interlocked.CompareExchange(ref _pagedOut, _out, earlier) != earlier && again.Length > 0)
         {
             Prefetch(again);
         }
@@ -1817,22 +1844,23 @@ internal static class IdleMemoryCoordinator
     /// <paramref name="usedByCapture"/> (paged-out pages a capture brought back, read at the start of the release that
     /// follows a period with a capture and nothing else), those pages join the hot set first. UI thread only.
     /// </summary>
-    private static MemoryRange[] PagePrivateDataOut(MemoryRange[]? usedByCapture)
+    private static MemoryRange[] PagePrivateDataOut(MemoryRange[]? usedByCapture, double snapshotMs = 0)
     {
         (MemoryRange[] resident, MemoryRange[] committed) = FindResidentPrivateRuns();
         long hotBefore = Volatile.Read(ref _hotBytes);
         // Hot pages no longer in memory (Windows trimmed them, or the memory was freed) count as paged out, so they can
         // be learned again when a capture uses them.
         MemoryRange[] hotGone = SubtractRanges(_hot, resident);
-        MemoryRange[] hot = IntersectRanges(_hot, resident);
+        MemoryRange[] keptHot = IntersectRanges(_hot, resident);
+        MemoryRange[] hot = keptHot;
         MemoryRange[] learned = usedByCapture != null ? IntersectRanges(usedByCapture, resident) : [];
         if (learned.Length > 0)
         {
-            hot = UnionRanges(hot, learned);
+            hot = UnionRanges(keptHot, learned);
             if (TotalBytes(hot) > HotSetCapBytes)
             {
-                // Start over from this capture's own pages.
-                hot = TotalBytes(learned) <= HotSetCapBytes ? learned : [];
+                // Start over from this capture's own pages; if they alone are over the cap, keep the set as it was.
+                hot = TotalBytes(learned) <= HotSetCapBytes ? learned : keptHot;
             }
         }
 
@@ -1857,7 +1885,7 @@ internal static class IdleMemoryCoordinator
             Volatile.Write(ref _hotBytesLogged, hotNow);
             DebugHelper.WriteLine($"Idle memory: {hotNow / 1048576.0:0.0} MB kept in RAM for captures (was " +
                 $"{hotBefore / 1048576.0:0.0}), {TotalBytes(cold) / 1048576.0:0.0} MB paged out; the last capture brought back " +
-                $"{learnedBytes / 1048576.0:0.0} MB that had been paged out.");
+                $"{learnedBytes / 1048576.0:0.0} MB that had been paged out (reading that took {snapshotMs:0.0} ms).");
         }
 
         return cold;
