@@ -71,6 +71,10 @@ namespace ShareX
         private GenericUploader uploader;
         private TaskReferenceHelper taskReferenceHelper;
 
+        // Set when the after-capture editor or beautifier failed to open. The capture is still saved and copied,
+        // but it is not uploaded (the user may have meant to edit it first) and the task ends as failed.
+        private bool imageEditorOpenFailed;
+
         #region Constructors
 
         private WorkerTask(TaskSettings taskSettings)
@@ -349,7 +353,12 @@ namespace ShareX
 
                 if (!StopRequested)
                 {
-                    if (Info.IsUploadJob && TaskHelpers.IsUploadAllowed())
+                    if (Info.IsUploadJob && imageEditorOpenFailed)
+                    {
+                        DebugHelper.WriteLine("Upload skipped: the image editor failed to open.");
+                        Info.Result.IsURLExpected = false;
+                    }
+                    else if (Info.IsUploadJob && TaskHelpers.IsUploadAllowed())
                     {
                         DoUploadJob();
                     }
@@ -376,7 +385,8 @@ namespace ShareX
                 }
 
                 if ((Info.Job == TaskJob.Job || (Info.Job == TaskJob.FileUpload && Info.TaskSettings.AdvancedSettings.UseAfterCaptureTasksDuringFileUpload))
-                    && Info.TaskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.DeleteFile) && !string.IsNullOrEmpty(Info.FilePath) && File.Exists(Info.FilePath))
+                    && Info.TaskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.DeleteFile) && !imageEditorOpenFailed
+                    && !string.IsNullOrEmpty(Info.FilePath) && File.Exists(Info.FilePath))
                 {
                     File.Delete(Info.FilePath);
                 }
@@ -540,6 +550,13 @@ namespace ShareX
             Info.Result.Errors.Add(error);
         }
 
+        private void OnImageEditorOpenFailed(Exception e)
+        {
+            imageEditorOpenFailed = true;
+            TaskHelpers.ReportImageEditorOpenError(e);
+            AddErrorMessage(Strings.TaskHelpers_ImageEditorOpenFailed + " " + e.Message);
+        }
+
         private bool DoThreadJob()
         {
             if (Info.IsUploadJob && Info.TaskSettings.AdvancedSettings.AutoClearClipboard)
@@ -620,7 +637,7 @@ namespace ShareX
                 }
                 catch (Exception e)
                 {
-                    TaskHelpers.ReportImageEditorOpenError(e);
+                    OnImageEditorOpenFailed(e);
                 }
             }
 
@@ -657,7 +674,7 @@ namespace ShareX
                 }
                 catch (Exception e)
                 {
-                    TaskHelpers.ReportImageEditorOpenError(e);
+                    OnImageEditorOpenFailed(e);
                 }
             }
 

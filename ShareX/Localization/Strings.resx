@@ -2337,6 +2337,9 @@ Do you want to abort the active screen recording?</value>
     <value>File does not exist:
 {0}</value>
   </data>
+  <data name="TaskHelpers_ImageEditorOpenFailed" xml:space="preserve">
+    <value>Failed to open image editor.</value>
+  </data>
   <data name="TaskHelpers_OpenQuickScreenColorPicker_Copied_to_clipboard___0_" xml:space="preserve">
     <value>Copied to clipboard: {0}</value>
   </data>
