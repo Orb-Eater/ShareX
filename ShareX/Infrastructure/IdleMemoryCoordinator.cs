@@ -108,10 +108,12 @@ internal static class IdleMemoryCoordinator
     private static int _captureSinceRelease;
     private static int _otherSinceRelease = 1;
 
-    /// <summary>Above this the hot set starts over from the last capture's pages (the cap keeps a long session with
-    /// many different jobs from slowly keeping everything).</summary>
+    /// <summary>Maximum private RAM kept in the hot set (the cap keeps a long session with many different jobs from
+    /// slowly keeping everything). On overflow, existing hot pages are kept and newly learned pages fill only the
+    /// remaining headroom up to this cap.</summary>
     internal const long HotSetCapBytes = 64L * 1024 * 1024;
-    // Below this a hot set is too small to stand for a capture (cut by Windows or by a cap reset): captures still prefetch.
+    // Below this a hot set is too small to stand for a capture (for example before the first capture or after Windows
+    // trims or GC frees most of it): captures still prefetch.
     private const long HotSetMinBytes = 4L * 1024 * 1024;
     internal static long HotBytes => Volatile.Read(ref _hotBytes);
 
@@ -1852,17 +1854,8 @@ internal static class IdleMemoryCoordinator
         // be learned again when a capture uses them.
         MemoryRange[] hotGone = SubtractRanges(_hot, resident);
         MemoryRange[] keptHot = IntersectRanges(_hot, resident);
-        MemoryRange[] hot = keptHot;
         MemoryRange[] learned = usedByCapture != null ? IntersectRanges(usedByCapture, resident) : [];
-        if (learned.Length > 0)
-        {
-            hot = UnionRanges(keptHot, learned);
-            if (TotalBytes(hot) > HotSetCapBytes)
-            {
-                // Start over from this capture's own pages; if they alone are over the cap, keep the set as it was.
-                hot = TotalBytes(learned) <= HotSetCapBytes ? learned : keptHot;
-            }
-        }
+        MemoryRange[] hot = MergeHotSet(keptHot, learned, HotSetCapBytes);
 
         _hot = hot;
         Volatile.Write(ref _hotBytes, TotalBytes(hot));
@@ -2003,6 +1996,87 @@ internal static class IdleMemoryCoordinator
             }
         }
         return result.ToArray();
+    }
+
+    // Combines surviving hot pages (keptHot) with newly learned capture pages without exceeding capBytes.
+    // On overflow, keptHot is preserved (not wiped) and newly learned pages fill only the remaining headroom up to
+    // capBytes; any learned pages that do not fit stay cold so PagePrivateDataOut keeps tracking them in _out.
+    // Both inputs must be address-ordered and non-overlapping; so is the result.
+    private static MemoryRange[] MergeHotSet(MemoryRange[] keptHot, MemoryRange[] learned, long capBytes = HotSetCapBytes)
+    {
+        if (capBytes <= 0)
+        {
+            return [];
+        }
+
+        long keptBytes = TotalBytes(keptHot);
+        if (keptBytes > capBytes)
+        {
+            return TakeUpToBytes(keptHot, capBytes);
+        }
+
+        if (learned.Length == 0)
+        {
+            return keptHot;
+        }
+
+        MemoryRange[] combined = UnionRanges(keptHot, learned);
+        if (TotalBytes(combined) <= capBytes)
+        {
+            return combined;
+        }
+
+        long headroom = capBytes - keptBytes;
+        if (headroom <= 0)
+        {
+            return keptHot;
+        }
+
+        MemoryRange[] newPages = SubtractRanges(learned, keptHot);
+        MemoryRange[] added = TakeUpToBytes(newPages, headroom);
+        return added.Length > 0 ? UnionRanges(keptHot, added) : keptHot;
+    }
+
+    // Returns a prefix of ranges totaling at most maxBytes, preserving address order and non-overlapping layout.
+    private static MemoryRange[] TakeUpToBytes(MemoryRange[] ranges, long maxBytes)
+    {
+        if (maxBytes <= 0 || ranges.Length == 0)
+        {
+            return [];
+        }
+
+        List<MemoryRange> taken = [];
+        long remaining = maxBytes;
+        foreach (MemoryRange range in ranges)
+        {
+            long length = (long)range.NumberOfBytes;
+            if (length <= 0)
+            {
+                continue;
+            }
+
+            if (length <= remaining)
+            {
+                taken.Add(range);
+                remaining -= length;
+            }
+            else
+            {
+                taken.Add(new MemoryRange
+                {
+                    VirtualAddress = range.VirtualAddress,
+                    NumberOfBytes = (IntPtr)remaining
+                });
+                break;
+            }
+
+            if (remaining == 0)
+            {
+                break;
+            }
+        }
+
+        return taken.ToArray();
     }
 
     [StructLayout(LayoutKind.Sequential)]
