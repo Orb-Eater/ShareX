@@ -1362,7 +1362,10 @@ public static unsafe partial class DxgiDesktopCapturer
     // What the idle keeper did since _keeperCountsSince (see DescribeKeeperActivity). All written under SyncLock. The
     // per-screen counts are kept by screen name, not on the OutputSlot, so re-reading the screens does not drop them.
     private static int _keeperTicks, _keeperLinksMade, _keeperDevicesMade, _keeperDevicesUnused, _keeperLostLinks;
+    // When the counts started: the clock time for the text, and a steady tick count for how long ago (a clock or
+    // daylight-saving change does not bend it).
     private static DateTime _keeperCountsSince = DateTime.Now;
+    private static long _keeperCountsSinceTicks = Environment.TickCount64;
     private static readonly Dictionary<string, KeeperScreenCounts> _keeperScreens = new(StringComparer.OrdinalIgnoreCase);
 
     private sealed class KeeperScreenCounts
@@ -1393,10 +1396,11 @@ public static unsafe partial class DxgiDesktopCapturer
     }
 
     /// <summary>
-    /// For the memory-growth log line: what the screen-link keeper did since the time it names (ticks, links and devices
-    /// made, lost links, and per screen the new frames copied, refused by the copy, or not copied for protected content
-    /// or the cursor), and the live GPU snapshots. Starts the counts again from now. Never waits for a capture: returns
-    /// "busy" when one holds the lock, and then keeps the counts and their start time for the next call.
+    /// For the memory-growth log line: what the screen-link keeper did since the time it names (ticks that got past its
+    /// guard, links and devices made, lost links, and per screen the new frames copied, refused by the copy, or not copied
+    /// for protected content or the cursor), and the live GPU snapshots. Lists every screen read now, also one without
+    /// new frames, and a screen that is gone once more, then drops it. Starts the counts again from now. Never waits for a
+    /// capture: returns "busy" when one holds the lock, and then keeps the counts and their start time for the next call.
     /// </summary>
     public static string DescribeKeeperActivity()
     {
@@ -1405,14 +1409,18 @@ public static unsafe partial class DxgiDesktopCapturer
         try
         {
             DateTime now = DateTime.Now;
+            long nowTicks = Environment.TickCount64;
+            foreach (OutputSlot slot in _outputs) KeeperCountsLocked(slot);
             List<string> parts =
             [
-                $"since {_keeperCountsSince:HH:mm:ss} ({(now - _keeperCountsSince).TotalMinutes:0.0} min): {_keeperTicks} keeper ticks",
+                $"since {_keeperCountsSince:HH:mm:ss} ({(nowTicks - _keeperCountsSinceTicks) / 60_000.0:0.0} min): " +
+                    $"{_keeperTicks} keeper ticks that ran",
                 IsLinkWanted ? "link wanted" : "link not wanted",
                 $"{_keeperLinksMade} links made, {_keeperDevicesMade} devices made, {_keeperDevicesUnused} made but freed unused, " +
                     $"{_keeperLostLinks} links lost" + (_devicesBeingMade > 0 ? $", {_devicesBeingMade} devices being made" : "")
             ];
 
+            List<string>? gone = null;
             foreach ((string screen, KeeperScreenCounts counts) in _keeperScreens)
             {
                 OutputSlot? slot = _outputs.FirstOrDefault(s => string.Equals(s.DeviceName, screen, StringComparison.OrdinalIgnoreCase));
@@ -1420,11 +1428,18 @@ public static unsafe partial class DxgiDesktopCapturer
                     $"{counts.Protected} with protected content, {counts.Cursor} with the cursor drawn in, link " +
                     (slot == null ? "gone" : slot.Duplication != null ? "open" : "closed"));
                 counts.Copied = counts.Refused = counts.Protected = counts.Cursor = 0;
+                if (slot == null) (gone ??= []).Add(screen);
+            }
+
+            if (gone != null)
+            {
+                foreach (string screen in gone) _keeperScreens.Remove(screen);
             }
 
             parts.Add($"{Volatile.Read(ref _liveSnapshotCount)} live GPU snapshots");
             _keeperTicks = _keeperLinksMade = _keeperDevicesMade = _keeperDevicesUnused = _keeperLostLinks = 0;
             _keeperCountsSince = now;
+            _keeperCountsSinceTicks = nowTicks;
             return string.Join("; ", parts);
         }
         finally

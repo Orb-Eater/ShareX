@@ -46,8 +46,10 @@ namespace ShareX;
 /// <see cref="StepBytes"/> above the last line (or above the lowest reading since then), it writes one log line from
 /// the timer thread: the memory, the allocation sizes holding the most committed memory (a picture-sized block that
 /// keeps coming back points at its maker), this process's graphics memory, what the screen-link keeper did (with the
-/// period its counts cover), and the open ShareX windows (from the UI thread, waited for at most a second). Changes
-/// nothing; quiet while memory stays normal; nothing starts or is written once <see cref="Stop"/> ran.
+/// period its counts cover), and the open ShareX windows (from the UI thread, waited for at most a second). A part that
+/// cannot be read says so in its place; the starting point moves only once a line is written. Changes nothing; quiet
+/// while memory stays normal. Nothing starts once <see cref="Stop"/> ran; a check already running ends at its next step
+/// without writing, and Stop waits for it (at most <see cref="StopWaitMs"/>).
 /// </summary>
 internal static class MemoryGrowthLog
 {
@@ -62,17 +64,20 @@ internal static class MemoryGrowthLog
     private static int _stopped;
     private static readonly CancellationTokenSource StopSource = new();
     private static int _checking;
-    // The reading growth is measured from: the last line, or the lowest reading since then. Only the timer callback
-    // (one at a time, _checking) and Start (before the timer runs) write them.
+    // The reading growth is measured from (start-up, the last line, or the lowest reading since one of them): its clock
+    // time for the line, a steady tick count for how long ago (a clock or daylight-saving change does not bend it), and
+    // what it is. Only Start (before the timer runs) and the timer callback (one at a time, _checking) write them.
     private static long _baseline;
     private static DateTime _baselineTime;
+    private static long _baselineTicks;
+    private static string _baselineName = "";
+    private static bool _lineWritten;
 
     internal static void Start()
     {
         // Not after Stop: ShareX can start closing while start-up still awaits (Program.StartApplicationAsync).
         if (!OperatingSystem.IsWindows() || Volatile.Read(ref _stopped) != 0 || ApplicationLifecycle.IsClosing) return;
 
-        SetBaseline(GetCommittedBytes());
         Timer timer = new(static _ => Check(), null, Timeout.Infinite, Timeout.Infinite);
         if (Interlocked.CompareExchange(ref _timer, timer, null) != null)
         {
@@ -87,6 +92,7 @@ internal static class MemoryGrowthLog
             return;
         }
 
+        SetBaseline(GetCommittedBytes(), "the reading at start-up");
         try
         {
             timer.Change(CheckIntervalMs, CheckIntervalMs);
@@ -119,11 +125,13 @@ internal static class MemoryGrowthLog
         }
     }
 
-    private static void SetBaseline(long committed)
+    private static void SetBaseline(long committed, string name)
     {
         if (committed <= 0) return;
         Volatile.Write(ref _baseline, committed);
         _baselineTime = DateTime.Now;
+        _baselineTicks = Environment.TickCount64;
+        _baselineName = name;
     }
 
     private static void Check()
@@ -139,38 +147,64 @@ internal static class MemoryGrowthLog
             if (baseline == 0 || committed < baseline)
             {
                 // No reading yet, or memory went down: measure growth from here.
-                SetBaseline(committed);
+                SetBaseline(committed, baseline == 0 ? "the first reading"
+                    : _lineWritten ? "the lowest reading since the last line" : "the lowest reading since start-up");
                 return;
             }
 
             if (committed - baseline < StepBytes) return;
 
-            DateTime from = _baselineTime;
-            SetBaseline(committed);
-            string blocks = DescribeLargestBlocks();
+            // Each part is read on its own: one that fails says so in its place, and the line still goes out.
+            string blocks = ReadPart(() => DescribeLargestBlocks(stop));
             stop.ThrowIfCancellationRequested();
             string gpu = DescribeGpuMemory();
             stop.ThrowIfCancellationRequested();
-            string keeper = DxgiDesktopCapturer.DescribeKeeperActivity();
+            string keeper = ReadPart(DxgiDesktopCapturer.DescribeKeeperActivity);
             string windows = ReadWindowList(stop);
             stop.ThrowIfCancellationRequested();
 
             DebugHelper.WriteLine($"Memory growth: {committed / 1048576:N0} MB committed, up {(committed - baseline) / 1048576:N0} MB " +
-                $"from {baseline / 1048576:N0} MB at {from:HH:mm:ss} ({(DateTime.Now - from).TotalMinutes:0.0} min ago; the last line " +
-                $"or the lowest reading since). Allocation sizes holding the most committed private memory (size x count): {blocks}. " +
+                $"from {baseline / 1048576:N0} MB at {_baselineTime:HH:mm:ss} " +
+                $"({(Environment.TickCount64 - _baselineTicks) / 60_000.0:0.0} min ago, {_baselineName}). " +
+                $"Allocation sizes holding the most committed private memory (size x count): {blocks}. " +
                 $"Graphics memory of ShareX: {gpu}. Screen link {keeper}. Open windows: {windows}.");
+
+            // Only now: a check that failed before writing leaves the starting point, so the next check tries again.
+            _lineWritten = true;
+            SetBaseline(committed, "the reading of the last line");
         }
         catch (OperationCanceledException)
         {
             // Stopped (ShareX is closing): no line.
         }
-        catch (Exception ex)
+        catch (Exception ex) when (Volatile.Read(ref _stopped) == 0)
         {
             DebugHelper.WriteException(ex, "Memory growth check failed.");
+        }
+        catch (Exception)
+        {
+            // Failed after Stop (ShareX is closing): nothing more is written.
         }
         finally
         {
             Volatile.Write(ref _checking, 0);
+        }
+    }
+
+    // One part of the line: its text, or "not read (the error)" when reading it failed. A stop still ends the check.
+    private static string ReadPart(Func<string> read)
+    {
+        try
+        {
+            return read();
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return "not read (" + ex.GetType().Name + ")";
         }
     }
 
@@ -242,13 +276,16 @@ internal static class MemoryGrowthLog
     }
 
     // Committed private memory grouped by allocation, then by allocation size (rounded to 64 KB, as VirtualAlloc
-    // reserves): the six sizes holding the most memory, as "size x count".
-    private static string DescribeLargestBlocks()
+    // reserves): the six sizes holding the most memory, as "size x count". A stop ends the walk (it can be long when
+    // memory is split into very many allocations).
+    private static string DescribeLargestBlocks(CancellationToken stop)
     {
         Dictionary<long, long> perAllocation = [];
         int infoSize = Marshal.SizeOf<MemoryBasicInformation>();
+        int regions = 0;
         for (long address = 0; VirtualQuery((IntPtr)address, out MemoryBasicInformation region, (IntPtr)infoSize) != IntPtr.Zero;)
         {
+            if ((++regions & 0xFFF) == 0) stop.ThrowIfCancellationRequested();
             if (region.State == MemCommit && region.Type == MemPrivate)
             {
                 long allocation = (long)region.AllocationBase;
