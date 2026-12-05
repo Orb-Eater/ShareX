@@ -110,14 +110,17 @@ namespace ShareX.ImageEditor.Integration
         private static SKBitmap? ShowEditorDialogCore(SKBitmap? imageBitmap, ImageEditorOptions options, ImageEditorCallbacks? events,
             bool taskMode, string? imageFilePath, bool openBackgroundPanel)
         {
-            TaskCompletionSource<SKBitmap?> tcs = new TaskCompletionSource<SKBitmap?>();
+            TaskCompletionSource<SKBitmap?> tcs = new TaskCompletionSource<SKBitmap?>(TaskCreationOptions.RunContinuationsAsynchronously);
 
             Dispatcher.UIThread.Post(() =>
             {
+                EditorWindow? createdWindow = null;
+
                 try
                 {
                     InitializeOnUiThread();
                     EditorWindow window = new EditorWindow(options);
+                    createdWindow = window;
 
                     if (imageBitmap != null)
                     {
@@ -173,6 +176,24 @@ namespace ShareX.ImageEditor.Integration
                 catch (Exception ex)
                 {
                     tcs.TrySetException(ex);
+
+                    if (createdWindow != null)
+                    {
+                        try
+                        {
+                            if (createdWindow.IsVisible)
+                            {
+                                createdWindow.Close();
+                            }
+                            else
+                            {
+                                (createdWindow.DataContext as IDisposable)?.Dispose();
+                            }
+                        }
+                        catch
+                        {
+                        }
+                    }
                 }
             });
 

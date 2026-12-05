@@ -1549,23 +1549,47 @@ namespace ShareX
         // Takes ownership of bmp; the editor works on its own copy.
         public static void AnnotateImageAsync(Bitmap bmp, string filePath, TaskSettings taskSettings)
         {
+            Bitmap bmpResult = null;
             ThreadWorker worker = new ThreadWorker();
 
             worker.DoWork += () =>
             {
                 using Bitmap source = bmp;
-                bmp = AnnotateImage(source, filePath, taskSettings);
+
+                try
+                {
+                    bmpResult = AnnotateImage(source, filePath, taskSettings);
+                }
+                catch (Exception e)
+                {
+                    ReportImageEditorOpenError(e);
+                }
             };
 
             worker.Completed += () =>
             {
-                if (bmp != null)
+                if (bmpResult != null)
                 {
-                    UploadManager.RunImageTask(bmp, taskSettings);
+                    UploadManager.RunImageTask(bmpResult, taskSettings);
                 }
             };
 
             worker.Start(ApartmentState.STA);
+        }
+
+        internal static void ReportImageEditorOpenError(Exception e)
+        {
+            DebugHelper.WriteException(e, "Failed to open image editor.");
+
+            try
+            {
+                MessageBox.Show("Failed to open image editor.\r\n\r\n" + e, "ShareX - " + ShareX.HelpersLib.Localization.Strings.Error,
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            catch (Exception dialogException)
+            {
+                DebugHelper.WriteException(dialogException, "Failed to display image editor error dialog.");
+            }
         }
 
         public static Bitmap AnnotateImage(Bitmap bmp, string filePath, TaskSettings taskSettings, bool taskMode = false)
@@ -1787,7 +1811,14 @@ namespace ShareX
                 {
                     using (bmp)
                     {
-                        bmpResult = AnnotateImageModern(bmp, filePath, taskSettings, openBackgroundPanel: true);
+                        try
+                        {
+                            bmpResult = AnnotateImageModern(bmp, filePath, taskSettings, openBackgroundPanel: true);
+                        }
+                        catch (Exception e)
+                        {
+                            ReportImageEditorOpenError(e);
+                        }
                     }
                 };
 
@@ -1809,14 +1840,9 @@ namespace ShareX
             {
                 if (taskSettings == null) taskSettings = TaskSettings.GetDefaultTaskSettings();
 
-                try
-                {
-                    return AnnotateImageModern(bmp, null, taskSettings, taskMode: true, openBackgroundPanel: true);
-                }
-                finally
-                {
-                    bmp.Dispose();
-                }
+                Bitmap result = AnnotateImageModern(bmp, null, taskSettings, taskMode: true, openBackgroundPanel: true);
+                bmp.Dispose();
+                return result;
             }
 
             return null;
