@@ -51,8 +51,9 @@ internal static class WindowsClipboard
         Open(window);
         try
         {
-            // 0 is a real value: the count of clipboard changes since sign-in starts at 0 (it was taken for "no access",
-            // so the first copy after every restart failed). Without clipboard access OpenClipboard fails instead.
+            // 0 is a real value: the count of clipboard changes since sign-in starts at 0. It was taken for "no access", so
+            // a copy made before anything else had been copied since a restart failed (log 2026-12-04 15:46). Without
+            // clipboard access OpenClipboard fails instead.
             return new(version, NativeMethods.GetClipboardSequenceNumber());
         }
         finally { NativeMethods.CloseClipboard(); }

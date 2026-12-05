@@ -128,7 +128,15 @@ namespace ShareX
                 UpdateBusySnapshot();
                 if (task.Status != TaskStatus.History)
                 {
-                    IdleMemoryCoordinator.NotifyCaptureActivity();
+                    // A screenshot's own task (save, copy, upload) is part of the capture; file, text and URL jobs are not.
+                    if (task.Info.Job == TaskJob.Job && task.Info.DataType == EDataType.Image)
+                    {
+                        IdleMemoryCoordinator.NotifyCaptureActivity();
+                    }
+                    else
+                    {
+                        IdleMemoryCoordinator.NotifyOtherActivity();
+                    }
                 }
 
                 if (task.Status != TaskStatus.History)
