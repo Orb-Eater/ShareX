@@ -66,6 +66,7 @@ namespace ShareX.ImageEditor.Presentation.Views
             vm.DeselectRequested += OnDeselectRequested;
             vm.CanvasFocusRequested += OnCanvasFocusRequested;
             vm.CommitActiveTextEditorsRequested += OnCommitActiveTextEditorsRequested;
+            vm.ExitActionsStarting += OnExitActionsStarting;
 
             if (vm.IsSettingsPanelOpen)
             {
@@ -106,6 +107,7 @@ namespace ShareX.ImageEditor.Presentation.Views
             vm.DeselectRequested -= OnDeselectRequested;
             vm.CanvasFocusRequested -= OnCanvasFocusRequested;
             vm.CommitActiveTextEditorsRequested -= OnCommitActiveTextEditorsRequested;
+            vm.ExitActionsStarting -= OnExitActionsStarting;
             vm.DetachEditorCore(_editorCore);
         }
 

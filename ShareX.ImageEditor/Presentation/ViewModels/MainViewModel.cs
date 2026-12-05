@@ -143,6 +143,8 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
         public event EventHandler? DeselectRequested;
         public event EventHandler? CanvasFocusRequested;
         public event EventHandler? CommitActiveTextEditorsRequested;
+        /// <summary>Raised when the exit actions (save and/or copy on close) start.</summary>
+        public event EventHandler? ExitActionsStarting;
         public event EventHandler? PasteRequested;
         public event EventHandler? DuplicateRequested;
         public event EventHandler? CutAnnotationRequested;
@@ -215,7 +217,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
                 return;
             }
 
-            CommitActiveTextEditorsRequested?.Invoke(this, EventArgs.Empty);
+            CommitOpenTextEditors();
             TaskResult = EditorTaskResult.Continue;
             CloseRequested?.Invoke(this, EventArgs.Empty);
         }
@@ -249,7 +251,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
                 CloseModal();
             }
 
-            CommitActiveTextEditorsRequested?.Invoke(this, EventArgs.Empty);
+            CommitOpenTextEditors();
 
             TaskResult = EditorTaskResult.Cancel;
 
@@ -285,17 +287,37 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
                 return;
             }
 
-            CommitActiveTextEditorsRequested?.Invoke(this, EventArgs.Empty);
+            // The task action took its picture before this point. A text or speech-balloon editor opened since then
+            // (for example while a slow save ran) holds text that is in no output yet.
+            long versionBeforeCommit = _clipboardChangeVersion;
+            CommitOpenTextEditors();
+            bool commitChangedPicture = _clipboardChangeVersion != versionBeforeCommit;
+            bool exitCopy = !UseContinueWorkflow && HasPreviewImage && _hasUnsavedClipboardChanges && Options.AutoCopyImageToClipboardOnExit && CanCopy();
+
+            if (commitChangedPicture && !exitCopy)
+            {
+                // Nothing would keep the new text: stay open instead of closing it away.
+                return;
+            }
 
             TaskResult = EditorTaskResult.Cancel;
 
-            if (!UseContinueWorkflow && HasPreviewImage && _hasUnsavedClipboardChanges && Options.AutoCopyImageToClipboardOnExit && CanCopy())
+            if (exitCopy)
             {
                 _ = CloseWithExitActionsAsync(saveFirst: false);
                 return;
             }
 
             CloseRequested?.Invoke(this, EventArgs.Empty);
+        }
+
+        /// <summary>
+        /// Commits open text and speech-balloon editors (as losing focus does), so the picture a close or task action
+        /// takes next holds their text.
+        /// </summary>
+        private void CommitOpenTextEditors()
+        {
+            CommitActiveTextEditorsRequested?.Invoke(this, EventArgs.Empty);
         }
 
         public void RequestCopyToClipboard()
@@ -374,6 +396,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
             }
 
             _isClosingWithExitActions = true;
+            ExitActionsStarting?.Invoke(this, EventArgs.Empty);
             try
             {
                 if (saveFirst && !UseContinueWorkflow && HasPreviewImage && IsDirty && CanSave())
@@ -430,6 +453,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
             }
 
             _isClosingWithExitActions = true;
+            ExitActionsStarting?.Invoke(this, EventArgs.Empty);
             try
             {
                 if (saveFirst && HasPreviewImage && CanSave())
@@ -1534,6 +1558,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
         [RelayCommand(CanExecute = nameof(CanCopy))]
         private async Task Copy()
         {
+            CommitOpenTextEditors();
             if (!await TryCopyToClipboardAsync()) return;
             ShowTaskActionNotification(Strings.MainViewModel_ImageCopiedToClipboard, EditorIcons.ActionCopy);
             CloseAfterTaskActionIfEnabled();
@@ -1542,6 +1567,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
         [RelayCommand(CanExecute = nameof(CanSave))]
         private async Task Save()
         {
+            CommitOpenTextEditors();
             string? savedPath = await RequestSaveAsync();
             if (string.IsNullOrWhiteSpace(savedPath)) return;
             ShowSaveNotification(savedPath, EditorIcons.ActionSave);
@@ -1551,6 +1577,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
         [RelayCommand(CanExecute = nameof(CanSaveAs))]
         private async Task SaveAs()
         {
+            CommitOpenTextEditors();
             string? savedPath = await RequestSaveAsAsync();
             if (string.IsNullOrWhiteSpace(savedPath)) return;
             ShowSaveNotification(savedPath, EditorIcons.ActionSaveAs);
@@ -1560,6 +1587,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
         [RelayCommand(CanExecute = nameof(CanPrint))]
         private void Print()
         {
+            CommitOpenTextEditors();
             _printRequested?.Invoke();
             ShowTaskActionNotification(Strings.MainViewModel_ImagePrinted, EditorIcons.ActionPrint);
             CloseAfterTaskActionIfEnabled();
@@ -1568,6 +1596,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
         [RelayCommand(CanExecute = nameof(CanPinToScreen))]
         private void PinToScreen()
         {
+            CommitOpenTextEditors();
             _pinRequested?.Invoke();
             ShowTaskActionNotification(Strings.MainViewModel_ImagePinnedToScreen, EditorIcons.ActionPinToScreen);
             CloseAfterTaskActionIfEnabled();
@@ -1576,6 +1605,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
         [RelayCommand(CanExecute = nameof(CanUpload))]
         private async Task Upload()
         {
+            CommitOpenTextEditors();
             _uploadRequested?.Invoke();
             ShowTaskActionNotification(Strings.MainViewModel_ImageIsUploading, EditorIcons.ActionUpload);
             CloseAfterTaskActionIfEnabled();

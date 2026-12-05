@@ -1961,6 +1961,16 @@ namespace ShareX.ImageEditor.Presentation.Views
             QueueAutoCopyImageToClipboard(vm);
         }
 
+        private void OnExitActionsStarting(object? sender, EventArgs e)
+        {
+            // The exit copy will copy the final picture: drop a per-edit auto-copy still waiting, so the two cannot
+            // both run (the exit save's await would otherwise let the per-edit copy run beside the exit copy).
+            if (sender is MainViewModel vm && vm.Options.AutoCopyImageToClipboardOnExit)
+            {
+                _pendingAutoCopyImageVersion++;
+            }
+        }
+
         /// <summary>
         /// Runs a core event's UI update on a later dispatcher turn, as a plain Dispatcher.Post does, but keeps it in a
         /// queue so that FlushPendingEditorSync can run it sooner. Each update runs once, with its own values, in order.
