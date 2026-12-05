@@ -609,11 +609,18 @@ namespace ShareX
 
             if (Info.TaskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.BeautifyImage))
             {
-                Image = TaskHelpers.BeautifyImage(Image, Info.TaskSettings);
-
-                if (Image == null)
+                try
                 {
-                    return false;
+                    Image = TaskHelpers.BeautifyImage(Image, Info.TaskSettings);
+
+                    if (Image == null)
+                    {
+                        return false;
+                    }
+                }
+                catch (Exception e)
+                {
+                    TaskHelpers.ReportImageEditorOpenError(e);
                 }
             }
 
@@ -630,11 +637,27 @@ namespace ShareX
 
             if (Info.TaskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.AnnotateImage))
             {
-                Image = TaskHelpers.AnnotateImage(Image, null, Info.TaskSettings, true);
-
-                if (Image == null)
+                try
                 {
-                    return false;
+                    Bitmap annotatedImage = TaskHelpers.AnnotateImage(Image, null, Info.TaskSettings, true);
+
+                    if (annotatedImage == null)
+                    {
+                        Image.Dispose();
+                        Image = null;
+                        return false;
+                    }
+
+                    if (!ReferenceEquals(annotatedImage, Image))
+                    {
+                        Image.Dispose();
+                    }
+
+                    Image = annotatedImage;
+                }
+                catch (Exception e)
+                {
+                    TaskHelpers.ReportImageEditorOpenError(e);
                 }
             }
 
