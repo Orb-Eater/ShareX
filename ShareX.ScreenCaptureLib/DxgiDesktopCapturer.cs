@@ -135,7 +135,7 @@ public static unsafe partial class DxgiDesktopCapturer
         public string Describe()
         {
             List<string> parts = [];
-            if (LockWaitMs >= 1) parts.Add($"waited {LockWaitMs:0.0} ms for the screen keeper");
+            if (LockWaitMs >= 1) parts.Add($"waited {LockWaitMs:0.0} ms for the screen link (keeper or another capture)");
             if (ScreensRead) parts.Add($"screens read again {ScreensMs:0.0} ms");
             if (Devices > 0) parts.Add($"{Devices} graphics device{(Devices == 1 ? "" : "s")} made {DevicesMs:0.0} ms");
             if (Links > 0)
@@ -1451,7 +1451,8 @@ public static unsafe partial class DxgiDesktopCapturer
             if (_shutdown || !_linkWanted) return;
             ResetCursorExtentLocked();
             bool retryAllowed = Stopwatch.GetTimestamp() >= Volatile.Read(ref _linkRetryAfter);
-            if (!_topologyInitialized || Volatile.Read(ref _generation) != _topologyGeneration)
+            // A graphics adapter change (remote session, driver update) shows only as a factory that is no longer current.
+            if (!_topologyInitialized || Volatile.Read(ref _generation) != _topologyGeneration || _factory?.IsCurrent == false)
             {
                 if (!retryAllowed) return;
                 if (!EnsureTopologyLocked(out _))
@@ -1506,7 +1507,8 @@ public static unsafe partial class DxgiDesktopCapturer
             Monitor.Exit(SyncLock);
         }
 
-        // Rare (after an unlock, a screen change or a fullscreen app): one line, so a slow capture can be matched to it.
+        // After an unlock, a screen change, a screen waking or a fullscreen app closing: one line, so a slow capture can
+        // be matched to it.
         if (work.RebuiltAnything)
         {
             DebugHelper.WriteLine($"Screen link renewed while idle in {MsSince(tickStart):0.0} ms: {work.Describe()}.");
@@ -1535,7 +1537,9 @@ public static unsafe partial class DxgiDesktopCapturer
 
         if (result.Code == DXGI_ERROR_ACCESS_LOST)
         {
-            slot.ReleaseDuplication();
+            // The last picture is from before the switch and will not be used: its graphics memory goes now, not after
+            // the lock screen or UAC prompt is gone.
+            slot.ReleaseTransient();
             return true;
         }
 
