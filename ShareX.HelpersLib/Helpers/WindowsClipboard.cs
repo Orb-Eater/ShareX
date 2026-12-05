@@ -51,9 +51,9 @@ internal static class WindowsClipboard
         Open(window);
         try
         {
-            uint sequence = NativeMethods.GetClipboardSequenceNumber();
-            if (sequence == 0) throw new InvalidOperationException("Clipboard sequence is unavailable.");
-            return new(version, sequence);
+            // 0 is a real value: the count of clipboard changes since sign-in starts at 0 (it was taken for "no access",
+            // so the first copy after every restart failed). Without clipboard access OpenClipboard fails instead.
+            return new(version, NativeMethods.GetClipboardSequenceNumber());
         }
         finally { NativeMethods.CloseClipboard(); }
     }
@@ -63,9 +63,8 @@ internal static class WindowsClipboard
     internal static Intent RegisterFast()
     {
         long version = Interlocked.Increment(ref requestVersion);
-        uint sequence = NativeMethods.GetClipboardSequenceNumber();
-        if (sequence == 0) throw new InvalidOperationException("Clipboard sequence is unavailable.");
-        return new(version, sequence);
+        // 0 is a real value (no clipboard change since sign-in); see Register.
+        return new(version, NativeMethods.GetClipboardSequenceNumber());
     }
 
     internal static bool Commit(IntPtr window, Intent intent, ClipboardHelpers.PreparedClipboardImage image)
