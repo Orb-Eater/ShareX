@@ -133,7 +133,9 @@ public partial class NotificationWindow : Window
             return;
         }
 
-        if (config.Image == null && !string.IsNullOrEmpty(config.FilePath))
+        // Only image files get a preview: a video or other file (a screen recording) failed to decode and logged an error
+        // twice per toast.
+        if (config.Image == null && !string.IsNullOrEmpty(config.FilePath) && FileHelpers.IsImageFile(config.FilePath))
         {
             config.Image = SkiaImageHelpers.LoadImage(config.FilePath);
         }
@@ -291,7 +293,7 @@ public partial class NotificationWindow : Window
     {
         DrawingBitmap? source = config.Image;
 
-        if (source == null && !string.IsNullOrEmpty(config.FilePath))
+        if (source == null && !string.IsNullOrEmpty(config.FilePath) && FileHelpers.IsImageFile(config.FilePath))
         {
             source = SkiaImageHelpers.LoadImage(config.FilePath);
             config.Image = source;
