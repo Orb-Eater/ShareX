@@ -1451,7 +1451,8 @@ public static unsafe partial class DxgiDesktopCapturer
             if (_shutdown || !_linkWanted) return;
             ResetCursorExtentLocked();
             bool retryAllowed = Stopwatch.GetTimestamp() >= Volatile.Read(ref _linkRetryAfter);
-            // A graphics adapter change (remote session, driver update) shows only as a factory that is no longer current.
+            // A graphics adapter change that comes without a screen change (a remote session) shows as a factory that is no
+            // longer current.
             if (!_topologyInitialized || Volatile.Read(ref _generation) != _topologyGeneration || _factory?.IsCurrent == false)
             {
                 if (!retryAllowed) return;
