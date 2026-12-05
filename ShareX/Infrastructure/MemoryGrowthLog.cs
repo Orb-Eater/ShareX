@@ -50,6 +50,8 @@ namespace ShareX;
 /// cannot be read says so in its place; the starting point moves only once a line is written. Changes nothing; quiet
 /// while memory stays normal. Nothing starts once <see cref="Stop"/> ran. A check already running ends at its next step
 /// without writing; one already writing its line finishes it. Stop waits for either, at most <see cref="StopWaitMs"/>.
+/// Known: the screen-link counts are taken (and restarted) while the line is built, so a line that then fails loses them;
+/// the next line's screen-link part names its own, shorter period.
 /// </summary>
 internal static class MemoryGrowthLog
 {
@@ -57,7 +59,8 @@ internal static class MemoryGrowthLog
     private const long StepBytes = 1024L * 1024 * 1024;
     // How long a line waits for the UI thread's window list before it is written without it.
     private const int WindowListWaitMs = 1_000;
-    // How long Stop waits for a check that is already running; the check sees the stop at its next step and ends.
+    // How long Stop waits for a check that is already running; the check sees the stop at its next step and ends, or
+    // finishes a line it is already writing.
     private const int StopWaitMs = 2_000;
 
     private static Timer? _timer;
@@ -72,6 +75,8 @@ internal static class MemoryGrowthLog
     private static long _baselineTicks;
     private static string _baselineName = "";
     private static bool _lineWritten;
+    // A check that fails is logged once per starting point; while the same failure repeats, later checks retry quietly.
+    private static bool _failureLogged;
 
     internal static void Start()
     {
@@ -132,6 +137,7 @@ internal static class MemoryGrowthLog
         _baselineTime = DateTime.Now;
         _baselineTicks = Environment.TickCount64;
         _baselineName = name;
+        _failureLogged = false;
     }
 
     private static void Check()
@@ -179,7 +185,13 @@ internal static class MemoryGrowthLog
         }
         catch (Exception ex) when (Volatile.Read(ref _stopped) == 0)
         {
-            DebugHelper.WriteException(ex, "Memory growth check failed.");
+            if (!_failureLogged)
+            {
+                _failureLogged = true;
+                // Logging can fail too (out of memory is the likeliest cause here); nothing may leave the timer thread.
+                try { DebugHelper.WriteException(ex, "Memory growth check failed."); }
+                catch { }
+            }
         }
         catch (Exception)
         {
