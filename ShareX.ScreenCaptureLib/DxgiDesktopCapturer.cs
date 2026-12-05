@@ -64,7 +64,23 @@ public static unsafe partial class DxgiDesktopCapturer
     public static void ForgetLink() => Volatile.Write(ref _linkWanted, false);
     // After Windows refused a new link (lock screen, screens off), RefreshLink waits this long before trying again.
     private const int LinkRetryMilliseconds = 5000;
+    // Right after the user comes back (screen on, unlock) a refused link is tried again every second for a while: the
+    // screens are still waking then, and the next hotkey is seconds away.
+    private const int LinkRetryAfterReturnMilliseconds = 1000;
+    private const int FastRetryWindowMilliseconds = 15_000;
     private static long _linkRetryAfter;
+    private static long _fastRetryUntil;
+
+    /// <summary>
+    /// The user is back (a screen turned on, the session was unlocked): a link Windows refused while they were away is
+    /// tried again at the keeper's next tick instead of after its usual wait, so it is ready before the next hotkey.
+    /// </summary>
+    public static void NoteUserReturn()
+    {
+        long now = Stopwatch.GetTimestamp();
+        Volatile.Write(ref _fastRetryUntil, now + FastRetryWindowMilliseconds * Stopwatch.Frequency / 1000);
+        Volatile.Write(ref _linkRetryAfter, 0);
+    }
     // How long a cold output's capture waits for its first picture. On screens that are on, a new link gets one within
     // about 1-3 ms (measured on 540 Hz and 240 Hz screens); a screen that is off or asleep gives none, then GDI is used.
     private const int ColdFrameWaitMs = 36;
@@ -97,6 +113,56 @@ public static unsafe partial class DxgiDesktopCapturer
     /// capture log. Written under SyncLock, read by the caller right after the call on the same thread.
     /// </summary>
     internal static string LastRefusal { get; private set; } = "";
+
+    /// <summary>
+    /// What the last capture's screen read spent time on besides the copy itself (waiting for the keeper, reading the
+    /// screens again, making devices or links, waiting for a first picture), for the capture log; empty when nothing.
+    /// Written under SyncLock, read by the caller right after the call on the same thread.
+    /// </summary>
+    internal static string LastReadDetail { get; private set; } = "";
+
+    // Collects the slow steps of one capture or keeper tick; set only while that holds SyncLock.
+    private static LinkWork? _work;
+
+    private sealed class LinkWork(double lockWaitMs)
+    {
+        public double LockWaitMs = lockWaitMs, ScreensMs, DevicesMs, LinksMs, FirstPictureMs;
+        public int Devices, Links, LostLinks;
+        public bool ScreensRead;
+
+        public bool RebuiltAnything => ScreensRead || Devices > 0 || Links > 0;
+
+        public string Describe()
+        {
+            List<string> parts = [];
+            if (LockWaitMs >= 1) parts.Add($"waited {LockWaitMs:0.0} ms for the screen keeper");
+            if (ScreensRead) parts.Add($"screens read again {ScreensMs:0.0} ms");
+            if (Devices > 0) parts.Add($"{Devices} graphics device{(Devices == 1 ? "" : "s")} made {DevicesMs:0.0} ms");
+            if (Links > 0)
+            {
+                parts.Add($"{Links} screen link{(Links == 1 ? "" : "s")} made {LinksMs:0.0} ms" +
+                    (LostLinks > 0 ? $" ({LostLinks} lost)" : ""));
+            }
+            if (FirstPictureMs >= 1) parts.Add($"waited {FirstPictureMs:0.0} ms for a first picture");
+            return string.Join(", ", parts);
+        }
+    }
+
+    private static double MsSince(long start) => (Stopwatch.GetTimestamp() - start) * 1000.0 / Stopwatch.Frequency;
+
+    // Makes the adapter's device if it has none, counting the time for the capture log. Caller holds SyncLock.
+    private static bool EnsureDeviceLocked(AdapterSession adapter)
+    {
+        if (adapter.Device != null && adapter.Context != null) return true;
+        long start = Stopwatch.GetTimestamp();
+        bool made = adapter.EnsureDevice();
+        if (made && _work is { } work)
+        {
+            work.Devices++;
+            work.DevicesMs += MsSince(start);
+        }
+        return made;
+    }
 
     private const uint CURSOR_SHOWING = 0x00000001;
     // Used when the cursor's own size is unknown (no handle, or the test seam): the largest cursor Windows draws.
@@ -386,6 +452,24 @@ public static unsafe partial class DxgiDesktopCapturer
     /// </summary>
     internal static SKBitmap? TryCaptureToBitmap(Rectangle rect, out bool cancelRequest)
     {
+        long lockStart = Stopwatch.GetTimestamp();
+        lock (SyncLock)
+        {
+            LinkWork work = _work = new LinkWork(MsSince(lockStart));
+            try
+            {
+                return TryCaptureToBitmapCore(rect, out cancelRequest);
+            }
+            finally
+            {
+                LastReadDetail = work.Describe();
+                _work = null;
+            }
+        }
+    }
+
+    private static SKBitmap? TryCaptureToBitmapCore(Rectangle rect, out bool cancelRequest)
+    {
         cancelRequest = false;
         if (!OperatingSystem.IsWindows() || rect.Width <= 0 || rect.Height <= 0 ||
             (long)rect.X + rect.Width > int.MaxValue || (long)rect.Y + rect.Height > int.MaxValue) return null;
@@ -495,6 +579,24 @@ public static unsafe partial class DxgiDesktopCapturer
     /// shared preview texture. Returns only after every contributing producer immediate context signals D3D11_QUERY_EVENT completion.
     /// </summary>
     internal static DxgiGpuDesktopSnapshot? TryCaptureGpuSnapshot(Rectangle rect, out bool cancelRequest)
+    {
+        long lockStart = Stopwatch.GetTimestamp();
+        lock (SyncLock)
+        {
+            LinkWork work = _work = new LinkWork(MsSince(lockStart));
+            try
+            {
+                return TryCaptureGpuSnapshotCore(rect, out cancelRequest);
+            }
+            finally
+            {
+                LastReadDetail = work.Describe();
+                _work = null;
+            }
+        }
+    }
+
+    private static DxgiGpuDesktopSnapshot? TryCaptureGpuSnapshotCore(Rectangle rect, out bool cancelRequest)
     {
         cancelRequest = false;
         if (!OperatingSystem.IsWindows() || rect.Width <= 0 || rect.Height <= 0 ||
@@ -1342,6 +1444,8 @@ public static unsafe partial class DxgiDesktopCapturer
     public static void RefreshLink()
     {
         if (!OperatingSystem.IsWindows() || !Monitor.TryEnter(SyncLock)) return;
+        long tickStart = Stopwatch.GetTimestamp();
+        LinkWork work = _work = new LinkWork(0);
         try
         {
             if (_shutdown || !_linkWanted) return;
@@ -1367,7 +1471,7 @@ public static unsafe partial class DxgiDesktopCapturer
                     bool created;
                     try
                     {
-                        created = slot.Adapter.EnsureDevice() && TryCreateDuplicationLocked(slot);
+                        created = EnsureDeviceLocked(slot.Adapter) && TryCreateDuplicationLocked(slot);
                     }
                     catch (SharpGen.Runtime.SharpGenException)
                     {
@@ -1398,12 +1502,23 @@ public static unsafe partial class DxgiDesktopCapturer
         }
         finally
         {
+            _work = null;
             Monitor.Exit(SyncLock);
+        }
+
+        // Rare (after an unlock, a screen change or a fullscreen app): one line, so a slow capture can be matched to it.
+        if (work.RebuiltAnything)
+        {
+            DebugHelper.WriteLine($"Screen link renewed while idle in {MsSince(tickStart):0.0} ms: {work.Describe()}.");
         }
     }
 
-    private static void DelayLinkRetry() =>
-        Volatile.Write(ref _linkRetryAfter, Stopwatch.GetTimestamp() + LinkRetryMilliseconds * Stopwatch.Frequency / 1000);
+    private static void DelayLinkRetry()
+    {
+        long now = Stopwatch.GetTimestamp();
+        int delayMs = now < Volatile.Read(ref _fastRetryUntil) ? LinkRetryAfterReturnMilliseconds : LinkRetryMilliseconds;
+        Volatile.Write(ref _linkRetryAfter, now + delayMs * Stopwatch.Frequency / 1000);
+    }
 
     // One non-blocking look at an output's link. A frame that changed the picture replaces the cache; one that cannot be
     // kept (protected content, a cursor that may be drawn into it) makes the cache stale, so the next capture waits for a
@@ -1467,8 +1582,8 @@ public static unsafe partial class DxgiDesktopCapturer
             ClearBufferPools();
             if (_listening)
             {
-                SystemEvents.SessionSwitch -= Invalidate;
-                SystemEvents.PowerModeChanged -= Invalidate;
+                SystemEvents.SessionSwitch -= OnSessionSwitch;
+                SystemEvents.PowerModeChanged -= OnPowerModeChanged;
                 SystemEvents.DisplaySettingsChanged -= Invalidate;
                 AppDomain.CurrentDomain.ProcessExit -= OnProcessExit;
                 _listening = false;
@@ -1486,7 +1601,28 @@ public static unsafe partial class DxgiDesktopCapturer
     private static int _topologyGeneration;
     private static bool _listening;
 
+    // A screen was added, removed, moved or changed mode: the screens are read again (and every device made again).
     private static void Invalidate(object? sender, EventArgs args) => Interlocked.Increment(ref _generation);
+
+    // Only a resume from sleep can leave the devices unusable; a battery or power-source change (StatusChange) says nothing
+    // about the screens, so it no longer throws the kept link and every device away.
+    private static void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs args)
+    {
+        if (args.Mode == PowerModes.Resume) Interlocked.Increment(ref _generation);
+    }
+
+    // Locking and unlocking change neither the screens nor the devices: Windows drops the links (reported as lost and
+    // replaced), so nothing else is thrown away; before, every lock and unlock made the next capture or keeper tick read
+    // the screens and make every device again. Coming back retries a refused link at once (see NoteUserReturn). A remote
+    // or console switch that changes the graphics adapters shows as a factory that is no longer current.
+    private static void OnSessionSwitch(object? sender, SessionSwitchEventArgs args)
+    {
+        if (args.Reason is SessionSwitchReason.SessionUnlock or SessionSwitchReason.SessionLogon or
+            SessionSwitchReason.ConsoleConnect or SessionSwitchReason.RemoteConnect)
+        {
+            NoteUserReturn();
+        }
+    }
 
     private static void OnProcessExit(object? sender, EventArgs args) => Shutdown();
 
@@ -1495,8 +1631,8 @@ public static unsafe partial class DxgiDesktopCapturer
         freshlyEnumerated = false;
         if (!_listening)
         {
-            SystemEvents.SessionSwitch += Invalidate;
-            SystemEvents.PowerModeChanged += Invalidate;
+            SystemEvents.SessionSwitch += OnSessionSwitch;
+            SystemEvents.PowerModeChanged += OnPowerModeChanged;
             SystemEvents.DisplaySettingsChanged += Invalidate;
             AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
             _listening = true;
@@ -1507,8 +1643,13 @@ public static unsafe partial class DxgiDesktopCapturer
             return true;
         }
 
+        long readStart = Stopwatch.GetTimestamp();
         DisposeAllLocked();
         freshlyEnumerated = true;
+        if (_work is { } work)
+        {
+            work.ScreensRead = true;
+        }
 
         _factory = DXGI.CreateDXGIFactory1<IDXGIFactory1>();
         for (uint ai = 0; ; ai++)
@@ -1560,6 +1701,10 @@ public static unsafe partial class DxgiDesktopCapturer
 
         _topologyGeneration = generation;
         _topologyInitialized = true;
+        if (_work is { } readWork)
+        {
+            readWork.ScreensMs += MsSince(readStart);
+        }
         return _outputs.Count > 0;
     }
 
@@ -1666,7 +1811,7 @@ public static unsafe partial class DxgiDesktopCapturer
         // screen's next present, so starting them together overlaps those waits instead of adding them up.
         foreach (OutputSlot slot in slots)
         {
-            if (slot.Duplication == null && (!slot.Adapter.EnsureDevice() || !TryCreateDuplicationLocked(slot)))
+            if (slot.Duplication == null && (!EnsureDeviceLocked(slot.Adapter) || !TryCreateDuplicationLocked(slot)))
             {
                 LastRefusal = $"{slot.DeviceName} could not be duplicated";
                 return false;
@@ -1685,7 +1830,7 @@ public static unsafe partial class DxgiDesktopCapturer
 
     private static bool AcquireSingleOutputLocked(OutputSlot slot, ref bool anyTileCopied)
     {
-        if (!slot.Adapter.EnsureDevice() ||
+        if (!EnsureDeviceLocked(slot.Adapter) ||
             (slot.Duplication == null && !TryCreateDuplicationLocked(slot)))
         {
             LastRefusal = $"{slot.DeviceName} could not be duplicated";
@@ -1709,7 +1854,12 @@ public static unsafe partial class DxgiDesktopCapturer
                 timeout = (uint)(ColdFrameWaitMs - waitedMs);
             }
             bool cursorBefore = TryQueryCursorMayBeOnOutput(slot.Bounds);
+            long lookStart = timeout > 0 ? Stopwatch.GetTimestamp() : 0;
             var result = duplication.AcquireNextFrame(timeout, out OutduplFrameInfo info, out IDXGIResource resource);
+            if (lookStart != 0 && _work is { } work)
+            {
+                work.FirstPictureMs += MsSince(lookStart);
+            }
             if (result.Code == DXGI_ERROR_WAIT_TIMEOUT)
             {
                 if (slot.HasInitialFrame)
@@ -1723,6 +1873,7 @@ public static unsafe partial class DxgiDesktopCapturer
             {
                 // A link kept from an earlier capture was dropped by Windows (lock screen, UAC prompt, display change):
                 // its last frame may be older than the switch. Start a new link and wait for its first frame, as cold.
+                if (_work is { } lostWork) lostWork.LostLinks++;
                 slot.ReleaseDuplication();
                 if (!TryCreateDuplicationLocked(slot))
                 {
@@ -1852,6 +2003,7 @@ public static unsafe partial class DxgiDesktopCapturer
 
     private static bool TryCreateDuplicationLocked(OutputSlot slot)
     {
+        long start = Stopwatch.GetTimestamp();
         slot.Adapter.Adapter.EnumOutputs(slot.OutputIndex, out IDXGIOutput output).CheckError();
         using (output)
         {
@@ -1863,6 +2015,11 @@ public static unsafe partial class DxgiDesktopCapturer
             slot.HasInitialFrame = false;
             slot.HasPointerState = false;
             slot.SeparatePointerVisible = false;
+            if (_work is { } work)
+            {
+                work.Links++;
+                work.LinksMs += MsSince(start);
+            }
             return true;
         }
     }

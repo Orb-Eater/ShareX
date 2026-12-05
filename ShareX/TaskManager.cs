@@ -64,7 +64,7 @@ namespace ShareX
                 UpdateBusySnapshot();
                 if (task.Status != TaskStatus.History)
                 {
-                    IdleMemoryCoordinator.NotifyActivity();
+                    IdleMemoryCoordinator.NotifyCaptureActivity();
                 }
 
                 if (task.Status != TaskStatus.History)

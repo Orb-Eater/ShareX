@@ -93,7 +93,7 @@ internal sealed class MainForm
     private async void HandleHotkeys(HotkeySettings hotkeySetting)
     {
         ShareX.ScreenCaptureLib.Presentation.RegionCapture.RegionCaptureIntegration.NoteHotkey();
-        IdleMemoryCoordinator.Wake();
+        IdleMemoryCoordinator.Wake(forCapture: true);
         DebugHelper.WriteLine("Hotkey triggered. " + hotkeySetting);
         await TaskHelpers.ExecuteJob(hotkeySetting.TaskSettings);
     }

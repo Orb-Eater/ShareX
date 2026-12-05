@@ -86,7 +86,7 @@ namespace ShareX
 
         private async Task CaptureInternalAsync(TaskSettings taskSettings, bool autoHideForm)
         {
-            IdleMemoryCoordinator.NotifyActivity();
+            IdleMemoryCoordinator.NotifyCaptureActivity();
             bool wait = false;
             bool showDesktopIcons = false;
             bool showMainForm = false;
