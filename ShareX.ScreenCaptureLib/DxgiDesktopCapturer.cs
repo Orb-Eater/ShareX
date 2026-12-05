@@ -70,6 +70,9 @@ public static unsafe partial class DxgiDesktopCapturer
     private const int FastRetryWindowMilliseconds = 15_000;
     private static long _linkRetryAfter;
     private static long _fastRetryUntil;
+    // Counts the idle releases and ReleaseLink calls, so a keeper tick whose device was made outside the lock does not
+    // open links that one of them closed meanwhile. Under SyncLock.
+    private static int _linkCloseCount;
 
     /// <summary>
     /// The user is back (a screen turned on, the session was unlocked): a link Windows refused while they were away is
@@ -513,6 +516,7 @@ public static unsafe partial class DxgiDesktopCapturer
                         return null;
                     }
                 }
+                if (DeviceBeingMadeForLocked(intersecting)) return null;
 
                 // ReleaseFrame can throw after a tile was copied but before acquisition returns.
                 layoutOnFailure = intersecting;
@@ -644,6 +648,7 @@ public static unsafe partial class DxgiDesktopCapturer
                         return null;
                     }
                 }
+                if (DeviceBeingMadeForLocked(intersecting)) return null;
 
                 layoutOnFailure = intersecting;
                 if (!AcquireOutputsLocked(intersecting, ref anyTileCopied))
@@ -1357,6 +1362,7 @@ public static unsafe partial class DxgiDesktopCapturer
                 return;
             }
 
+            _linkCloseCount++;
             ClearBufferPools();
 
             foreach (OutputSlot slot in _outputs)
@@ -1391,6 +1397,7 @@ public static unsafe partial class DxgiDesktopCapturer
         try
         {
             if (_shutdown) return;
+            _linkCloseCount++;
             bool released = false;
             foreach (OutputSlot slot in _outputs)
             {
@@ -1440,12 +1447,16 @@ public static unsafe partial class DxgiDesktopCapturer
     /// output's last-frame cache, so a capture of a screen that has not changed since still has its picture, and
     /// replaces a link Windows dropped (lock screen, UAC prompt, display change), re-reading the screen layout first if
     /// it changed. Does nothing before the first capture DXGI served, and skips when a capture holds the lock.
+    /// A graphics device it needs is made outside the lock (D3D11CreateDevice once took 2.5 s here, and a capture or
+    /// exit arriving then waited for all of it); a capture of that adapter's screens meanwhile goes to GDI.
     /// </summary>
     public static void RefreshLink()
     {
         if (!OperatingSystem.IsWindows() || !Monitor.TryEnter(SyncLock)) return;
         long tickStart = Stopwatch.GetTimestamp();
         LinkWork work = _work = new LinkWork(0);
+        List<AdapterSession>? devicesToMake = null;
+        int closeCount = 0;
         try
         {
             if (_shutdown || !_linkWanted) return;
@@ -1463,49 +1474,23 @@ public static unsafe partial class DxgiDesktopCapturer
                 }
             }
 
-            bool gpuWorkQueued = false;
-            foreach (OutputSlot slot in _outputs)
-            {
-                if (slot.IsHdr) continue;
-                if (slot.Duplication == null)
-                {
-                    if (!retryAllowed) continue;
-                    bool created;
-                    try
-                    {
-                        created = EnsureDeviceLocked(slot.Adapter) && TryCreateDuplicationLocked(slot);
-                    }
-                    catch (SharpGen.Runtime.SharpGenException)
-                    {
-                        created = false;
-                    }
-
-                    if (!created)
-                    {
-                        // Windows refuses links while the lock screen or a UAC prompt is up, or the screens are off.
-                        slot.ReleaseDuplication();
-                        DelayLinkRetry();
-                        continue;
-                    }
-                }
-
-                gpuWorkQueued |= RefreshSlotLocked(slot);
-            }
-
-            // Run the frame copy now, while idle, rather than at the next capture; a dropped link's memory goes too.
-            if (gpuWorkQueued) FlushAdaptersLocked();
+            RefreshSlotsLocked(retryAllowed, ref devicesToMake);
+            closeCount = _linkCloseCount;
         }
         catch (Exception ex)
         {
-            DebugHelper.WriteException(ex, "Keeping the screen link open failed.");
-            foreach (OutputSlot slot in _outputs) slot.ReleaseTransient();
-            FlushAdaptersLocked();
-            DelayLinkRetry();
+            KeeperFailedLocked(ex);
+            ForgetDevicesToMakeLocked(ref devicesToMake);
         }
         finally
         {
             _work = null;
             Monitor.Exit(SyncLock);
+        }
+
+        if (devicesToMake != null)
+        {
+            MakeDevicesOutsideLock(devicesToMake, work, closeCount);
         }
 
         // After an unlock, a screen change, a screen waking or a fullscreen app closing: one line, so a slow capture can
@@ -1514,6 +1499,156 @@ public static unsafe partial class DxgiDesktopCapturer
         {
             DebugHelper.WriteLine($"Screen link renewed while idle in {MsSince(tickStart):0.0} ms: {work.Describe()}.");
         }
+    }
+
+    // The keeper's pass over the screens: opens a missing link (when a retry is allowed) and takes each link's new frame.
+    // A screen whose adapter has no device yet is skipped; with allowDevices its adapter is marked, kept alive and added
+    // to devicesToMake, for MakeDevicesOutsideLock. Caller holds SyncLock.
+    private static void RefreshSlotsLocked(bool retryAllowed, ref List<AdapterSession>? devicesToMake, bool allowDevices = true)
+    {
+        bool gpuWorkQueued = false;
+        foreach (OutputSlot slot in _outputs)
+        {
+            if (slot.IsHdr) continue;
+            if (slot.Duplication == null)
+            {
+                if (!retryAllowed) continue;
+                AdapterSession adapter = slot.Adapter;
+                if (adapter.Device == null || adapter.Context == null)
+                {
+                    // Made outside the lock, then this screen's link is made (MakeDevicesOutsideLock).
+                    if (allowDevices && !adapter.DeviceBeingMade)
+                    {
+                        adapter.DeviceBeingMade = true;
+                        adapter.Retain();
+                        (devicesToMake ??= []).Add(adapter);
+                    }
+                    continue;
+                }
+
+                bool created;
+                try
+                {
+                    created = TryCreateDuplicationLocked(slot);
+                }
+                catch (SharpGen.Runtime.SharpGenException)
+                {
+                    created = false;
+                }
+
+                if (!created)
+                {
+                    // Windows refuses links while the lock screen or a UAC prompt is up, or the screens are off.
+                    slot.ReleaseDuplication();
+                    DelayLinkRetry();
+                    continue;
+                }
+            }
+
+            gpuWorkQueued |= RefreshSlotLocked(slot);
+        }
+
+        // Run the frame copy now, while idle, rather than at the next capture; a dropped link's memory goes too.
+        if (gpuWorkQueued) FlushAdaptersLocked();
+    }
+
+    // Makes the marked adapters' devices with SyncLock free, so a capture or Shutdown arriving meanwhile does not wait for
+    // D3D11CreateDevice; then, under the lock again, hands each device to its adapter (or frees it, when the screens were
+    // read again or ShareX is closing) and makes the links, unless something closed the links meanwhile (a fullscreen app
+    // in front, an idle release): the next tick does that.
+    private static void MakeDevicesOutsideLock(List<AdapterSession> adapters, LinkWork work, int closeCount)
+    {
+        var made = new (ID3D11Device? Device, ID3D11DeviceContext? Context)[adapters.Count];
+        for (int i = 0; i < adapters.Count; i++)
+        {
+            long start = Stopwatch.GetTimestamp();
+            try
+            {
+                // The session was retained under the lock, so its adapter stays alive even if the screens are read again.
+                if (AdapterSession.TryCreateDevice(adapters[i].Adapter, out ID3D11Device? device, out ID3D11DeviceContext? context))
+                {
+                    made[i] = (device, context);
+                    work.Devices++;
+                    work.DevicesMs += MsSince(start);
+                }
+            }
+            catch (Exception ex)
+            {
+                DebugHelper.WriteException(ex, "Making a capture device while idle failed.");
+            }
+        }
+
+        lock (SyncLock)
+        {
+            _work = work;
+            // First, so no adapter can stay marked (its captures would go to GDI for good) whatever fails below.
+            foreach (AdapterSession adapter in adapters) adapter.DeviceBeingMade = false;
+            try
+            {
+                bool anyAdopted = false, anyFailed = false;
+                for (int i = 0; i < adapters.Count; i++)
+                {
+                    AdapterSession adapter = adapters[i];
+                    (ID3D11Device? device, ID3D11DeviceContext? context) = made[i];
+                    try
+                    {
+                        if (device == null || context == null)
+                        {
+                            anyFailed = true;
+                        }
+                        else if (!_shutdown && _adapters.Contains(adapter) && adapter.TryAdoptDevice(device, context))
+                        {
+                            anyAdopted = true;
+                        }
+                        else
+                        {
+                            context.Dispose();
+                            device.Dispose();
+                        }
+                    }
+                    finally
+                    {
+                        adapter.Release();
+                    }
+                }
+
+                if (anyFailed) DelayLinkRetry();
+                if (anyAdopted && !_shutdown && _linkWanted && _linkCloseCount == closeCount)
+                {
+                    List<AdapterSession>? none = null;
+                    ResetCursorExtentLocked();
+                    RefreshSlotsLocked(retryAllowed: true, ref none, allowDevices: false);
+                }
+            }
+            catch (Exception ex)
+            {
+                KeeperFailedLocked(ex);
+            }
+            finally
+            {
+                _work = null;
+            }
+        }
+    }
+
+    private static void KeeperFailedLocked(Exception ex)
+    {
+        DebugHelper.WriteException(ex, "Keeping the screen link open failed.");
+        foreach (OutputSlot slot in _outputs) slot.ReleaseTransient();
+        FlushAdaptersLocked();
+        DelayLinkRetry();
+    }
+
+    // Undoes RefreshSlotsLocked's marks when the keeper failed before making the devices. Caller holds SyncLock.
+    private static void ForgetDevicesToMakeLocked(ref List<AdapterSession>? adapters)
+    {
+        if (adapters == null) return;
+        foreach (AdapterSession adapter in adapters)
+        {
+            adapter.DeviceBeingMade = false;
+            adapter.Release();
+        }
+        adapters = null;
     }
 
     private static void DelayLinkRetry()
@@ -1711,6 +1846,21 @@ public static unsafe partial class DxgiDesktopCapturer
             readWork.ScreensMs += MsSince(readStart);
         }
         return _outputs.Count > 0;
+    }
+
+    // The keeper is making the device of one of these screens' adapters outside the lock: the capture goes to GDI
+    // (7-23 ms) instead of waiting for it or making a second one. The kept links of other screens stay. Caller holds SyncLock.
+    private static bool DeviceBeingMadeForLocked(List<OutputSlot> slots)
+    {
+        foreach (OutputSlot slot in slots)
+        {
+            if (slot.Adapter.DeviceBeingMade)
+            {
+                LastRefusal = $"graphics device for {slot.DeviceName} still being made while idle";
+                return true;
+            }
+        }
+        return false;
     }
 
     private static List<OutputSlot> FindIntersectingOutputsLocked(Rectangle rect)
@@ -2675,20 +2825,51 @@ public static unsafe partial class DxgiDesktopCapturer
             }
         }
 
+        /// <summary>
+        /// The keeper is making this adapter's device outside <see cref="SyncLock"/> (see <see cref="RefreshLink"/>).
+        /// Meanwhile nobody else makes one: a capture goes to GDI instead. Read and written under SyncLock.
+        /// </summary>
+        public bool DeviceBeingMade { get; set; }
+
         public bool EnsureDevice()
         {
             if (Device != null && Context != null) return true;
-            if (D3D11.D3D11CreateDevice(Adapter, DriverType.Unknown, DeviceCreationFlags.BgraSupport,
+            if (DeviceBeingMade || !TryCreateDevice(Adapter, out ID3D11Device? dev, out ID3D11DeviceContext? ctx)) return false;
+            Device = dev;
+            Context = ctx;
+            return true;
+        }
+
+        /// <summary>Makes a device on <paramref name="adapter"/>; needs no lock (the caller keeps the adapter alive).</summary>
+        public static bool TryCreateDevice(IDXGIAdapter1 adapter,
+            [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out ID3D11Device? device,
+            [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out ID3D11DeviceContext? context)
+        {
+            if (D3D11.D3D11CreateDevice(adapter, DriverType.Unknown, DeviceCreationFlags.BgraSupport,
                 [FeatureLevel.Level_11_1, FeatureLevel.Level_11_0], out ID3D11Device? dev, out ID3D11DeviceContext? ctx).Failure ||
                 dev == null || ctx == null)
             {
                 ctx?.Dispose();
                 dev?.Dispose();
+                device = null;
+                context = null;
                 return false;
             }
 
-            Device = dev;
-            Context = ctx;
+            device = dev;
+            context = ctx;
+            return true;
+        }
+
+        /// <summary>
+        /// Takes a device the keeper made outside the lock, unless this session was let go meanwhile (screens read again,
+        /// shutdown) or already has one. Caller holds <see cref="SyncLock"/>; on false the caller disposes the device.
+        /// </summary>
+        public bool TryAdoptDevice(ID3D11Device device, ID3D11DeviceContext context)
+        {
+            if (_released || Device != null || Context != null) return false;
+            Device = device;
+            Context = context;
             return true;
         }
 
