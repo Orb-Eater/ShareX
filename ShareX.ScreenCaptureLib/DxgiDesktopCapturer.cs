@@ -494,6 +494,9 @@ public static unsafe partial class DxgiDesktopCapturer
                 }
 
                 List<OutputSlot> intersecting = FindIntersectingOutputsLocked(rect);
+                // Before the layout check, which asks the adapters for their screens (EnumOutputs): the keeper may be
+                // inside D3D11CreateDevice on that adapter.
+                if (DeviceBeingMadeForLocked(intersecting)) return null;
                 if (freshlyEnumerated
                     ? !GdiMonitorInventoryMatches(rect, intersecting)
                     : !LiveLayoutMatchesLocked(rect, intersecting))
@@ -516,7 +519,6 @@ public static unsafe partial class DxgiDesktopCapturer
                         return null;
                     }
                 }
-                if (DeviceBeingMadeForLocked(intersecting)) return null;
 
                 // ReleaseFrame can throw after a tile was copied but before acquisition returns.
                 layoutOnFailure = intersecting;
@@ -626,6 +628,8 @@ public static unsafe partial class DxgiDesktopCapturer
 
                 List<OutputSlot> intersecting = FindIntersectingOutputsLocked(rect);
                 if (intersecting.Count == 0) return null;
+                // Before the layout check (EnumOutputs), as in TryCaptureToBitmapCore.
+                if (DeviceBeingMadeForLocked(intersecting)) return null;
                 if (freshlyEnumerated
                     ? !GdiMonitorInventoryMatches(rect, intersecting)
                     : !LiveLayoutMatchesLocked(rect, intersecting))
@@ -648,7 +652,6 @@ public static unsafe partial class DxgiDesktopCapturer
                         return null;
                     }
                 }
-                if (DeviceBeingMadeForLocked(intersecting)) return null;
 
                 layoutOnFailure = intersecting;
                 if (!AcquireOutputsLocked(intersecting, ref anyTileCopied))
@@ -1462,9 +1465,7 @@ public static unsafe partial class DxgiDesktopCapturer
             if (_shutdown || !_linkWanted) return;
             ResetCursorExtentLocked();
             bool retryAllowed = Stopwatch.GetTimestamp() >= Volatile.Read(ref _linkRetryAfter);
-            // A graphics adapter change that comes without a screen change (a remote session) shows as a factory that is no
-            // longer current.
-            if (!_topologyInitialized || Volatile.Read(ref _generation) != _topologyGeneration || _factory?.IsCurrent == false)
+            if (ScreensChangedSinceReadLocked())
             {
                 if (!retryAllowed) return;
                 if (!EnsureTopologyLocked(out _))
@@ -1479,8 +1480,9 @@ public static unsafe partial class DxgiDesktopCapturer
         }
         catch (Exception ex)
         {
-            KeeperFailedLocked(ex);
+            // First, so a failure in the clean-up below cannot leave an adapter marked (its captures would go to GDI).
             ForgetDevicesToMakeLocked(ref devicesToMake);
+            KeeperFailedLocked(ex);
         }
         finally
         {
@@ -1501,10 +1503,17 @@ public static unsafe partial class DxgiDesktopCapturer
         }
     }
 
+    // A screen change Windows announced, or a graphics adapter change that comes without one (a remote session, seen as a
+    // factory that is no longer current), since the screens were last read. Caller holds SyncLock.
+    private static bool ScreensChangedSinceReadLocked() =>
+        !_topologyInitialized || Volatile.Read(ref _generation) != _topologyGeneration || _factory?.IsCurrent == false;
+
     // The keeper's pass over the screens: opens a missing link (when a retry is allowed) and takes each link's new frame.
-    // A screen whose adapter has no device yet is skipped; with allowDevices its adapter is marked, kept alive and added
-    // to devicesToMake, for MakeDevicesOutsideLock. Caller holds SyncLock.
-    private static void RefreshSlotsLocked(bool retryAllowed, ref List<AdapterSession>? devicesToMake, bool allowDevices = true)
+    // A screen whose adapter has no device yet is skipped, and its adapter is marked, kept alive and added to
+    // devicesToMake, for MakeDevicesOutsideLock. With linksOnlyFor (MakeDevicesOutsideLock's second pass), only the
+    // screens of those adapters get a link, and no adapter is marked. Caller holds SyncLock.
+    private static void RefreshSlotsLocked(bool retryAllowed, ref List<AdapterSession>? devicesToMake,
+        List<AdapterSession>? linksOnlyFor = null)
     {
         bool gpuWorkQueued = false;
         foreach (OutputSlot slot in _outputs)
@@ -1512,12 +1521,12 @@ public static unsafe partial class DxgiDesktopCapturer
             if (slot.IsHdr) continue;
             if (slot.Duplication == null)
             {
-                if (!retryAllowed) continue;
+                if (!retryAllowed || (linksOnlyFor != null && !linksOnlyFor.Contains(slot.Adapter))) continue;
                 AdapterSession adapter = slot.Adapter;
                 if (adapter.Device == null || adapter.Context == null)
                 {
                     // Made outside the lock, then this screen's link is made (MakeDevicesOutsideLock).
-                    if (allowDevices && !adapter.DeviceBeingMade)
+                    if (linksOnlyFor == null && !adapter.DeviceBeingMade)
                     {
                         adapter.DeviceBeingMade = true;
                         adapter.Retain();
@@ -1585,39 +1594,32 @@ public static unsafe partial class DxgiDesktopCapturer
             foreach (AdapterSession adapter in adapters) adapter.DeviceBeingMade = false;
             try
             {
-                bool anyAdopted = false, anyFailed = false;
+                List<AdapterSession>? adopted = null;
+                bool anyFailed = false;
                 for (int i = 0; i < adapters.Count; i++)
                 {
                     AdapterSession adapter = adapters[i];
                     (ID3D11Device? device, ID3D11DeviceContext? context) = made[i];
-                    try
+                    if (device == null || context == null)
                     {
-                        if (device == null || context == null)
-                        {
-                            anyFailed = true;
-                        }
-                        else if (!_shutdown && _adapters.Contains(adapter) && adapter.TryAdoptDevice(device, context))
-                        {
-                            anyAdopted = true;
-                        }
-                        else
-                        {
-                            context.Dispose();
-                            device.Dispose();
-                        }
+                        anyFailed = true;
                     }
-                    finally
+                    else if (!_shutdown && _adapters.Contains(adapter) && adapter.TryAdoptDevice(device, context))
                     {
-                        adapter.Release();
+                        made[i] = default; // the adapter owns it now
+                        (adopted ??= []).Add(adapter);
                     }
                 }
 
                 if (anyFailed) DelayLinkRetry();
-                if (anyAdopted && !_shutdown && _linkWanted && _linkCloseCount == closeCount)
+                // The links of the adopted adapters' screens, which the first pass skipped. Not when the screens changed
+                // during the build (the next tick reads them again), and no other screen's link: one that failed in the
+                // first pass waits for its retry delay.
+                if (adopted != null && !_shutdown && _linkWanted && _linkCloseCount == closeCount && !ScreensChangedSinceReadLocked())
                 {
                     List<AdapterSession>? none = null;
                     ResetCursorExtentLocked();
-                    RefreshSlotsLocked(retryAllowed: true, ref none, allowDevices: false);
+                    RefreshSlotsLocked(retryAllowed: true, ref none, linksOnlyFor: adopted);
                 }
             }
             catch (Exception ex)
@@ -1626,8 +1628,39 @@ public static unsafe partial class DxgiDesktopCapturer
             }
             finally
             {
+                // Every adapter is let go and every device no adapter took is freed, even when one of them throws.
+                for (int i = 0; i < adapters.Count; i++)
+                {
+                    DisposeQuietly(made[i].Context);
+                    DisposeQuietly(made[i].Device);
+                    ReleaseQuietly(adapters[i]);
+                }
                 _work = null;
             }
+        }
+    }
+
+    private static void DisposeQuietly(IDisposable? item)
+    {
+        try
+        {
+            item?.Dispose();
+        }
+        catch (Exception ex)
+        {
+            DebugHelper.WriteException(ex, "Freeing a capture device the keeper made failed.");
+        }
+    }
+
+    private static void ReleaseQuietly(AdapterSession adapter)
+    {
+        try
+        {
+            adapter.Release();
+        }
+        catch (Exception ex)
+        {
+            DebugHelper.WriteException(ex, "Letting go of a graphics adapter failed.");
         }
     }
 
@@ -1643,11 +1676,8 @@ public static unsafe partial class DxgiDesktopCapturer
     private static void ForgetDevicesToMakeLocked(ref List<AdapterSession>? adapters)
     {
         if (adapters == null) return;
-        foreach (AdapterSession adapter in adapters)
-        {
-            adapter.DeviceBeingMade = false;
-            adapter.Release();
-        }
+        foreach (AdapterSession adapter in adapters) adapter.DeviceBeingMade = false;
+        foreach (AdapterSession adapter in adapters) ReleaseQuietly(adapter);
         adapters = null;
     }
 
