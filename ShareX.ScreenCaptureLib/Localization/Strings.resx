@@ -578,4 +578,31 @@
   <data name="ScrollingCaptureWindow_Upload_Save" xml:space="preserve">
     <value>Upload / Save</value>
   </data>
+  <data name="ScrollingCaptureWindow_Auto_save_tall_as_tiff" xml:space="preserve">
+    <value>Auto-save tall captures as .tif &amp; copy file to clipboard</value>
+  </data>
+  <data name="ScrollingCaptureWindow_Tall_tiff_min_height" xml:space="preserve">
+    <value>Min height:</value>
+  </data>
+  <data name="ScrollingCaptureWindow_Tall_tiff_min_aspect_ratio" xml:space="preserve">
+    <value>Min aspect ratio:</value>
+  </data>
+  <data name="ScrollingCaptureWindow_Pixels" xml:space="preserve">
+    <value>px</value>
+  </data>
+  <data name="ScrollingCaptureWindow_Aspect_ratio_unit" xml:space="preserve">
+    <value>: 1</value>
+  </data>
+  <data name="ScrollingCaptureWindow_Saving_tiff" xml:space="preserve">
+    <value>Saving .tif...</value>
+  </data>
+  <data name="ScrollingCaptureWindow_Saved_tiff_copied_file" xml:space="preserve">
+    <value>Saved .tif and copied file to clipboard</value>
+  </data>
+  <data name="ScrollingCaptureWindow_Copied_tiff_file" xml:space="preserve">
+    <value>Copied .tif file to clipboard</value>
+  </data>
+  <data name="ScrollingCaptureWindow_Save_tiff_failed" xml:space="preserve">
+    <value>Failed to save .tif file</value>
+  </data>
 </root>

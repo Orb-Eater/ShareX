@@ -587,9 +587,19 @@ public static partial class SkiaImageHelpers
             copy.Position = 0;
             return Decode(copy, applyOrientation);
         }
+        long startPosition = stream.Position;
         using SKManagedStream managedStream = new(stream, false);
         using SKCodec codec = SKCodec.Create(managedStream);
-        if (codec == null) throw new InvalidDataException("The image format is not supported.");
+        if (codec == null)
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                stream.Position = startPosition;
+                SKBitmap tiff = TryDecodeTiff(stream);
+                if (tiff != null) return tiff;
+            }
+            throw new InvalidDataException("The image format is not supported.");
+        }
 
         SKBitmap bitmap = CreateBitmap(codec.Info.Width, codec.Info.Height);
         SKCodecResult result = codec.GetPixels(bitmap.Info, bitmap.GetPixels());
@@ -722,6 +732,214 @@ public static partial class SkiaImageHelpers
                 if (alpha) row[offset + 3] = color.Alpha;
             }
             writer.Write(row);
+        }
+    }
+
+    private static readonly Lazy<System.Drawing.Imaging.ImageCodecInfo> TiffCodec = new(() =>
+        Array.Find(System.Drawing.Imaging.ImageCodecInfo.GetImageEncoders(),
+            codec => codec.FormatID == System.Drawing.Imaging.ImageFormat.Tiff.Guid));
+
+    public static unsafe void SaveTIFF(SKBitmap bitmap, Stream stream)
+    {
+        ArgumentNullException.ThrowIfNull(bitmap);
+        ArgumentNullException.ThrowIfNull(stream);
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("TIFF encoding is only supported on Windows.");
+        if (bitmap.Width <= 0 || bitmap.Height <= 0) throw new ArgumentException("Bitmap dimensions must be positive.", nameof(bitmap));
+
+        int width = bitmap.Width;
+        int height = bitmap.Height;
+        bool hasAlpha = bitmap.AlphaType != SKAlphaType.Opaque && IsImageTransparent(bitmap);
+        System.Drawing.Imaging.PixelFormat pixelFormat = hasAlpha
+            ? System.Drawing.Imaging.PixelFormat.Format32bppArgb
+            : System.Drawing.Imaging.PixelFormat.Format24bppRgb;
+
+        using System.Drawing.Bitmap gdiBitmap = new(width, height, pixelFormat);
+        System.Drawing.Imaging.BitmapData locked = gdiBitmap.LockBits(
+            new Rectangle(0, 0, width, height),
+            System.Drawing.Imaging.ImageLockMode.WriteOnly,
+            pixelFormat);
+        try
+        {
+            using SKPixmap source = bitmap.PeekPixels();
+            if (source == null || source.GetPixels() == IntPtr.Zero)
+            {
+                throw new InvalidOperationException("Unable to read image pixels.");
+            }
+
+            if (hasAlpha)
+            {
+                SKImageInfo rowInfo = new(width, 1, SKColorType.Bgra8888, SKAlphaType.Unpremul);
+                if (locked.Stride > 0)
+                {
+                    SKImageInfo fullInfo = new(width, height, SKColorType.Bgra8888, SKAlphaType.Unpremul);
+                    if (!source.ReadPixels(fullInfo, locked.Scan0, locked.Stride))
+                    {
+                        throw new InvalidOperationException("Unable to convert image pixels for TIFF encoding.");
+                    }
+                }
+                else
+                {
+                    for (int y = 0; y < height; y++)
+                    {
+                        IntPtr dstRow = IntPtr.Add(locked.Scan0, checked(y * locked.Stride));
+                        if (!source.ReadPixels(rowInfo, dstRow, width * 4, 0, y))
+                        {
+                            throw new InvalidOperationException("Unable to convert image pixels for TIFF encoding.");
+                        }
+                    }
+                }
+            }
+            else if (source.ColorType == SKColorType.Bgra8888)
+            {
+                byte* srcBase = (byte*)source.GetPixels();
+                byte* dstBase = (byte*)locked.Scan0;
+                long srcStride = source.RowBytes;
+                long dstStride = locked.Stride;
+                for (int y = 0; y < height; y++)
+                {
+                    byte* src = srcBase + y * srcStride;
+                    byte* dst = dstBase + y * dstStride;
+                    for (int x = 0; x < width; x++)
+                    {
+                        dst[0] = src[0];
+                        dst[1] = src[1];
+                        dst[2] = src[2];
+                        src += 4;
+                        dst += 3;
+                    }
+                }
+            }
+            else
+            {
+                byte[] rowBuffer = new byte[checked(width * 4)];
+                SKImageInfo rowInfo = new(width, 1, SKColorType.Bgra8888, SKAlphaType.Unpremul);
+                byte* dstBase = (byte*)locked.Scan0;
+                long dstStride = locked.Stride;
+                fixed (byte* rowPtr = rowBuffer)
+                {
+                    for (int y = 0; y < height; y++)
+                    {
+                        if (!source.ReadPixels(rowInfo, (IntPtr)rowPtr, rowBuffer.Length, 0, y))
+                        {
+                            throw new InvalidOperationException("Unable to convert image pixels for TIFF encoding.");
+                        }
+
+                        byte* src = rowPtr;
+                        byte* dst = dstBase + y * dstStride;
+                        for (int x = 0; x < width; x++)
+                        {
+                            dst[0] = src[0];
+                            dst[1] = src[1];
+                            dst[2] = src[2];
+                            src += 4;
+                            dst += 3;
+                        }
+                    }
+                }
+            }
+        }
+        finally
+        {
+            gdiBitmap.UnlockBits(locked);
+        }
+
+        Stream target = stream.CanSeek ? stream : new MemoryStream();
+        try
+        {
+            System.Drawing.Imaging.ImageCodecInfo codec = TiffCodec.Value;
+            if (codec != null)
+            {
+                using System.Drawing.Imaging.EncoderParameters parameters = new(1);
+                parameters.Param[0] = new System.Drawing.Imaging.EncoderParameter(
+                    System.Drawing.Imaging.Encoder.Compression,
+                    (long)System.Drawing.Imaging.EncoderValue.CompressionLZW);
+                gdiBitmap.Save(target, codec, parameters);
+            }
+            else
+            {
+                gdiBitmap.Save(target, System.Drawing.Imaging.ImageFormat.Tiff);
+            }
+
+            if (!ReferenceEquals(target, stream))
+            {
+                target.Position = 0;
+                target.CopyTo(stream);
+            }
+        }
+        finally
+        {
+            if (!ReferenceEquals(target, stream))
+            {
+                target.Dispose();
+            }
+        }
+    }
+
+    private static unsafe SKBitmap TryDecodeTiff(Stream stream)
+    {
+        long startPosition = stream.Position;
+        if (stream.Length - startPosition < 4) return null;
+
+        Span<byte> header = stackalloc byte[4];
+        if (stream.Read(header) != 4) return null;
+
+        bool isTiff = (header[0] == 0x49 && header[1] == 0x49 && header[2] == 0x2A && header[3] == 0x00) ||
+                      (header[0] == 0x4D && header[1] == 0x4D && header[2] == 0x00 && header[3] == 0x2A);
+        if (!isTiff) return null;
+
+        stream.Position = startPosition;
+        Stream sourceStream = stream;
+        MemoryStream slice = null;
+        if (startPosition > 0)
+        {
+            slice = new MemoryStream();
+            stream.CopyTo(slice);
+            slice.Position = 0;
+            sourceStream = slice;
+        }
+
+        try
+        {
+            using System.Drawing.Image gdiImage = System.Drawing.Image.FromStream(sourceStream, useEmbeddedColorManagement: false, validateImageData: false);
+            using System.Drawing.Bitmap ownedBitmap = gdiImage is System.Drawing.Bitmap ? null : new System.Drawing.Bitmap(gdiImage);
+            System.Drawing.Bitmap gdiBitmap = ownedBitmap ?? (System.Drawing.Bitmap)gdiImage;
+
+            int width = gdiBitmap.Width;
+            int height = gdiBitmap.Height;
+            if (width <= 0 || height <= 0) return null;
+
+            SKBitmap result = new(new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Premul));
+            System.Drawing.Imaging.BitmapData locked = gdiBitmap.LockBits(
+                new Rectangle(0, 0, width, height),
+                System.Drawing.Imaging.ImageLockMode.ReadOnly,
+                System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+            try
+            {
+                byte* srcBase = (byte*)locked.Scan0;
+                byte* dstBase = (byte*)result.GetPixels();
+                long srcStride = locked.Stride;
+                long dstStride = result.RowBytes;
+                long copyBytes = (long)width * 4;
+                for (int y = 0; y < height; y++)
+                {
+                    Buffer.MemoryCopy(srcBase + y * srcStride, dstBase + y * dstStride, dstStride, copyBytes);
+                }
+            }
+            catch
+            {
+                result.Dispose();
+                throw;
+            }
+            finally
+            {
+                gdiBitmap.UnlockBits(locked);
+            }
+
+            return result;
+        }
+        finally
+        {
+            slice?.Dispose();
         }
     }
 

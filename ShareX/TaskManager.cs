@@ -337,7 +337,7 @@ namespace ShareX
                             DebugHelper.WriteLine($"Task completed. File name: {info.FileName}, Duration: {(long)info.TaskDuration.TotalMilliseconds} ms");
 
                             if (!task.StopRequested && info.Job == TaskJob.Job && info.DataType == EDataType.Image &&
-                                !string.IsNullOrEmpty(info.FilePath) && FileHelpers.IsImageFile(info.FilePath))
+                                !string.IsNullOrEmpty(info.FilePath) && (FileHelpers.IsImageFile(info.FilePath) || info.Metadata?.ForceTiffAndCopyFile == true))
                             {
                                 RecordLastCapturedImage(info.FilePath);
                             }

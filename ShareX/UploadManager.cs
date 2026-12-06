@@ -343,9 +343,12 @@ namespace ShareX
                 if (!skipQuickTaskMenu && taskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.ShowQuickTaskMenu))
                 {
                     QuickTaskMenu quickTaskMenu = new QuickTaskMenu();
+                    bool taskSelected = false;
 
                     quickTaskMenu.TaskInfoSelected += taskInfo =>
                     {
+                        taskSelected = true;
+
                         if (taskInfo == null)
                         {
                             RunImageTask(metadata, taskSettings, true);
@@ -355,6 +358,18 @@ namespace ShareX
                             taskSettings.AfterCaptureJob = taskInfo.AfterCaptureTasks;
                             taskSettings.AfterUploadJob = taskInfo.AfterUploadTasks;
                             RunImageTask(metadata, taskSettings, true);
+                        }
+                        else
+                        {
+                            metadata.NotifyFileSaved(null);
+                        }
+                    };
+
+                    quickTaskMenu.MenuClosed += () =>
+                    {
+                        if (!taskSelected)
+                        {
+                            metadata.NotifyFileSaved(null);
                         }
                     };
 
@@ -377,12 +392,20 @@ namespace ShareX
                         {
                             StartImageTask(result.FileName);
                         }
+                        else
+                        {
+                            metadata.NotifyFileSaved(null);
+                        }
                     }, metadata);
 
                     return;
                 }
 
                 StartImageTask(null);
+            }
+            else
+            {
+                metadata?.NotifyFileSaved(null);
             }
         }
 

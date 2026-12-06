@@ -25,6 +25,7 @@
 
 using ShareX.HelpersLib;
 using System;
+using System.Threading;
 using Bitmap = SkiaSharp.SKBitmap;
 
 namespace ShareX
@@ -61,6 +62,20 @@ namespace ShareX
             {
                 processName = value.Truncate(WindowInfoMaxLength);
             }
+        }
+
+        internal bool ForceTiffAndCopyFile { get; set; }
+
+        private Action<string> fileSavedCallback;
+
+        internal Action<string> FileSavedCallback
+        {
+            set => fileSavedCallback = value;
+        }
+
+        internal void NotifyFileSaved(string filePath)
+        {
+            Interlocked.Exchange(ref fileSavedCallback, null)?.Invoke(filePath);
         }
 
         public TaskMetadata()

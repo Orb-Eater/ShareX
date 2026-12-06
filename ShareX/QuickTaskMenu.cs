@@ -48,6 +48,7 @@ public sealed class QuickTaskMenu
 {
     public delegate void TaskInfoSelectedEventHandler(QuickTaskInfo? taskInfo);
     public event TaskInfoSelectedEventHandler? TaskInfoSelected;
+    internal event Action? MenuClosed;
 
     private ContextMenu? _menu;
     private Window? _placementWindow;
@@ -196,6 +197,7 @@ public sealed class QuickTaskMenu
         if (ReferenceEquals(_menu, menu)) _menu = null;
         if (ReferenceEquals(_placementWindow, placementWindow)) _placementWindow = null;
         if (placementWindow.IsVisible) placementWindow.Close();
+        Dispatcher.UIThread.Post(() => MenuClosed?.Invoke(), DispatcherPriority.Background);
     }
 
     private void CloseContextMenu(ContextMenu menu, Window placementWindow)

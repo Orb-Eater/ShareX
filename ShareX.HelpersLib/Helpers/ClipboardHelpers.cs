@@ -41,6 +41,10 @@ namespace ShareX.HelpersLib
         public const string FORMAT_PNG = "PNG";
         public const string FORMAT_17 = "Format17";
 
+        // Test-only hooks so automated tests can verify clipboard paths without touching the host OS clipboard.
+        internal static Func<string[], bool> CopyFileOverrideForTests;
+        internal static Func<string, bool> CopyImageOverrideForTests;
+
         public static bool Clear()
         {
             try { return AvaloniaClipboard.Clear(); }
@@ -71,6 +75,11 @@ namespace ShareX.HelpersLib
         public static bool CopyImage(Image img, string fileName, out ArraySegment<byte> png)
         {
             if (img == null) { png = default; return false; }
+            if (CopyImageOverrideForTests != null)
+            {
+                png = default;
+                return CopyImageOverrideForTests($"{img.Width}x{img.Height}");
+            }
             string size = "unknown size";
             try
             {
@@ -113,6 +122,10 @@ namespace ShareX.HelpersLib
         internal static bool CommitPreparedImage(WindowsClipboard.Intent intent, PreparedClipboardImage image)
         {
             if (image == null || !OperatingSystem.IsWindows()) return false;
+            if (CopyImageOverrideForTests != null)
+            {
+                return CopyImageOverrideForTests(image.Size ?? "unknown size");
+            }
             try
             {
                 bool copied = Avalonia.Threading.Dispatcher.UIThread.CheckAccess()
@@ -324,8 +337,37 @@ namespace ShareX.HelpersLib
         public static bool CopyFile(string[] paths)
         {
             if (paths == null || paths.Length == 0) return false;
-            try { return AvaloniaClipboard.SetFiles(paths); }
+            if (CopyFileOverrideForTests != null)
+            {
+                return CopyFileOverrideForTests(paths);
+            }
+            try
+            {
+                if (!OperatingSystem.IsWindows())
+                {
+                    return AvaloniaClipboard.SetFiles(paths);
+                }
+
+                AvaloniaBootstrapper.EnsureInitialized();
+                (bool copied, int writtenCount, string firstPath) = Avalonia.Threading.Dispatcher.UIThread.CheckAccess()
+                    ? CommitFilesOnUiThread(paths)
+                    : Avalonia.Threading.Dispatcher.UIThread.Invoke(() => CommitFilesOnUiThread(paths));
+                if (copied)
+                {
+                    DebugHelper.WriteLine($"Clipboard: {writtenCount} file(s) written as CF_HDROP ({(firstPath != null ? Path.GetFileName(firstPath) : "")}).");
+                }
+                return copied;
+            }
             catch (Exception e) { DebugHelper.WriteException(e, "Clipboard copy file failed."); return false; }
+        }
+
+        private static (bool Copied, int WrittenCount, string FirstPath) CommitFilesOnUiThread(string[] paths)
+        {
+            var serviceWindow = DesktopServices.GetServiceWindow();
+            IntPtr window = serviceWindow.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+            if (window == IntPtr.Zero) return (false, 0, null);
+            bool copied = WindowsClipboard.SetFiles(window, paths, out int writtenCount, out string firstPath);
+            return (copied, writtenCount, firstPath);
         }
 
         public static bool CopyImageFromFile(string path)

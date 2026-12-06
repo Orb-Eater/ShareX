@@ -302,6 +302,33 @@ namespace ShareX.ScreenCaptureLib.Localization {
         public static string ScrollingCaptureWindow_Capture_successful {
             get { return ResourceManager.GetString("ScrollingCaptureWindow_Capture_successful", resourceCulture); }
         }
+        public static string ScrollingCaptureWindow_Auto_save_tall_as_tiff {
+            get { return ResourceManager.GetString("ScrollingCaptureWindow_Auto_save_tall_as_tiff", resourceCulture); }
+        }
+        public static string ScrollingCaptureWindow_Tall_tiff_min_height {
+            get { return ResourceManager.GetString("ScrollingCaptureWindow_Tall_tiff_min_height", resourceCulture); }
+        }
+        public static string ScrollingCaptureWindow_Tall_tiff_min_aspect_ratio {
+            get { return ResourceManager.GetString("ScrollingCaptureWindow_Tall_tiff_min_aspect_ratio", resourceCulture); }
+        }
+        public static string ScrollingCaptureWindow_Pixels {
+            get { return ResourceManager.GetString("ScrollingCaptureWindow_Pixels", resourceCulture); }
+        }
+        public static string ScrollingCaptureWindow_Aspect_ratio_unit {
+            get { return ResourceManager.GetString("ScrollingCaptureWindow_Aspect_ratio_unit", resourceCulture); }
+        }
+        public static string ScrollingCaptureWindow_Saving_tiff {
+            get { return ResourceManager.GetString("ScrollingCaptureWindow_Saving_tiff", resourceCulture); }
+        }
+        public static string ScrollingCaptureWindow_Saved_tiff_copied_file {
+            get { return ResourceManager.GetString("ScrollingCaptureWindow_Saved_tiff_copied_file", resourceCulture); }
+        }
+        public static string ScrollingCaptureWindow_Copied_tiff_file {
+            get { return ResourceManager.GetString("ScrollingCaptureWindow_Copied_tiff_file", resourceCulture); }
+        }
+        public static string ScrollingCaptureWindow_Save_tiff_failed {
+            get { return ResourceManager.GetString("ScrollingCaptureWindow_Save_tiff_failed", resourceCulture); }
+        }
         public static string BaseRegionForm_InitializeComponent_Region_capture {
             get { return ResourceManager.GetString("BaseRegionForm_InitializeComponent_Region_capture", resourceCulture); }
         }

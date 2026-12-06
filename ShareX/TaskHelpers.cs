@@ -437,6 +437,29 @@ namespace ShareX
 
         public static ImageData PrepareImage(Image img, TaskSettings taskSettings) => PrepareImage(img, taskSettings, default);
 
+        internal static ImageData PrepareTiffImage(Image img)
+        {
+            ArgumentNullException.ThrowIfNull(img);
+            MemoryStream ms = new MemoryStream();
+            try
+            {
+                SkiaImageHelpers.SaveTIFF(img, ms);
+            }
+            catch
+            {
+                ms.Dispose();
+                throw;
+            }
+
+            return new ImageData
+            {
+                ImageStream = ms,
+                ImageFormat = EImageFormat.PNG,
+                FileExtensionOverride = "tif",
+                HasLosslessPreview = false
+            };
+        }
+
         internal static ImageData PrepareImage(Image img, TaskSettings taskSettings, ArraySegment<byte> clipboardPng)
         {
             ArgumentNullException.ThrowIfNull(img);
@@ -947,10 +970,78 @@ namespace ShareX
         {
             if (taskSettings == null) taskSettings = TaskSettings.GetDefaultTaskSettings();
 
-            await ScrollingCaptureWindowIntegration.StartStopAsync(taskSettings.CaptureSettingsReference.ScrollingCaptureOptions,
-                img => UploadManager.RunImageTask(img, taskSettings),
+            ScrollingCaptureOptions scrollingOptions = taskSettings.CaptureSettingsReference.ScrollingCaptureOptions;
+
+            await ScrollingCaptureWindowIntegration.StartStopAsync(
+                scrollingOptions,
+                img => RunScrollingCaptureTask(img, taskSettings, scrollingOptions, null),
                 () => PlayNotificationSoundAsync(NotificationSound.ActionCompleted, taskSettings),
-                taskSettings.CaptureSettingsReference.RegionCaptureOptions);
+                taskSettings.CaptureSettingsReference.RegionCaptureOptions,
+                (img, onSavedPath) => RunScrollingCaptureTask(img, taskSettings, scrollingOptions, onSavedPath),
+                img => SaveTallScrollingCaptureAsTiffAsync(img, taskSettings));
+        }
+
+        internal static void RunScrollingCaptureTask(Bitmap img, TaskSettings sourceTaskSettings, ScrollingCaptureOptions scrollingOptions, Action<string> onSavedPath)
+        {
+            if (img == null)
+            {
+                onSavedPath?.Invoke(null);
+                return;
+            }
+
+            TaskSettings runSettings = TaskSettings.GetSafeTaskSettings(sourceTaskSettings ?? TaskSettings.GetDefaultTaskSettings());
+            TaskMetadata metadata = new TaskMetadata(img);
+
+            if (scrollingOptions != null && scrollingOptions.ShouldAutoSaveAsTiff(img.Width, img.Height))
+            {
+                metadata.ForceTiffAndCopyFile = true;
+                metadata.FileSavedCallback = onSavedPath;
+                runSettings.AfterCaptureJob &= ~(AfterCaptureTasks.CopyImageToClipboard | AfterCaptureTasks.DeleteFile);
+                runSettings.AfterCaptureJob |= AfterCaptureTasks.CopyFileToClipboard;
+
+                if (!runSettings.AfterCaptureJob.HasFlagAny(AfterCaptureTasks.SaveImageToFile, AfterCaptureTasks.SaveImageToFileWithDialog))
+                {
+                    runSettings.AfterCaptureJob |= AfterCaptureTasks.SaveImageToFile;
+                }
+            }
+            else
+            {
+                onSavedPath?.Invoke(null);
+            }
+
+            UploadManager.RunImageTask(metadata, runSettings);
+        }
+
+        internal static Task<string> SaveTallScrollingCaptureAsTiffAsync(Bitmap img, TaskSettings sourceTaskSettings)
+        {
+            if (img == null)
+            {
+                return Task.FromResult<string>(null);
+            }
+
+            TaskSettings runSettings = TaskSettings.GetSafeTaskSettings(sourceTaskSettings ?? TaskSettings.GetDefaultTaskSettings());
+
+            return Task.Run(() =>
+            {
+                using (img)
+                {
+                    TaskMetadata metadata = new TaskMetadata(img);
+                    using ImageData imageData = PrepareTiffImage(img);
+                    string screenshotsFolder = GetScreenshotsFolder(runSettings, metadata);
+                    string fileName = GetFileName(runSettings, imageData.GetFileExtension(), metadata);
+                    string filePath = HandleExistsFile(screenshotsFolder, fileName, runSettings);
+
+                    if (string.IsNullOrEmpty(filePath) || !imageData.Write(filePath))
+                    {
+                        return null;
+                    }
+
+                    DebugHelper.WriteLine("Image saved to file: " + filePath);
+                    ClipboardHelpers.CopyFile(filePath);
+                    TaskManager.RecordLastCapturedImage(filePath);
+                    return filePath;
+                }
+            });
         }
 
         public static void OpenAutoCapture(TaskSettings taskSettings = null)
