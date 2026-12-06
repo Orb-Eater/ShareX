@@ -212,7 +212,7 @@
                                           IsCheckedChanged="OnAutoSaveTallAsTiffChanged"/>
                                 <Grid x:Name="TallTiffThresholdsPanel"
                                       Margin="24,0,0,0"
-                                      ColumnDefinitions="146,*,Auto"
+                                      ColumnDefinitions="146,*,38"
                                       RowDefinitions="Auto,Auto"
                                       RowSpacing="8"
                                       ColumnSpacing="8">

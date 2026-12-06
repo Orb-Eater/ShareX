@@ -1603,7 +1603,7 @@ namespace ShareX
                 return;
             }
 
-            if (!File.Exists(lastFilePath) || !FileHelpers.IsImageFile(lastFilePath))
+            if (!File.Exists(lastFilePath) || (!FileHelpers.IsImageFile(lastFilePath) && !IsTiffFile(lastFilePath)))
             {
                 DebugHelper.WriteLine($"Image editor (last capture): File no longer exists or is not an image: {lastFilePath}");
                 return;
@@ -1619,6 +1619,12 @@ namespace ShareX
 
             _ = NotificationWindow.CloseActiveWindowAsync();
             AnnotateImageAsync(bmp, lastFilePath, taskSettings);
+        }
+
+        private static bool IsTiffFile(string filePath)
+        {
+            string ext = Path.GetExtension(filePath);
+            return ext.Equals(".tif", StringComparison.OrdinalIgnoreCase) || ext.Equals(".tiff", StringComparison.OrdinalIgnoreCase);
         }
 
         public static void AnnotateImageFromFile(string filePath, TaskSettings taskSettings = null)
