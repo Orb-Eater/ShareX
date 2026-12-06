@@ -41,7 +41,9 @@ public static class ScrollingCaptureWindowIntegration
         ScrollingCaptureOptions options,
         Action<Bitmap>? uploadRequested = null,
         Action? playNotificationSound = null,
-        RegionCaptureOptions? regionCaptureOptions = null)
+        RegionCaptureOptions? regionCaptureOptions = null,
+        Action<Bitmap, Action<string?>?>? uploadWithSavedPathRequested = null,
+        Func<Bitmap, Task<string?>>? saveTallTiffRequested = null)
     {
         AvaloniaBootstrapper.EnsureInitialized();
         TaskCompletionSource completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -52,7 +54,13 @@ public static class ScrollingCaptureWindowIntegration
             {
                 if (_window == null)
                 {
-                    _window = new ScrollingCaptureWindow(options, uploadRequested, playNotificationSound, regionCaptureOptions);
+                    _window = new ScrollingCaptureWindow(
+                        options,
+                        uploadRequested,
+                        playNotificationSound,
+                        regionCaptureOptions,
+                        uploadWithSavedPathRequested,
+                        saveTallTiffRequested);
                     _window.Closed += (_, _) => _window = null;
                     _window.Show();
                 }

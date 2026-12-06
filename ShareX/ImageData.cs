@@ -37,8 +37,12 @@ namespace ShareX
     {
         public MemoryStream ImageStream { get; set; }
         public EImageFormat ImageFormat { get; set; }
+        internal string FileExtensionOverride { get; set; }
 
         internal bool HasLosslessPreview { get; set; }
+
+        internal string GetFileExtension() =>
+            !string.IsNullOrEmpty(FileExtensionOverride) ? FileExtensionOverride : ImageFormat.GetFileExtension();
 
         public bool Write(string filePath) => Write(filePath, false, out _);
 

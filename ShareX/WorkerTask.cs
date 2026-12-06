@@ -314,6 +314,7 @@ namespace ShareX
             switch (Status)
             {
                 case TaskStatus.InQueue:
+                    Info?.Metadata?.NotifyFileSaved(null);
                     OnTaskCompleted();
                     break;
                 case TaskStatus.Preparing:
@@ -386,10 +387,13 @@ namespace ShareX
 
                 if ((Info.Job == TaskJob.Job || (Info.Job == TaskJob.FileUpload && Info.TaskSettings.AdvancedSettings.UseAfterCaptureTasksDuringFileUpload))
                     && Info.TaskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.DeleteFile) && !imageEditorOpenFailed
+                    && Info.Metadata?.ForceTiffAndCopyFile != true
                     && !string.IsNullOrEmpty(Info.FilePath) && File.Exists(Info.FilePath))
                 {
                     File.Delete(Info.FilePath);
                 }
+
+                Info?.Metadata?.NotifyFileSaved(null);
             }
 
             if (!StopRequested && Info.Result != null && Info.Result.IsURLExpected && !Info.Result.IsError)
@@ -689,8 +693,11 @@ namespace ShareX
                 }
             }
 
-            bool wantsClipboard = Info.TaskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.CopyImageToClipboard);
-            bool wantsImagePrep = Info.TaskSettings.AfterCaptureJob.HasFlagAny(AfterCaptureTasks.SaveImageToFile, AfterCaptureTasks.SaveImageToFileWithDialog, AfterCaptureTasks.DoOCR,
+            bool forceTiff = Info.Metadata?.ForceTiffAndCopyFile == true;
+            bool wantsClipboard = !forceTiff && Info.TaskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.CopyImageToClipboard);
+            bool wantsSaveToFile = Info.TaskSettings.AfterCaptureJob.HasFlagAny(AfterCaptureTasks.SaveImageToFile, AfterCaptureTasks.AnalyzeImage) ||
+                (forceTiff && !Info.TaskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.SaveImageToFileWithDialog));
+            bool wantsImagePrep = forceTiff || Info.TaskSettings.AfterCaptureJob.HasFlagAny(AfterCaptureTasks.SaveImageToFile, AfterCaptureTasks.SaveImageToFileWithDialog, AfterCaptureTasks.DoOCR,
                 AfterCaptureTasks.UploadImageToHost, AfterCaptureTasks.AnalyzeImage);
             bool overlapClipboardWithSave = OperatingSystem.IsWindows() && wantsClipboard && wantsImagePrep &&
                 !Info.TaskSettings.AfterCaptureJob.HasFlagAny(AfterCaptureTasks.PinToScreen, AfterCaptureTasks.SendImageToPrinter, AfterCaptureTasks.SaveImageToFileWithDialog);
@@ -733,7 +740,9 @@ namespace ShareX
                 ImageData imageData = null;
                 try
                 {
-                    imageData = TaskHelpers.PrepareImage(Image, Info.TaskSettings, clipboardPng);
+                    imageData = forceTiff
+                        ? TaskHelpers.PrepareTiffImage(Image)
+                        : TaskHelpers.PrepareImage(Image, Info.TaskSettings, clipboardPng);
                 }
                 catch
                 {
@@ -747,13 +756,14 @@ namespace ShareX
 
                 bool capturePreview = ImageReady != null && !Info.TaskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.PerformActions);
                 Data = imageData.ImageStream;
-                Info.FileName = Path.ChangeExtension(Info.FileName, imageData.ImageFormat.GetFileExtension());
+                Info.FileName = Path.ChangeExtension(Info.FileName, imageData.GetFileExtension());
 
                 Task<ClipboardHelpers.PreparedClipboardImage> clipPrepTask = null;
                 if (overlapClipboardWithSave && overlappedClipboardIntent.HasValue)
                 {
                     ReadOnlyMemory<byte> sharedPng = default;
-                    if (imageData.ImageFormat == EImageFormat.PNG &&
+                    if (string.IsNullOrEmpty(imageData.FileExtensionOverride) &&
+                        imageData.ImageFormat == EImageFormat.PNG &&
                         imageData.ImageStream is MemoryStream pngMs &&
                         pngMs.Length > 0 &&
                         pngMs.TryGetBuffer(out ArraySegment<byte> pngSeg))
@@ -770,7 +780,7 @@ namespace ShareX
 
                 try
                 {
-                    if (Info.TaskSettings.AfterCaptureJob.HasFlagAny(AfterCaptureTasks.SaveImageToFile, AfterCaptureTasks.AnalyzeImage))
+                    if (wantsSaveToFile)
                     {
                         string screenshotsFolder = TaskHelpers.GetScreenshotsFolder(Info.TaskSettings, Info.Metadata);
                         string filePath = TaskHelpers.HandleExistsFile(screenshotsFolder, Info.FileName, Info.TaskSettings);
@@ -781,6 +791,7 @@ namespace ShareX
                             if (imageData.Write(Info.FilePath, capturePreview, out var snapshot))
                             {
                                 SavedPreview = snapshot;
+                                Info.Metadata?.NotifyFileSaved(Info.FilePath);
                                 DebugHelper.WriteLine("Image saved to file: " + Info.FilePath);
                             }
                         }
@@ -793,17 +804,27 @@ namespace ShareX
                         bool imageSaved;
                         do
                         {
+                            bool isTiffStream = string.Equals(imageData.FileExtensionOverride, "tif", StringComparison.OrdinalIgnoreCase);
+                            string filter = (isTiffStream ? "TIFF (*.tif)|*.tif|" : "") +
+                                SkiaImageHelpers.SaveImageFilter + "|" + Strings.WorkerTask_AllFilesFilter + "|*.*";
+                            int filterIndex = isTiffStream ? 1 : SkiaImageHelpers.GetSaveImageFilterIndex(imageData.ImageFormat);
+
                             // List every image format, with the one from the task settings selected.
                             string selectedPath = FileDialogHelpers.SaveFile(
                                 Strings.UploadTask_DoAfterCaptureJobs_Choose_a_folder_to_save + " " + Path.GetFileName(Info.FileName),
-                                SkiaImageHelpers.SaveImageFilter + "|" + Strings.WorkerTask_AllFilesFilter + "|*.*",
+                                filter,
                                 Info.FileName, initialDirectory, Path.GetExtension(Info.FileName).TrimStart('.'),
-                                SkiaImageHelpers.GetSaveImageFilterIndex(imageData.ImageFormat));
+                                filterIndex);
                             if (string.IsNullOrEmpty(selectedPath)) break;
+
+                            string selectedExt = Path.GetExtension(selectedPath);
+                            bool selectedIsTiff = selectedExt.Equals(".tif", StringComparison.OrdinalIgnoreCase) ||
+                                selectedExt.Equals(".tiff", StringComparison.OrdinalIgnoreCase);
 
                             // If another format was picked, encode the image in that format. Later steps, such as
                             // uploading, then use the same data as the saved file.
-                            if (SkiaImageHelpers.TryGetImageFormat(selectedPath, out EImageFormat selectedFormat) && selectedFormat != imageData.ImageFormat)
+                            if (!selectedIsTiff && SkiaImageHelpers.TryGetImageFormat(selectedPath, out EImageFormat selectedFormat) &&
+                                (isTiffStream || selectedFormat != imageData.ImageFormat))
                             {
                                 if (selectedFormat == EImageFormat.JPEG && !SkiaImageHelpers.CanEncodeJpeg(Image))
                                 {
@@ -815,9 +836,19 @@ namespace ShareX
                                 }
 
                                 imageData.HasLosslessPreview = false;
+                                imageData.FileExtensionOverride = null;
                                 imageData.ImageStream.Dispose();
                                 imageData.ImageStream = TaskHelpers.SaveImageAsStream(Image, selectedFormat, Info.TaskSettings);
                                 imageData.ImageFormat = selectedFormat;
+                                Data = imageData.ImageStream;
+                            }
+                            else if (selectedIsTiff && !isTiffStream)
+                            {
+                                imageData.HasLosslessPreview = false;
+                                imageData.ImageStream.Dispose();
+                                ImageData tiffData = TaskHelpers.PrepareTiffImage(Image);
+                                imageData.ImageStream = tiffData.ImageStream;
+                                imageData.FileExtensionOverride = tiffData.FileExtensionOverride;
                                 Data = imageData.ImageStream;
                             }
 
@@ -825,7 +856,11 @@ namespace ShareX
                             HelpersOptions.LastSaveDirectory = Path.GetDirectoryName(Info.FilePath);
                             imageSaved = imageData.Write(Info.FilePath, capturePreview, out var snapshot);
                             SavedPreview = snapshot;
-                            if (imageSaved) DebugHelper.WriteLine("Image saved to file with dialog: " + Info.FilePath);
+                            if (imageSaved)
+                            {
+                                Info.Metadata?.NotifyFileSaved(Info.FilePath);
+                                DebugHelper.WriteLine("Image saved to file with dialog: " + Info.FilePath);
+                            }
                         } while (!imageSaved);
                     }
                 }
@@ -927,7 +962,8 @@ namespace ShareX
                     }
                 }
 
-                if (Info.TaskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.CopyFileToClipboard))
+                if (Info.TaskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.CopyFileToClipboard) ||
+                    Info.Metadata?.ForceTiffAndCopyFile == true)
                 {
                     ClipboardHelpers.CopyFile(Info.FilePath);
                 }

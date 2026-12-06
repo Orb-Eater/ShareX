@@ -24,7 +24,10 @@
 #endregion License Information (GPL v3)
 
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
+using System.IO;
+using System.Text;
 using System.Threading;
 
 namespace ShareX.HelpersLib;
@@ -36,6 +39,9 @@ namespace ShareX.HelpersLib;
 internal static class WindowsClipboard
 {
     private const uint CF_DIB = 8;
+    private const uint CF_HDROP = 15;
+    private const uint DROPEFFECT_COPY = 1;
+    private const string PreferredDropEffectFormat = "Preferred DropEffect";
     private const uint GMEM_MOVEABLE = 0x0002;
     private const int OpenRetryTimeoutMs = 650; // what 10 x Sleep(50) really waited (15.6 ms timer ticks)
     private const int OpenFastRetryMs = 20;
@@ -86,6 +92,89 @@ internal static class WindowsClipboard
             return true;
         }
         finally { NativeMethods.CloseClipboard(); }
+    }
+
+    // Places existing file/folder paths on the Win32 clipboard strictly as CF_HDROP (+ Preferred DropEffect = COPY)
+    // with no image/DIB formats, so Ctrl+V in web apps pastes the actual file rather than a raw bitmap.
+    internal static bool SetFiles(IntPtr window, string[] paths) => SetFiles(window, paths, out _, out _);
+
+    internal static bool SetFiles(IntPtr window, string[] paths, out int writtenCount, out string firstPath)
+    {
+        writtenCount = 0;
+        firstPath = null;
+        if (window == IntPtr.Zero || paths == null || paths.Length == 0) return false;
+
+        List<string> fullPaths = new(paths.Length);
+        foreach (string path in paths)
+        {
+            if (string.IsNullOrWhiteSpace(path)) continue;
+            string fullPath = Path.GetFullPath(path);
+            if (File.Exists(fullPath) || Directory.Exists(fullPath))
+            {
+                fullPaths.Add(fullPath);
+            }
+        }
+
+        if (fullPaths.Count == 0) return false;
+
+        IntPtr dropHandle = CreateDropFilesHGlobal(fullPaths);
+        IntPtr dropEffectHandle = IntPtr.Zero;
+        try
+        {
+            uint dropEffectFormat = RegisterFormat(PreferredDropEffectFormat);
+            Span<byte> dropEffect = stackalloc byte[4];
+            BitConverter.TryWriteBytes(dropEffect, DROPEFFECT_COPY);
+            dropEffectHandle = AllocHGlobal(dropEffect);
+
+            Open(window);
+            try
+            {
+                // Advance requestVersion under the clipboard lock so any concurrent overlapped bitmap copy sees
+                // the newer clipboard write and does not overwrite CF_HDROP.
+                Interlocked.Increment(ref requestVersion);
+                if (!NativeMethods.EmptyClipboard()) throw new Win32Exception();
+                SetHandle(CF_HDROP, ref dropHandle);
+                SetHandle(dropEffectFormat, ref dropEffectHandle);
+                writtenCount = fullPaths.Count;
+                firstPath = fullPaths[0];
+                return true;
+            }
+            finally { NativeMethods.CloseClipboard(); }
+        }
+        finally
+        {
+            FreeHGlobal(dropHandle);
+            FreeHGlobal(dropEffectHandle);
+        }
+    }
+
+    private static IntPtr CreateDropFilesHGlobal(List<string> fullPaths)
+    {
+        return AllocHGlobal(CreateDropFilesBuffer(fullPaths));
+    }
+
+    internal static byte[] CreateDropFilesBuffer(IReadOnlyList<string> fullPaths)
+    {
+        const int dropFilesHeaderBytes = 20; // sizeof(DROPFILES): DWORD pFiles, POINT pt, BOOL fNC, BOOL fWide
+        int totalBytes = dropFilesHeaderBytes + 2; // +2 for trailing UTF-16LE null terminator
+        foreach (string path in fullPaths)
+        {
+            totalBytes = checked(totalBytes + (path.Length + 1) * 2);
+        }
+
+        byte[] buffer = new byte[totalBytes];
+        BitConverter.TryWriteBytes(buffer.AsSpan(0, 4), (uint)dropFilesHeaderBytes); // pFiles
+        // pt.x (4..7), pt.y (8..11), fNC (12..15) stay 0
+        BitConverter.TryWriteBytes(buffer.AsSpan(16, 4), 1); // fWide = TRUE (UTF-16LE)
+
+        int offset = dropFilesHeaderBytes;
+        foreach (string path in fullPaths)
+        {
+            offset += Encoding.Unicode.GetBytes(path, buffer.AsSpan(offset));
+            offset += 2; // null terminator for this path (buffer is zero-initialized)
+        }
+
+        return buffer;
     }
 
     public static unsafe IntPtr AllocHGlobal(ReadOnlySpan<byte> data)

@@ -35,5 +35,20 @@ namespace ShareX.ScreenCaptureLib
         public bool AutoIgnoreBottomEdge { get; set; } = true;
         public bool AutoUpload { get; set; } = false;
         public bool ShowRegion { get; set; } = true;
+        public bool AutoSaveTallAsTiff { get; set; } = false;
+        public int TallTiffMinHeight { get; set; } = 3500;
+        public decimal TallTiffMinAspectRatio { get; set; } = 3.5m;
+
+        public bool ShouldAutoSaveAsTiff(int width, int height)
+        {
+            if (!AutoSaveTallAsTiff || width <= 0 || height <= 0)
+            {
+                return false;
+            }
+
+            bool exceedsHeight = TallTiffMinHeight > 0 && height > TallTiffMinHeight;
+            bool exceedsAspectRatio = TallTiffMinAspectRatio > 0m && (decimal)height / width > TallTiffMinAspectRatio;
+            return exceedsHeight || exceedsAspectRatio;
+        }
     }
 }

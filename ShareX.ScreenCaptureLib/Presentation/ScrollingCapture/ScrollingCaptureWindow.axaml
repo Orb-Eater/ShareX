@@ -207,6 +207,42 @@
                                 <CheckBox x:Name="AutoIgnoreBottomEdgeInput" Content="{x:Static localization:Strings.ScrollingCaptureWindow_Auto_ignore_bottom_edge}"/>
                                 <CheckBox x:Name="ShowRegionInput" Content="{x:Static localization:Strings.ScrollingCaptureWindow_Show_capture_region}"/>
                                 <CheckBox x:Name="AutoUploadInput" Content="{x:Static localization:Strings.ScrollingCaptureWindow_Automatically_upload_save}"/>
+                                <CheckBox x:Name="AutoSaveTallAsTiffInput"
+                                          Content="{x:Static localization:Strings.ScrollingCaptureWindow_Auto_save_tall_as_tiff}"
+                                          IsCheckedChanged="OnAutoSaveTallAsTiffChanged"/>
+                                <Grid x:Name="TallTiffThresholdsPanel"
+                                      Margin="24,0,0,0"
+                                      ColumnDefinitions="146,*,Auto"
+                                      RowDefinitions="Auto,Auto"
+                                      RowSpacing="8"
+                                      ColumnSpacing="8">
+                                    <TextBlock Classes="option-label"
+                                               Text="{x:Static localization:Strings.ScrollingCaptureWindow_Tall_tiff_min_height}"/>
+                                    <NumericUpDown x:Name="TallTiffMinHeightInput"
+                                                   Grid.Column="1"
+                                                   Minimum="0"
+                                                   Maximum="100000"
+                                                   Increment="100"
+                                                   FormatString="0"/>
+                                    <TextBlock Grid.Column="2"
+                                               Classes="option-hint"
+                                               Text="{x:Static localization:Strings.ScrollingCaptureWindow_Pixels}"/>
+
+                                    <TextBlock Grid.Row="1"
+                                               Classes="option-label"
+                                               Text="{x:Static localization:Strings.ScrollingCaptureWindow_Tall_tiff_min_aspect_ratio}"/>
+                                    <NumericUpDown x:Name="TallTiffMinAspectRatioInput"
+                                                   Grid.Row="1"
+                                                   Grid.Column="1"
+                                                   Minimum="0"
+                                                   Maximum="100"
+                                                   Increment="0.1"
+                                                   FormatString="0.0"/>
+                                    <TextBlock Grid.Row="1"
+                                               Grid.Column="2"
+                                               Classes="option-hint"
+                                               Text="{x:Static localization:Strings.ScrollingCaptureWindow_Aspect_ratio_unit}"/>
+                                </Grid>
                             </StackPanel>
 
                             <StackPanel Grid.Row="3"
