@@ -45,17 +45,17 @@
   <text class="t-ch" x="30" y="99">Region Overlay Open (ms)</text>
   <text class="t-sub" x="30" y="112">Warm repeat · GPU 7/7 reuse</text>
   <line class="grid" x1="32" y1="163" x2="216" y2="163"/><line class="grid" x1="32" y1="215" x2="216" y2="215"/><line class="base" x1="32" y1="268" x2="216" y2="268"/>
-  <!-- 62.47 / 70 * 140 = 125 -->
-  <path d="M52,266 A17,4 0 0 0 86,266 L86,147 L52,147 Z" fill="url(#gStock)"/><ellipse cx="69" cy="147" rx="17" ry="5" fill="url(#gStockCap)"/>
-  <text class="t-vl" x="69" y="138" text-anchor="middle">62.5</text><text class="t-xl" x="69" y="284" text-anchor="middle">Stock</text>
-  <!-- 13.41 / 70 * 140 = 26.8 -->
-  <path d="M107,266 A17,4 0 0 0 141,266 L141,245 L107,245 Z" fill="url(#g224)"/><ellipse cx="124" cy="245" rx="17" ry="4.5" fill="url(#g224Cap)"/>
-  <text class="t-vl" x="124" y="236" text-anchor="middle">13.4*</text><text class="t-xl" x="124" y="284" text-anchor="middle">v22.4</text>
-  <!-- 6.09 / 70 * 140 = 12.2 -->
-  <path d="M162,266 A17,3 0 0 0 196,266 L196,258 L162,258 Z" fill="url(#g225)"/><ellipse cx="179" cy="258" rx="17" ry="3.5" fill="url(#g225Cap)"/>
-  <text class="t-vl" x="179" y="249" text-anchor="middle">6.09</text><text class="t-xl" x="179" y="284" text-anchor="middle">v22.5</text>
-  <text class="t-gain" x="124" y="302" text-anchor="middle">10.3× vs stock · 2.2× vs v22.4*</text>
-  <text class="t-sub" x="124" y="314" text-anchor="middle">Live rapid 15.4 · live idle 31.5 ms</text>
+  <!-- 62.47 / 70 * 140 = 124.9 -> top y=143 -->
+  <path d="M52,266 A17,4 0 0 0 86,266 L86,143 L52,143 Z" fill="url(#gStock)"/><ellipse cx="69" cy="143" rx="17" ry="4.5" fill="url(#gStockCap)"/>
+  <text class="t-vl" x="69" y="134" text-anchor="middle">62.5</text><text class="t-xl" x="69" y="284" text-anchor="middle">Stock</text>
+  <!-- 13.41 / 70 * 140 = 26.8 -> top y=241 -->
+  <path d="M107,266 A17,4 0 0 0 141,266 L141,241 L107,241 Z" fill="url(#g224)"/><ellipse cx="124" cy="241" rx="17" ry="4" fill="url(#g224Cap)"/>
+  <text class="t-vl" x="124" y="232" text-anchor="middle">13.4*</text><text class="t-xl" x="124" y="284" text-anchor="middle">v22.4</text>
+  <!-- 6.09 / 70 * 140 = 12.2 -> top y=256 -->
+  <path d="M162,266 A17,3 0 0 0 196,266 L196,256 L162,256 Z" fill="url(#g225)"/><ellipse cx="179" cy="256" rx="17" ry="3.5" fill="url(#g225Cap)"/>
+  <text class="t-vl" x="179" y="247" text-anchor="middle">6.09</text><text class="t-xl" x="179" y="284" text-anchor="middle">v22.5</text>
+  <text class="t-gain" x="124" y="302" text-anchor="middle">10.2× vs stock · 2.2× vs v22.4*</text>
+  <text class="t-sub" x="124" y="314" text-anchor="middle">Live 75054d7c3: 32.3 ms med (n=19)</text>
 
   <!-- Panel 2: PrintScreen 6200x1920 -> Disk (max 850 ms, base 268, h=140) -->
   <rect class="card" x="242" y="78" width="212" height="244" rx="10"/>
@@ -94,19 +94,19 @@
   <!-- Panel 4: Post-20s Idle & Burst Commit (max 950 MB, base 268, h=140) -->
   <rect class="card" x="690" y="78" width="212" height="244" rx="10"/>
   <text class="t-ch" x="702" y="99">Private Commit RAM (MB)</text>
-  <text class="t-sub" x="702" y="112">Same-harness ABBA (2× rounds)</text>
+  <text class="t-sub" x="702" y="112">CPU-overlay ABBA (2× rounds)</text>
   <line class="grid" x1="704" y1="163" x2="888" y2="163"/><line class="grid" x1="704" y1="215" x2="888" y2="215"/><line class="base" x1="704" y1="268" x2="888" y2="268"/>
-  <!-- Idle20: 499.8 -> 73.7, 195.6 -> 28.8 -->
-  <path d="M715,266 A13,3.5 0 0 0 741,266 L741,197 L715,197 Z" fill="url(#gStock)"/><ellipse cx="728" cy="197" rx="13" ry="4" fill="url(#gStockCap)"/>
-  <text class="t-vl" x="728" y="188" text-anchor="middle">500</text>
-  <path d="M746,266 A13,3.5 0 0 0 772,266 L772,242 L746,242 Z" fill="url(#g225)"/><ellipse cx="759" cy="242" rx="13" ry="4" fill="url(#g225Cap)"/>
-  <text class="t-vl" x="759" y="233" text-anchor="middle">196</text>
+  <!-- Idle20: 499.8 -> 73.7 (y=194), 195.6 -> 28.8 (y=239) -->
+  <path d="M715,266 A13,3.5 0 0 0 741,266 L741,194 L715,194 Z" fill="url(#gStock)"/><ellipse cx="728" cy="194" rx="13" ry="4" fill="url(#gStockCap)"/>
+  <text class="t-vl" x="728" y="185" text-anchor="middle">500</text>
+  <path d="M746,266 A13,3.5 0 0 0 772,266 L772,239 L746,239 Z" fill="url(#g225)"/><ellipse cx="759" cy="239" rx="13" ry="4" fill="url(#g225Cap)"/>
+  <text class="t-vl" x="759" y="230" text-anchor="middle">196</text>
   <text class="t-xl" x="743" y="284" text-anchor="middle">20s Idle</text>
-  <!-- Burst peak: 773.9 -> 114, 845.3 -> 124.6 -->
-  <path d="M812,266 A13,3.5 0 0 0 838,266 L838,157 L812,157 Z" fill="url(#gStock)"/><ellipse cx="825" cy="157" rx="13" ry="4" fill="url(#gStockCap)"/>
-  <text class="t-vl" x="825" y="148" text-anchor="middle">774</text>
-  <path d="M843,266 A13,3.5 0 0 0 869,266 L869,147 L843,147 Z" fill="url(#g225)"/><ellipse cx="856" cy="147" rx="13" ry="4" fill="url(#g225Cap)"/>
-  <text class="t-vl" x="856" y="138" text-anchor="middle">⚠845</text>
+  <!-- Burst peak: 773.9 -> 114 (y=154), 845.3 -> 124.6 (y=143) -->
+  <path d="M812,266 A13,3.5 0 0 0 838,266 L838,154 L812,154 Z" fill="url(#gStock)"/><ellipse cx="825" cy="154" rx="13" ry="4" fill="url(#gStockCap)"/>
+  <text class="t-vl" x="825" y="145" text-anchor="middle">774</text>
+  <path d="M843,266 A13,3.5 0 0 0 869,266 L869,143 L843,143 Z" fill="url(#g225)"/><ellipse cx="856" cy="143" rx="13" ry="4" fill="url(#g225Cap)"/>
+  <text class="t-vl" x="856" y="134" text-anchor="middle">⚠845</text>
   <text class="t-xl" x="840" y="284" text-anchor="middle">7× Burst</text>
   <text class="t-gain" x="796" y="302" text-anchor="middle">Idle −60.9% · Pre-cap −4.9 MB</text>
   <text class="t-warn" x="796" y="314" text-anchor="middle">⚠ Burst +71.5 MB peak (PWS −28.9)</text>

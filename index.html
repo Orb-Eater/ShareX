@@ -442,7 +442,7 @@ tr.sec td { background: var(--secondary); font-weight: 700; color: var(--foregro
       Three separate fork branches (<code>0</code> merge conflicts vs. <code>ShareX/ShareX:develop</code>):
       <a href="https://github.com/Orb-Eater/ShareX/tree/full-speed-build-22.5"><code>full-speed-build-22.5</code></a> (speed, RAM &amp; fixes only) ·
       <a href="https://github.com/Orb-Eater/ShareX/tree/text-tool-22.5"><code>text-tool-22.5</code></a> (editor UX features) ·
-      <a href="https://github.com/Orb-Eater/ShareX/tree/speed-and-text-22.5"><code>speed-and-text-22.5</code></a> (combined build).
+      <a href="https://github.com/Orb-Eater/ShareX/tree/speed-and-text-22.5"><code>speed-and-text-22.5</code></a> (combined: speed + Text tool + dormant mouse side-button hotkeys).
       Historical <code>v21.0</code> and <code>v22.4</code> fork numbers come from live-desktop runs on the same PC; <code>v22.5.0</code> stock vs. fork use alternating hidden-desktop A/B runs alongside live <code>75054d7c3</code> session logs.
     </div>
     <div class="legend">
@@ -476,7 +476,7 @@ tr.sec td { background: var(--secondary); font-weight: 700; color: var(--foregro
       <div class="k-lbl">Region Overlay Open (warm · GPU bench)</div>
       <div class="k-nums"><span class="k-old">13.4</span><span class="k-arr">→</span>6.09 <small>ms</small></div>
       <div class="k-foot">
-        <span class="k-sub">Stock 62.5 ms · live rapid 15.4</span>
+        <span class="k-sub">Stock 62.5 ms · live rapid 18.1</span>
         <span class="pill v224">2.2× vs v22.4*</span>
       </div>
     </div>
@@ -564,7 +564,7 @@ tr.sec td { background: var(--secondary); font-weight: 700; color: var(--foregro
       <div class="how"></div>
       <div class="chart"></div>
       <div class="clegend"></div>
-      <div class="flag">Known RAM trade-off (still real on <code>75054d7c3</code>): during 7 rapid back-to-back CPU-overlay shots (150 ms gap), peak Private Commit hits <b>845.3 MB vs. stock 773.9 MB (+71.5 MB)</b> while resident PrivateWS stays lower (<b>227.0 vs. 255.9 MB, −28.9 MB</b>) and post-20 s idle Commit drops to <b>195.6 vs. 499.8 MB (−60.9%)</b>. Keeping the DXGI screen link open between captures also adds <b>~120 MB real VRAM</b> while idle (~75 MB ShareX + ~47 MB DWM).</div>
+      <div class="flag">Known RAM trade-off (still real on <code>75054d7c3</code>): on the CPU-overlay harness during 7 rapid back-to-back shots (150 ms gap), peak Private Commit hits <b>845.3 MB vs. stock 773.9 MB (+71.5 MB)</b> while resident PrivateWS stays lower (<b>227.0 vs. 255.9 MB, −28.9 MB</b>) and post-20 s idle Commit drops to <b>195.6 vs. 499.8 MB (−60.9%)</b>. Separate single GPU-harness run (<code>r1-gpu-fork</code>, not matched to a stock GPU path): PWS <b>7.7 / 35.2 / 33.6 MB</b>, Commit <b>383.7 / 1,049.9 / 486.5 MB</b> (pre / burst / 20 s idle). Keeping the DXGI screen link open also adds <b>~120 MB real VRAM</b> while idle (~75 MB ShareX + ~47 MB DWM) and holds 1 of Windows' 4 Desktop Duplication slots per screen.</div>
       <p class="note"></p>
     </article>
 
@@ -573,8 +573,8 @@ tr.sec td { background: var(--secondary); font-weight: 700; color: var(--foregro
         <h2>Real 3-Hour Idle Soak Status <span class="when">no simulated 3h trim charted</span></h2>
       </div>
       <p class="note" id="soak-note">
-        <b>Live desktop process (<code>75054d7c3</code>):</b> running 3+ hours since 2026-12-06 20:13 with the real DXGI screen-link keeper active — <code>0</code> errors, <code>0</code> <code>Memory growth:</code> triggers, real GPU Local Usage <code>104.8 MB</code> (Total Committed <code>177.8 MB</code>). Real 10-shot live region overlay median: <b>31.5 ms</b> (all shots &gt; 2 min after idle; <code>26.9 ms</code> kept link, <code>33.9 ms</code> rebuilt after fullscreen; <code>start 0.4 ms</code>, <code>drawing 1.1 ms</code>).<br>
-        <b>Hidden-desktop 3-hour idle soak (<code>75054d7c3</code>, synthetic GPU screens):</b> <em>in progress</em> (started 2026-12-06 23:24; finishes ~02:24). Will add real t=3h idle-wake latency once finished. Note: hidden desktops cannot test real DXGI <code>DuplicateOutput</code> (<code>E_ACCESSDENIED</code>), so real keeper soak comes from the live session above.
+        <b>Live desktop process (<code>75054d7c3</code>):</b> ran 4+ hours (2026-12-06 20:13–00:32, restarted cleanly at 00:33 in 429 ms) with the real DXGI screen-link keeper active — <code>0</code> exceptions, <code>19</code> normal DXGI region captures (median <b>32.3 ms</b>; <code>0.3</code> start, <code>3.8</code> DXGI read, <code>11.1</code> window show/expand, <code>9.2</code> compositor commit [<code>1.0 ms</code> draw]). <b>One <code>Memory growth:</code> line fired at 23:28:33</b> (<code>1,289 MB</code> commit, up <code>1,189 MB</code> over 195 min, largest block <code>436 MB</code>, <code>437 MB</code> local GPU) with the scrolling-capture window open during a scrolling/recording burst — <code>0</code> of Dec 5's screen-sized leak block groups after <code>9,081</code> keeper frames copied; dropped back to <code>390 MB</code> (post-restart live PID: <code>227.6 MB</code> commit, <code>104.6 MB</code> GPU Local).<br>
+        <b>Hidden-desktop 3-hour idle soak (<code>75054d7c3</code>, synthetic GPU screens):</b> <em>in progress</em> (<b>87+ / 180 min</b> complete as of 00:51; commit flat <code>196.9 → 204.0 MB</code>, GPU Local <code>29.4 MB</code> flat, <code>0</code> 30-min GC spike; finishes ~02:24). Hidden desktops refuse real DXGI <code>DuplicateOutput</code> (<code>E_ACCESSDENIED</code>), so real keeper stability comes from continued live use.
       </p>
     </article>
 
@@ -587,7 +587,7 @@ tr.sec td { background: var(--secondary); font-weight: 700; color: var(--foregro
           <b>Verified on <code>75054d7c3</code></b>
           <ul>
             <li>Release x64 self-contained builds (<code>.NET 11.0.0</code>, <code>TieredPGO=false</code>): <code>0</code> errors / <code>0</code> warnings across all 3 split branches.</li>
-            <li>Automated suites: <code>dxgi-regression 51/51</code> (<code>LiveCom=0</code>), <code>IdleRamPurge 110/110</code>, <code>m6 167/167</code>, <code>m7 95/95</code>, <code>m8 64/64</code>, <code>runtime-regression 124/124</code> (20/20 runs, 0 hangs), <code>keeper-lock 107/107</code> (5/5), <code>HotSetOverflow 133/133</code> (3/3), <code>editor-open-errors 23/23</code>, <code>memory-growth-log 28/28</code>, <code>gpu-leak-counters 36/36</code>, <code>JpegCrash 127/127</code>, <code>WindowRestore 48/48</code>, <code>esc-gate 20/20</code>, <code>textbox 2,181/2,181</code>, <code>close-text 43/43</code> (2/2), <code>slider 54/54</code>, <code>exit 16/16</code>.</li>
+            <li>Automated suites (<b>ran on combined <code>75054d7c3</code>; harnesses live locally outside the repo branches</b>): <code>dxgi-regression 51/51</code> (<code>LiveCom=0</code>), <code>IdleRamPurge 110/110</code>, <code>m6 167/167</code>, <code>m7 95/95</code>, <code>m8 64/64</code>, <code>runtime-regression 124/124</code> (20/20 runs, 0 hangs), <code>keeper-lock 107/107</code> (5/5), <code>HotSetOverflow 133/133</code> (3/3), <code>editor-open-errors 23/23</code>, <code>memory-growth-log 28/28</code>, <code>gpu-leak-counters 36/36</code>, <code>JpegCrash 127/127</code>, <code>WindowRestore 48/48</code>, <code>esc-gate 20/20</code>, <code>textbox 2,181/2,181</code>, <code>close-text 43/43</code> (2/2), <code>slider 54/54</code>, <code>exit 16/16</code>. <code>full-speed</code> &amp; <code>text-tool</code> are build-verified only.</li>
             <li>Same-harness ABBA (2026-12-06): stock <code>706503d26</code> vs. <code>75054d7c3</code>, 2 alternating overlay rounds + GPU + pipeline (<code>ClipCursor</code>/input stubbed, zero clipboard).</li>
           </ul>
         </div>
@@ -595,7 +595,8 @@ tr.sec td { background: var(--secondary); font-weight: 700; color: var(--foregro
           <b>Not Tested / Known Quirks</b>
           <ul>
             <li><b>DWM restart quirk:</b> if Windows Desktop Window Manager (<code>dwm.exe</code>) restarts while ShareX runs, restart ShareX.</li>
-            <li><b>Dec 5 one-time leak (unreproduced):</b> a prior build (<code>aeeea2a27</code>) hit 157–161 GB commit once; cause unproven (suspect: screen-link keeper). <code>MemoryGrowthLog</code> now logs diagnostics per 1 GB growth (<code>0</code> triggers since).</li>
+            <li><b>Dec 5 one-time leak &amp; Dec 6 burst trigger:</b> a prior build (<code>aeeea2a27</code>) hit 157–161 GB commit once (unreproduced, cause unproven; also logged 2 bitmap exceptions during the spike). <code>MemoryGrowthLog</code> fired once on <code>75054d7c3</code> at 23:28:33 (<code>1,289 MB</code> commit during a scrolling/recording burst, <code>0</code> leak-signature blocks, dropped back to <code>390 MB</code>).</li>
+            <li><b>Open low findings &amp; API caveats:</b> <code>31</code> Low review faults + <code>18</code> accepted trade-offs stay open; <code>TieredPGO=false</code>, <code>VirtualUnlock</code>, <code>NtQuerySystemInformation</code> (Store-cert hazard), and Stage 7B ON while live DWM correlation gate stays open. <code>full-speed</code> + <code>text-tool</code> conflict in 2 files if merged directly.</li>
             <li><b>Transparent PNGs:</b> images with alpha still fall back to Skia's single-core encoder (340–450 ms at 6200×1920).</li>
             <li><b>Hardware/OS matrix:</b> one Windows 11 x64 PC, 100% scaling, NVIDIA GPU. Untested on HDR, AMD/Intel GPUs, ARM64 runtime, mixed-DPI hotplug, and native Linux/macOS runtime.</li>
             <li><code>*</code> Live <code>v22.4</code> vs. hidden-desktop <code>v22.5</code> bench ratios reflect different harnesses; live rapid <code>v22.5</code> overlay is <code>15.4 ms</code> vs. live <code>v22.4</code> <code>13.41 ms</code> (with dual-display 5124×2520 vs. 6200×1920).</li>
@@ -624,6 +625,9 @@ tr.sec td { background: var(--secondary); font-weight: 700; color: var(--foregro
             <tbody id="full-tbody"></tbody>
           </table>
         </div>
+        <p class="note" style="margin-top:6px">
+          <b>Footnotes:</b> <code>*</code> Stock PrintScreen bar is PNG+disk encode only (excludes grab). <code>†</code> <code>v22.4</code> fork overlay values come from live-desktop pixel-poll runs, whereas <code>v22.5</code> bench rows use a hidden-desktop synthetic fixture (different harnesses). <code>‡</code> Cross-metric comparison: internal hotkey-to-first-frame log vs. <code>v22.4</code> external pixel-poll.
+        </p>
       </details>
     </article>
   </section>
@@ -846,7 +850,7 @@ const CARDS = {
           },
           {
             label: 'Warm Repeat',
-            gain: '10.3× stk · 2.2× v22.4*',
+            gain: '10.2× stk · 2.2× v22.4*',
             bars: [
               { v: 62.47, fam: 'stock', extra: 'range 53.1–95.0 (n=14, 0/14 reuse)', src: '2026-12-06 ABBA overlay' },
               { v: 13.41, fam: 'f224', extra: 'Nov 26 live pixel-poll (7/7 reuse)', src: 'publish-20261126' },
@@ -876,41 +880,41 @@ const CARDS = {
         label: 'Live Desktop Logs (Dec 5–6)',
         title: 'Live Desktop Region Overlay (Real Hotkey → First Frame)',
         unit: 'ms',
-        how: 'Real DXGI desktop duplication & DWM composition from ShareX-Log-2026-12.txt (5124×2520 combined desktop: 1920×1080 @ 540 Hz + 5120×1440 @ 240 Hz). Compared against historical live v21.0 and v22.4 fork.',
+        how: 'Real DXGI desktop duplication & DWM composition from live ShareX logs (5124×2520 combined dual-monitor desktop: 1920×1080 + 5120×1440). Compared against historical live v21.0 and v22.4 fork.',
         legend: ['v21', 'f224', 'live'],
-        note: 'Rapid warm live captures (<code>&le; 8 s</code>, no 1×1 idle shrink) hit <b>15.4 ms</b> (start 0.3, DXGI read 1.2, window 6.8, frame 7.6 [1.0 ms draw]). After &gt;8 s idle, the 1×1 swapchain shrink adds ~7.8 ms; rebuilding dropped DXGI links after fullscreen adds ~5.7 ms.',
+        note: 'On <code>75054d7c3</code> (n=19 normal DXGI): median <b>32.3 ms</b> (start 0.3, DXGI read 3.8, window 11.1, frame 9.2 [1.0 ms draw]); 2 rapid shots (&le;8 s) = 18.1 / 31.5 ms. Earlier <code>aeeea2a27</code> (n=58): <b>30.1 ms</b> median (3 rapid shots: 15.4 ms). After &gt;8 s idle, 1×1 window expand accounts for ~3 ms of the window step; unlogged link rebuilds add ~5.7 ms.',
         cats: [
           {
             label: 'Warm Rapid\n(≤ 8 s)',
-            gain: '21.4× vs v21',
+            gain: '18.2× vs v21',
             bars: [
               { v: 330, fam: 'v21', extra: 'Historical live pixel-poll', src: 'v21.0 baseline' },
               { v: 13.41, fam: 'f224', extra: 'Nov 26 live warm median (6200×1920)', src: 'publish-20261126' },
-              { v: 15.4, fam: 'live', hollow: true, extra: 'n=3 rapid DXGI (min 15.2 ms; draw 1.0 ms)', src: 'Dec 5–6 live log' },
+              { v: 18.1, fam: 'live', hollow: true, extra: '75054d7c3 rapid n=2: 18.1 & 31.5 ms (prior aeeea2a27 n=3: 15.4 ms)', src: 'Dec 6 live log' },
             ],
           },
           {
             label: 'After Idle\n(link kept)',
-            gain: '1.8× vs v22.4',
+            gain: '1.6× vs v22.4‡',
             bars: [
-              { v: 49.29, fam: 'f224', extra: 'Nov 26 live 12s wake', src: 'publish-20261126' },
-              { v: 26.9, fam: 'live', hollow: true, extra: 'n=4 on 75054d7c3 (DXGI read 3.5 ms)', src: 'Dec 6 live log' },
+              { v: 49.29, fam: 'f224', extra: 'Nov 26 live 12s wake (pixel-poll)', src: 'publish-20261126' },
+              { v: 31.5, fam: 'live', hollow: true, extra: 'n=13 on 75054d7c3 (DXGI read < 5 ms)', src: 'Dec 6–7 live log' },
             ],
           },
           {
             label: 'After Idle\n(all > 8 s)',
-            gain: '1.6× vs v22.4',
+            gain: '1.5× vs v22.4‡',
             bars: [
-              { v: 49.29, fam: 'f224', extra: 'Nov 26 live 12s wake', src: 'publish-20261126' },
-              { v: 30.6, fam: 'live', hollow: true, extra: 'n=65 Dec 5–6 (75054d7c3 n=10: 31.5 ms)', src: 'Dec 5–6 live log' },
+              { v: 49.29, fam: 'f224', extra: 'Nov 26 live 12s wake (pixel-poll)', src: 'publish-20261126' },
+              { v: 33.0, fam: 'live', hollow: true, extra: 'n=17 on 75054d7c3 (overall n=19: 32.3 ms)', src: 'Dec 6–7 live log' },
             ],
           },
           {
-            label: 'After Fullscreen\n(link rebuilt)',
-            gain: '1.5× vs v22.4',
+            label: 'Link Rebuilt\n(5–20 ms read)',
+            gain: '1.5× vs v22.4‡',
             bars: [
-              { v: 49.29, fam: 'f224', extra: 'Nov 26 live 12s wake', src: 'publish-20261126' },
-              { v: 33.9, fam: 'live', hollow: true, extra: 'n=5 on 75054d7c3 (DXGI read 9.2 ms)', src: 'Dec 6 live log' },
+              { v: 49.29, fam: 'f224', extra: 'Nov 26 live 12s wake (pixel-poll)', src: 'publish-20261126' },
+              { v: 33.9, fam: 'live', hollow: true, extra: 'n=5 on 75054d7c3 (2 fresh links made; close reason not logged)', src: 'Dec 6 live log' },
             ],
           },
         ],
@@ -1047,7 +1051,7 @@ const CARDS = {
         label: 'Private Commit (MB)',
         title: 'Private Committed Memory — Stock vs v22.5 Fork (75054d7c3)',
         unit: 'MB',
-        how: 'Means of 2 alternating ABBA same-harness CPU-overlay rounds (2026-12-06). GPU-bench process includes synthetic fixture textures (+~211 MB) so CPU-overlay is used for apples-to-apples Commit.',
+        how: 'Means of 2 alternating ABBA same-harness CPU-overlay rounds (2026-12-06). Separate single GPU-harness run (r1-gpu-fork, no stock GPU equivalent) recorded Commit 383.7 MB pre / 1,049.9 MB burst / 486.5 MB 20 s idle.',
         legend: ['stock', 'f225'],
         note: 'Pre-capture commit is now <b>4.9 MB below stock</b> (old +2–4 MB warm-up note resolved). Post-capture 20 s idle commit drops <b>−304.2 MB (−60.9%)</b>.',
         cats: [
@@ -1091,7 +1095,7 @@ const CARDS = {
         unit: 'MB',
         how: 'Physical RAM resident in process (same 2 alternating ABBA rounds, 2026-12-06). Post-capture idle intentionally retains up to 64 MB of capture hot-set pages to avoid HDD page-file stalls on wake.',
         legend: ['stock', 'f224', 'f225'],
-        note: 'On the GPU ANGLE path (<code>r1-gpu-fork</code>), burst PrivateWS is only <b>35.2 MB</b> and 20 s idle PrivateWS is <b>33.6 MB</b>.',
+        note: 'Separate single GPU-harness run (<code>r1-gpu-fork</code>): PWS <b>7.7 / 35.2 / 33.6 MB</b> alongside Commit <b>383.7 / 1,049.9 / 486.5 MB</b> (pre / burst / 20 s idle).',
         cats: [
           {
             label: 'Before 1st\nCapture (20 s)',
@@ -1166,20 +1170,21 @@ const TABLE_ROWS = [
   ['Offline Shared Copy + Save (6200×1920)', 'CPU pipeline A/B (n=7)', '—', '1,729.5', '31.0', '11.42', '151.5×', '2.7×', ''],
   ['Direct DIB Encode (6200×1920)', 'AVX2 bottom-up (n=7)', '—', '316.0', '5.3', '3.32', '95.2×', '1.6×', ''],
   ['Region Overlay Open — First Shot', 'Bench GPU (CPU)', '460', '347.2', '34.91†', '25.25 (30.77)', '13.8× (11.3×)', '1.4×†', ''],
-  ['Region Overlay Open — Warm Repeat', 'Bench GPU (CPU), 7/7 reuse', '330', '62.47', '13.41†', '6.09 (11.47)', '10.3× (5.4×)', '2.2×†', ''],
+  ['Region Overlay Open — Warm Repeat', 'Bench GPU (CPU), 7/7 reuse', '330', '62.47', '13.41†', '6.09 (11.47)', '10.2× (5.4×)', '2.2×†', ''],
   ['Region Overlay Open — 12 s / 20 s Idle', 'Bench GPU (CPU)', '—', '75.6 / 70.5', '49.29†', '11.41 / 9.04', '6.6× / 7.8×', '4.3×†', ''],
-  ['Region Overlay Open — Live Rapid (≤ 8 s)', 'Live DXGI log (n=3)', '330', '—', '13.41', '15.4', '—', '0.87×‡', ''],
-  ['Region Overlay Open — Live After Idle (> 8 s)', 'Live DXGI log (n=10 on 75054d7c3)', '—', '—', '49.29', '31.5 (26.9 kept)', '—', '1.6× (1.8×)', ''],
+  ['Region Overlay Open — Live Rapid (≤ 8 s)', '75054d7c3 live log (n=2)', '330', '—', '13.41', '18.1 / 31.5', '—', 'cross-metric‡', ''],
+  ['Region Overlay Open — Live After Idle (> 8 s)', '75054d7c3 live log (n=17)', '—', '—', '49.29', '33.0 (all n=19: 32.3)', '—', '1.5×‡', ''],
   ['Region Release → Disk / Clip (1922×1081)', 'GPU pipeline (n=7)', '67 / —', '37.9 / 184.1', '18.3 / 18.4', '5.69 / 5.74', '6.7× / 32.1×', '3.2× / 3.2×', ''],
   ['Active Window → Disk (1080p / mixed)', 'GPU pipeline (n=7)', '161 / 173', '46.2 / 46.5', '39 / 42', '5.42 / 5.74', '8.5× / 8.1×', '7.2× / 7.3×', ''],
-  ['Overlay Ctrl+C Max UI Wait', 'HGLOBAL valid (med 0.005 ms)', '—', '684 (22.4)', '15.0', '0.124', '—', '121×', ''],
+  ['Overlay Ctrl+C Max UI Wait', 'HGLOBAL valid (med 0.005 ms)', '—', '—', '15.0', '0.124', '—', '121×', ''],
   ['App Startup (-silent)', 'Live log (bench 420–476)', '3,313', '1,222', '1,046', '428', '2.9×', '2.4×', ''],
-  ['sec', 'Memory Use (MB, lower is better) — Same-Harness ABBA (2026-12-06)'],
-  ['Before 1st Capture — PrivateWS / Commit', '20 s post-start (n=2)', '100 / —', '112.0 / 176.9', '9.0 / 147.9', '8.3 / 172.0', '13.5× PWS · −4.9', '1.1× PWS', ''],
-  ['7× Burst Peak — PrivateWS', '150 ms gap (CPU / GPU)', '—', '255.9', '—', '227.0 (GPU 35.2)', '−28.9 MB', '—', ''],
-  ['7× Burst Peak — Private Commit', '150 ms gap (end 719.6–781.7)', '—', '773.9', '—', '845.3', '+71.5 MB gap', '—', 'warn'],
-  ['12 s Post-Capture Idle — Commit', 'After idle release (n=2)', '—', '507.0', '169.1', '189.3', '−62.7%', '—', ''],
-  ['20 s Post-Capture Idle — PWS / Commit', 'Includes 64 MB hot set', '368 / —', '193.0 / 499.8', '9.08 / —', '66.9 / 195.6', '2.9× PWS · −60.9%', 'hot set', ''],
+  ['sec', 'Memory Use (MB, lower is better) — CPU-Overlay ABBA (2026-12-06)'],
+  ['Before 1st Capture — PrivateWS / Commit', 'CPU harness, 20 s (n=2)', '100 / —', '112.0 / 176.9', '9.0 / 147.9', '8.3 / 172.0', '13.5× PWS · −4.9', '1.1× PWS', ''],
+  ['7× Burst Peak — PrivateWS', 'CPU harness, 150 ms gap (n=2)', '—', '255.9', '—', '227.0', '−28.9 MB', '—', ''],
+  ['7× Burst Peak — Private Commit', 'CPU harness (end 719.6–781.7)', '—', '773.9', '—', '845.3', '+71.5 MB gap', '—', 'warn'],
+  ['12 s Post-Capture Idle — Commit', 'CPU harness (n=2)', '—', '507.0', '169.1', '189.3', '−62.7%', '—', ''],
+  ['20 s Post-Capture Idle — PWS / Commit', 'CPU harness (64 MB hot set)', '368 / —', '193.0 / 499.8', '9.08 / —', '66.9 / 195.6', '2.9× PWS · −60.9%', 'hot set', ''],
+  ['GPU Harness — Pre / Burst / 20 s (PWS / Cmt)', 'Single run, no stock GPU match', '—', '—', '—', '7.7/383.7 · 35.2/1,049.9 · 33.6/486.5', 'unmatched', '—', ''],
 ];
 const tbody = document.getElementById('full-tbody');
 for (const r of TABLE_ROWS) {
