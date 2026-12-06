@@ -1359,6 +1359,39 @@ public static unsafe partial class DxgiDesktopCapturer
     private static int _trimIdleCount;
     internal static int TrimIdleCount => Volatile.Read(ref _trimIdleCount);
 
+    // What the idle keeper did since the last memory-growth log line (see DescribeKeeperActivity). Written under SyncLock.
+    private static int _keeperTicks, _keeperLinksMade, _keeperDevicesMade, _keeperLostLinks;
+
+    /// <summary>
+    /// For the memory-growth log line: what the screen-link keeper did since the last call (ticks, new frames copied and
+    /// refused per screen, links and devices made, lost links) and the live GPU snapshots. Resets the activity counts.
+    /// Never waits for a capture: returns "busy" when one holds the lock.
+    /// </summary>
+    public static string DescribeKeeperActivity()
+    {
+        if (!OperatingSystem.IsWindows()) return "";
+        if (!Monitor.TryEnter(SyncLock)) return "busy (a capture or keeper tick holds the screen link)";
+        try
+        {
+            List<string> parts = [$"{_keeperTicks} keeper ticks", $"link wanted {_linkWanted}"];
+            foreach (OutputSlot slot in _outputs)
+            {
+                parts.Add($"{slot.DeviceName}: {slot.KeeperFramesCopied} frames copied, {slot.KeeperFramesProtected} with protected " +
+                    $"content, {slot.KeeperFramesCursor} with the cursor drawn in, link {(slot.Duplication != null ? "open" : "closed")}");
+                slot.KeeperFramesCopied = slot.KeeperFramesProtected = slot.KeeperFramesCursor = 0;
+            }
+
+            parts.Add($"{_keeperLinksMade} links and {_keeperDevicesMade} devices made, {_keeperLostLinks} links lost");
+            parts.Add($"{Volatile.Read(ref _liveSnapshotCount)} live GPU snapshots");
+            _keeperTicks = _keeperLinksMade = _keeperDevicesMade = _keeperLostLinks = 0;
+            return string.Join("; ", parts);
+        }
+        finally
+        {
+            Monitor.Exit(SyncLock);
+        }
+    }
+
     /// <summary>
     /// Releases staging textures and pooled CPU buffers and trims idle D3D11 devices, keeping the warm devices themselves
     /// alive. The desktop duplications and their last-frame textures go too, unless <paramref name="keepLink"/>: then
@@ -1475,6 +1508,7 @@ public static unsafe partial class DxgiDesktopCapturer
         try
         {
             if (_shutdown || !_linkWanted || _devicesBeingMade > 0) return;
+            _keeperTicks++;
             ResetCursorExtentLocked();
             bool retryAllowed = Stopwatch.GetTimestamp() >= Volatile.Read(ref _linkRetryAfter);
             if (ScreensChangedSinceReadLocked())
@@ -1498,6 +1532,9 @@ public static unsafe partial class DxgiDesktopCapturer
         }
         finally
         {
+            _keeperLinksMade += work.Links;
+            _keeperDevicesMade += work.Devices;
+            _keeperLostLinks += work.LostLinks;
             _work = null;
             Monitor.Exit(SyncLock);
         }
@@ -1736,6 +1773,7 @@ public static unsafe partial class DxgiDesktopCapturer
         {
             // The last picture is from before the switch and will not be used: its graphics memory goes now, not after
             // the lock screen or UAC prompt is gone.
+            _keeperLostLinks++;
             slot.ReleaseTransient();
             return true;
         }
@@ -1758,6 +1796,9 @@ public static unsafe partial class DxgiDesktopCapturer
 
                 bool cursorMayBeDrawnIn = TryQueryCursorMayBeOnOutput(slot.Bounds) &&
                     (!slot.HasPointerState || !slot.SeparatePointerVisible);
+                if (info.ProtectedContentMaskedOut) slot.KeeperFramesProtected++;
+                else if (cursorMayBeDrawnIn) slot.KeeperFramesCursor++;
+                else slot.KeeperFramesCopied++;
                 slot.HasInitialFrame = !info.ProtectedContentMaskedOut && !cursorMayBeDrawnIn &&
                     CopyDesktopResourceToCacheLocked(slot, resource);
                 return true;
@@ -3072,6 +3113,12 @@ public static unsafe partial class DxgiDesktopCapturer
         public bool HasInitialFrame { get; set; }
         public bool HasPointerState { get; set; }
         public bool SeparatePointerVisible { get; set; }
+
+        // New frames the idle keeper took since the last memory-growth log line: copied into the cache, or refused for
+        // protected content or a cursor that may be drawn in. Written under SyncLock.
+        public int KeeperFramesCopied { get; set; }
+        public int KeeperFramesProtected { get; set; }
+        public int KeeperFramesCursor { get; set; }
 
         public bool Matches(OutputDescription desc) =>
             desc.AttachedToDesktop && desc.Rotation == Rotation &&
