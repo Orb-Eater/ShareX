@@ -61,6 +61,7 @@ namespace ShareX.ImageEditor.Presentation.Views
         private readonly EditorInputController _inputController;
 
         internal EditorCore EditorCore => _editorCore;
+        internal bool IsWorkspaceDisposed => _workspaceDisposed;
 
         // SIP0018: Hybrid Rendering
         private SKCanvasControl? _canvasControl;
@@ -73,9 +74,15 @@ namespace ShareX.ImageEditor.Presentation.Views
         private bool _isWorkspaceHostMode;
         private bool _workspaceDisposed;
         private bool _suppressNextHistoryDirtyMark;
+        // Core events raised on the UI thread, each run on its own later dispatcher turn in the order raised
+        // (PostCoreUpdate). A close runs the ones still waiting at once (FlushPendingEditorSync).
+        private readonly Queue<(long Id, Action Run)> _pendingCoreUpdates = new();
+        private long _lastCoreUpdateId;
         private bool _pendingZoomToFitOnOpen;
         private int _pendingZoomToFitRetryCount;
         private int _pendingAutoCopyImageVersion;
+        private int _queuedAutoCopyVersion; // the per-edit auto-copy still waiting to run (0: none)
+        private bool _autoCopyHeldForExit; // the exit actions dropped a waiting per-edit auto-copy
         private int _renderCorePending;
         private bool _overlayCanvasLayoutUpdatePending;
         private Rect? _lastOverlayCanvasRect;
@@ -121,7 +128,7 @@ namespace ShareX.ImageEditor.Presentation.Views
                 bool skipVmSync = _skipNextCoreImageChanged;
                 _skipNextCoreImageChanged = false;
 
-                Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+                PostCoreUpdate(() =>
                 {
                     if (_workspaceDisposed) return;
                     if (_canvasControl != null)
@@ -163,14 +170,14 @@ namespace ShareX.ImageEditor.Presentation.Views
                     }
                 });
             };
-            _editorCore.AnnotationsRestored += () => Avalonia.Threading.Dispatcher.UIThread.Post(OnAnnotationsRestored);
+            _editorCore.AnnotationsRestored += () => PostCoreUpdate(OnAnnotationsRestored);
             _editorCore.AnnotationOrderChanged += () => Avalonia.Threading.Dispatcher.UIThread.Post(OnAnnotationOrderChanged);
             _editorCore.HistoryChanged += () =>
             {
                 bool suppressDirtyMark = _suppressNextHistoryDirtyMark;
                 _suppressNextHistoryDirtyMark = false;
 
-                Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+                PostCoreUpdate(() =>
                 {
                     if (DataContext is MainViewModel vm)
                     {
@@ -1117,6 +1124,7 @@ namespace ShareX.ImageEditor.Presentation.Views
             _pendingAutoCopyImageVersion++;
             _cancelPendingImageInsertion?.Invoke();
             _pendingAutoExpandAnnotations.Clear();
+            _pendingCoreUpdates.Clear(); // each would return at once on _workspaceDisposed anyway
             ReleaseCanvasHold();
             _inputController.DismissActiveCreationTextEditor();
             _selectionController.DismissActiveTextEditors();
@@ -1251,6 +1259,7 @@ namespace ShareX.ImageEditor.Presentation.Views
             }
 
             int version = ++_pendingAutoCopyImageVersion;
+            _queuedAutoCopyVersion = version;
 
             Dispatcher.UIThread.Post(async () =>
             {
@@ -1259,6 +1268,7 @@ namespace ShareX.ImageEditor.Presentation.Views
                     return;
                 }
 
+                _queuedAutoCopyVersion = 0;
                 AutoCopyImageToClipboard(vm);
             }, DispatcherPriority.Background);
         }
@@ -1626,6 +1636,106 @@ namespace ShareX.ImageEditor.Presentation.Views
         private void OnCanvasFocusRequested(object? sender, EventArgs e)
         {
             this.Focus();
+        }
+
+        /// <summary>
+        /// Commits any open inline text or speech-balloon editors, runs the core updates still waiting and lays the
+        /// view out again, so close/exit checks and snapshots see the committed result.
+        /// Returns true when a commit added or changed text.
+        /// </summary>
+        internal bool CommitActiveTextEditors()
+        {
+            if (_workspaceDisposed)
+            {
+                return false;
+            }
+
+            bool addedText = _inputController.CommitActiveCreationTextEditors();
+            if (_selectionController.CommitActiveTextEditors())
+            {
+                addedText = true;
+            }
+
+            FlushPendingEditorSync();
+
+            // A text committed here, or by a focus change earlier in the same turn (a toolbar button press moves focus
+            // and commits before its click runs the task), is not measured yet or still has its old text's size, and
+            // GetSnapshot's Measure/Arrange of PreviewFrame does not reach it: lay the view out before the snapshot.
+            // Nothing to do when the layout is already current.
+            UpdateLayout();
+
+            return addedText;
+        }
+
+        internal void FlushPendingEditorSync()
+        {
+            if (_workspaceDisposed)
+            {
+                return;
+            }
+
+            FlushPendingAutoExpand();
+            RunPendingCoreUpdates(long.MaxValue);
+        }
+
+        internal void NotifyAnnotationTextEdited(MainViewModel vm)
+        {
+            QueueAutoCopyImageToClipboard(vm);
+        }
+
+        private void OnExitActionsStarting(object? sender, EventArgs e)
+        {
+            // The exit copy will copy the final picture: drop a per-edit auto-copy still waiting, so the two cannot
+            // both run (the exit save's await would otherwise let the per-edit copy run beside the exit copy).
+            // If the close stops before the exit copy, OnExitActionsStopped puts it back.
+            _autoCopyHeldForExit = false;
+            if (sender is MainViewModel vm && vm.Options.AutoCopyImageToClipboardOnExit
+                && _queuedAutoCopyVersion != 0 && _queuedAutoCopyVersion == _pendingAutoCopyImageVersion)
+            {
+                _pendingAutoCopyImageVersion++;
+                _queuedAutoCopyVersion = 0;
+                _autoCopyHeldForExit = true;
+            }
+        }
+
+        private void OnExitActionsStopped(object? sender, EventArgs e)
+        {
+            // The editor stays open and no exit copy ran: the per-edit auto-copy dropped at the start is owed again.
+            if (!_autoCopyHeldForExit)
+            {
+                return;
+            }
+
+            _autoCopyHeldForExit = false;
+            if (sender is MainViewModel vm && vm.HasUnsavedClipboardChanges)
+            {
+                QueueAutoCopyImageToClipboard(vm);
+            }
+        }
+
+        /// <summary>
+        /// Runs a core event's UI update on a later dispatcher turn, as a plain Dispatcher.Post does, but keeps it in a
+        /// queue so that FlushPendingEditorSync can run it sooner. Each update runs once, with its own values, in order.
+        /// </summary>
+        private void PostCoreUpdate(Action update)
+        {
+            if (!Dispatcher.UIThread.CheckAccess())
+            {
+                Dispatcher.UIThread.Post(update);
+                return;
+            }
+
+            long id = ++_lastCoreUpdateId;
+            _pendingCoreUpdates.Enqueue((id, update));
+            Dispatcher.UIThread.Post(() => RunPendingCoreUpdates(id));
+        }
+
+        private void RunPendingCoreUpdates(long upToId)
+        {
+            while (_pendingCoreUpdates.Count > 0 && _pendingCoreUpdates.Peek().Id <= upToId)
+            {
+                _pendingCoreUpdates.Dequeue().Run();
+            }
         }
 
         private Color SKColorToAvalonia(SKColor color)

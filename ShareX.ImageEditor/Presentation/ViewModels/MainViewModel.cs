@@ -142,6 +142,18 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
         public event EventHandler? FlattenRequested;
         public event EventHandler? DeselectRequested;
         public event EventHandler? CanvasFocusRequested;
+        public event EventHandler<CommitTextEditorsEventArgs>? CommitActiveTextEditorsRequested;
+        /// <summary>Raised when the exit actions (save and/or copy on close) start.</summary>
+        public event EventHandler? ExitActionsStarting;
+        /// <summary>Raised when the exit actions end without closing the editor, including when a failed save hands over to
+        /// the confirmation prompt (raised as the prompt opens, before the user chooses).</summary>
+        public event EventHandler? ExitActionsStopped;
+
+        public sealed class CommitTextEditorsEventArgs : EventArgs
+        {
+            /// <summary>Set by the view: true when committing an open editor added or changed text.</summary>
+            public bool AddedText { get; set; }
+        }
         public event EventHandler? PasteRequested;
         public event EventHandler? DuplicateRequested;
         public event EventHandler? CutAnnotationRequested;
@@ -214,6 +226,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
                 return;
             }
 
+            CommitOpenTextEditors();
             TaskResult = EditorTaskResult.Continue;
             CloseRequested?.Invoke(this, EventArgs.Empty);
         }
@@ -246,6 +259,8 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
             {
                 CloseModal();
             }
+
+            CommitOpenTextEditors();
 
             TaskResult = EditorTaskResult.Cancel;
 
@@ -281,15 +296,37 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
                 return;
             }
 
+            // The task action took its picture before this point. A text or speech-balloon editor opened since then
+            // (for example while a slow save ran) holds text that is in no output yet.
+            bool commitAddedText = CommitOpenTextEditors();
+            bool exitCopy = !UseContinueWorkflow && HasPreviewImage && _hasUnsavedClipboardChanges && Options.AutoCopyImageToClipboardOnExit && CanCopy();
+
+            if (commitAddedText && !exitCopy)
+            {
+                // Nothing would keep the new text: stay open instead of closing it away.
+                return;
+            }
+
             TaskResult = EditorTaskResult.Cancel;
 
-            if (!UseContinueWorkflow && HasPreviewImage && _hasUnsavedClipboardChanges && Options.AutoCopyImageToClipboardOnExit && CanCopy())
+            if (exitCopy)
             {
                 _ = CloseWithExitActionsAsync(saveFirst: false);
                 return;
             }
 
             CloseRequested?.Invoke(this, EventArgs.Empty);
+        }
+
+        /// <summary>
+        /// Commits open text and speech-balloon editors (as losing focus does), so the picture a close or task action
+        /// takes next holds their text. Returns true when that added or changed text.
+        /// </summary>
+        private bool CommitOpenTextEditors()
+        {
+            var args = new CommitTextEditorsEventArgs();
+            CommitActiveTextEditorsRequested?.Invoke(this, args);
+            return args.AddedText;
         }
 
         public void RequestCopyToClipboard()
@@ -348,6 +385,8 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
             }
 
             _isClosingWithExitActions = true;
+            bool closing = false;
+            ExitActionsStarting?.Invoke(this, EventArgs.Empty);
             try
             {
                 if (saveFirst && !UseContinueWorkflow && HasPreviewImage && IsDirty && CanSave())
@@ -387,12 +426,17 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
 
                 if (!_disposed)
                 {
+                    closing = true;
                     CloseRequested?.Invoke(this, EventArgs.Empty);
                 }
             }
             finally
             {
                 _isClosingWithExitActions = false;
+                if (!closing && !_disposed)
+                {
+                    ExitActionsStopped?.Invoke(this, EventArgs.Empty);
+                }
             }
         }
 
@@ -404,6 +448,8 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
             }
 
             _isClosingWithExitActions = true;
+            bool closing = false;
+            ExitActionsStarting?.Invoke(this, EventArgs.Empty);
             try
             {
                 if (saveFirst && HasPreviewImage && CanSave())
@@ -433,12 +479,17 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
                 if (!_disposed)
                 {
                     CloseModal();
+                    closing = true;
                     CloseRequested?.Invoke(this, EventArgs.Empty);
                 }
             }
             finally
             {
                 _isClosingWithExitActions = false;
+                if (!closing && !_disposed)
+                {
+                    ExitActionsStopped?.Invoke(this, EventArgs.Empty);
+                }
             }
         }
 
@@ -1500,7 +1551,8 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
         [RelayCommand(CanExecute = nameof(CanCopy))]
         private async Task Copy()
         {
-            await RequestCopyToClipboardAsync();
+            CommitOpenTextEditors();
+            if (!await TryCopyToClipboardAsync()) return;
             ShowTaskActionNotification(Strings.MainViewModel_ImageCopiedToClipboard, EditorIcons.ActionCopy);
             CloseAfterTaskActionIfEnabled();
         }
@@ -1508,6 +1560,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
         [RelayCommand(CanExecute = nameof(CanSave))]
         private async Task Save()
         {
+            CommitOpenTextEditors();
             string? savedPath = await RequestSaveAsync();
             ShowSaveNotification(savedPath, EditorIcons.ActionSave);
             CloseAfterTaskActionIfEnabled();
@@ -1516,6 +1569,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
         [RelayCommand(CanExecute = nameof(CanSaveAs))]
         private async Task SaveAs()
         {
+            CommitOpenTextEditors();
             string? savedPath = await RequestSaveAsAsync();
             ShowSaveNotification(savedPath, EditorIcons.ActionSaveAs);
             CloseAfterTaskActionIfEnabled();
@@ -1524,6 +1578,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
         [RelayCommand(CanExecute = nameof(CanPrint))]
         private void Print()
         {
+            CommitOpenTextEditors();
             _printRequested?.Invoke();
             ShowTaskActionNotification(Strings.MainViewModel_ImagePrinted, EditorIcons.ActionPrint);
             CloseAfterTaskActionIfEnabled();
@@ -1532,6 +1587,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
         [RelayCommand(CanExecute = nameof(CanPinToScreen))]
         private void PinToScreen()
         {
+            CommitOpenTextEditors();
             _pinRequested?.Invoke();
             ShowTaskActionNotification(Strings.MainViewModel_ImagePinnedToScreen, EditorIcons.ActionPinToScreen);
             CloseAfterTaskActionIfEnabled();
@@ -1540,6 +1596,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
         [RelayCommand(CanExecute = nameof(CanUpload))]
         private async Task Upload()
         {
+            CommitOpenTextEditors();
             _uploadRequested?.Invoke();
             ShowTaskActionNotification(Strings.MainViewModel_ImageIsUploading, EditorIcons.ActionUpload);
             CloseAfterTaskActionIfEnabled();

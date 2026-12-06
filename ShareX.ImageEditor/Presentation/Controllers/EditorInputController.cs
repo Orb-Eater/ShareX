@@ -100,7 +100,7 @@ public class EditorInputController
     private Rect _cropDragStartRect;
     private readonly CropAdorner _cropAdorner = new();
     private Button? _cropConfirmButton;
-    private readonly List<Action> _activeCreationTextEditorDismissers = new();
+    private readonly List<(Func<bool> Commit, Action Dismiss)> _activeCreationTextEditors = new();
 
     public EditorInputController(EditorView view, EditorSelectionController selectionController, EditorZoomController zoomController)
     {
@@ -110,21 +110,40 @@ public class EditorInputController
     }
 
     /// <summary>
+    /// Commits all active new-text creation TextBoxes synchronously (same as finishing via LostFocus).
+    /// Returns true if at least one of them added text (an empty box is dropped and adds none).
+    /// </summary>
+    public bool CommitActiveCreationTextEditors()
+    {
+        bool addedText = false;
+
+        foreach (var entry in _activeCreationTextEditors.ToArray())
+        {
+            if (entry.Commit())
+            {
+                addedText = true;
+            }
+        }
+
+        return addedText;
+    }
+
+    /// <summary>
     /// Removes all active new-text creation TextBoxes without running commit/focus callbacks,
     /// used when resetting or disposing an embedded workspace.
     /// </summary>
     public void DismissActiveCreationTextEditor()
     {
-        if (_activeCreationTextEditorDismissers.Count == 0)
+        if (_activeCreationTextEditors.Count == 0)
         {
             return;
         }
 
-        var dismissers = _activeCreationTextEditorDismissers.ToArray();
-        _activeCreationTextEditorDismissers.Clear();
-        foreach (Action dismiss in dismissers)
+        var entries = _activeCreationTextEditors.ToArray();
+        _activeCreationTextEditors.Clear();
+        foreach (var entry in entries)
         {
-            dismiss();
+            entry.Dismiss();
         }
     }
 
@@ -1733,30 +1752,28 @@ public class EditorInputController
         Canvas.SetTop(textBox, _startPoint.Y);
 
         bool dismissed = false;
-        Action? dismissSelf = null;
+        (Func<bool> Commit, Action Dismiss) activeEntry = default;
 
-        void OnCreationLostFocus(object? s, global::Avalonia.Interactivity.RoutedEventArgs args)
+        // Returns true when the text was added to the image.
+        bool CommitSelf()
         {
-            if (dismissed) return;
+            if (dismissed) return false;
 
-            if (s is TextBox tb && tb.Tag is TextAnnotation annotation)
+            if (textBox.Tag is TextAnnotation annotation)
             {
                 dismissed = true;
-                if (dismissSelf != null)
+                _activeCreationTextEditors.Remove(activeEntry);
+
+                textBox.LostFocus -= OnCreationLostFocus;
+
+                textBox.PropertyChanged -= OnCreationTextBoxPropertyChanged;
+
+                textBox.BorderThickness = new Thickness(0);
+                if (string.IsNullOrWhiteSpace(textBox.Text))
                 {
-                    _activeCreationTextEditorDismissers.Remove(dismissSelf);
-                }
-
-                tb.LostFocus -= OnCreationLostFocus;
-
-                tb.PropertyChanged -= OnCreationTextBoxPropertyChanged;
-
-                tb.BorderThickness = new Thickness(0);
-                if (string.IsNullOrWhiteSpace(tb.Text))
-                {
-                    if (tb.Parent is Panel panel)
+                    if (textBox.Parent is Panel panel)
                     {
-                        panel.Children.Remove(tb);
+                        panel.Children.Remove(textBox);
                     }
 
                     // Text discarded: drop the temporary canvas growth.
@@ -1765,7 +1782,7 @@ public class EditorInputController
                 else
                 {
                     // Update annotation with final text and bounds
-                    annotation.SetCreatedText(tb);
+                    annotation.SetCreatedText(textBox);
 
                     // Add to EditorCore to enable undo/redo
                     // ISSUE-012 fix: Null check for EditorCore in closure
@@ -1773,18 +1790,20 @@ public class EditorInputController
                     {
                         _view.EditorCore.AddAnnotation(annotation);
 
-                        // Update HasAnnotations state for Clear button
+                        // Update HasAnnotations and IsDirty synchronously so callers inspecting VM state
+                        // immediately after committing (e.g. closing the window) see the new edit.
                         if (_view?.DataContext is MainViewModel viewModel)
                         {
                             viewModel.HasAnnotations = true;
+                            viewModel.IsDirty = true;
                         }
 
                         // Replace temporary TextBox with OutlinedTextControl
                         var control = AnnotationVisualFactory.CreateVisualControl(annotation, AnnotationVisualMode.Persisted);
                         if (control != null)
                         {
-                            var panel = tb.Parent as Panel;
-                            panel?.Children.Remove(tb);
+                            var panel = textBox.Parent as Panel;
+                            panel?.Children.Remove(textBox);
                             panel?.Children.Add(control);
 
                             AnnotationVisualFactory.UpdateVisualControl(
@@ -1795,13 +1814,13 @@ public class EditorInputController
                                 _view!.EditorCore!.CanvasSize.Height);
 
                             control.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
-                            var desiredWidth = control.DesiredSize.Width > 0 ? control.DesiredSize.Width : tb.Bounds.Width;
-                            var desiredHeight = control.DesiredSize.Height > 0 ? control.DesiredSize.Height : tb.Bounds.Height;
+                            var desiredWidth = control.DesiredSize.Width > 0 ? control.DesiredSize.Width : textBox.Bounds.Width;
+                            var desiredHeight = control.DesiredSize.Height > 0 ? control.DesiredSize.Height : textBox.Bounds.Height;
 
                             // Keeping still the point its alignment holds, as the text box did (SetCreatedText already
                             // gave it this size; this only changes it if the control measures otherwise), stored so
                             // that the size is never a hair over: see TextAnnotation.SetSize.
-                            annotation.SetSizeAnchored(desiredWidth, desiredHeight, TextAnnotationEditorBox.LimitsOf(tb));
+                            annotation.SetSizeAnchored(desiredWidth, desiredHeight, TextAnnotationEditorBox.LimitsOf(textBox));
 
                             AnnotationVisualFactory.UpdateVisualControl(
                                 control,
@@ -1818,6 +1837,7 @@ public class EditorInputController
 
                         // Replace the temporary growth with an exact, undoable fit.
                         _view?.FinishLiveTextExpansion(annotation);
+                        return true;
                     }
                     else
                     {
@@ -1825,6 +1845,13 @@ public class EditorInputController
                     }
                 }
             }
+
+            return false;
+        }
+
+        void OnCreationLostFocus(object? s, global::Avalonia.Interactivity.RoutedEventArgs args)
+        {
+            CommitSelf();
         }
 
         // Grow the canvas while typing so long captions are not cut off at the image edge.
@@ -1839,19 +1866,18 @@ public class EditorInputController
         textBox.PropertyChanged += OnCreationTextBoxPropertyChanged;
         textBox.LostFocus += OnCreationLostFocus;
 
-        dismissSelf = () =>
+        void DismissSelf()
         {
             if (dismissed) return;
             dismissed = true;
-            if (dismissSelf != null)
-            {
-                _activeCreationTextEditorDismissers.Remove(dismissSelf);
-            }
+            _activeCreationTextEditors.Remove(activeEntry);
             textBox.LostFocus -= OnCreationLostFocus;
             textBox.PropertyChanged -= OnCreationTextBoxPropertyChanged;
             (textBox.Parent as Panel)?.Children.Remove(textBox);
-        };
-        _activeCreationTextEditorDismissers.Add(dismissSelf);
+        }
+
+        activeEntry = (CommitSelf, DismissSelf);
+        _activeCreationTextEditors.Add(activeEntry);
 
         AnnotationTextEditorHelper.AttachKeyHandlers(textBox, () => _view.Focus());
 

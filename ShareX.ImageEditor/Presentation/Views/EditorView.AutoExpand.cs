@@ -84,6 +84,17 @@ namespace ShareX.ImageEditor.Presentation.Views
             Dispatcher.UIThread.Post(RunScheduledAutoExpand, DispatcherPriority.Background);
         }
 
+        /// <summary>
+        /// Runs any queued auto-expand check immediately on the UI thread (used before taking a close/exit snapshot).
+        /// </summary>
+        internal void FlushPendingAutoExpand()
+        {
+            if (_pendingAutoExpandAnnotations.Count > 0)
+            {
+                RunScheduledAutoExpand();
+            }
+        }
+
         private void RunScheduledAutoExpand()
         {
             _autoExpandScheduled = false;

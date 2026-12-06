@@ -65,6 +65,9 @@ namespace ShareX.ImageEditor.Presentation.Views
             vm.PropertyChanged += OnViewModelPropertyChanged;
             vm.DeselectRequested += OnDeselectRequested;
             vm.CanvasFocusRequested += OnCanvasFocusRequested;
+            vm.CommitActiveTextEditorsRequested += OnCommitActiveTextEditorsRequested;
+            vm.ExitActionsStarting += OnExitActionsStarting;
+            vm.ExitActionsStopped += OnExitActionsStopped;
 
             if (vm.IsSettingsPanelOpen)
             {
@@ -104,6 +107,9 @@ namespace ShareX.ImageEditor.Presentation.Views
             vm.PropertyChanged -= OnViewModelPropertyChanged;
             vm.DeselectRequested -= OnDeselectRequested;
             vm.CanvasFocusRequested -= OnCanvasFocusRequested;
+            vm.CommitActiveTextEditorsRequested -= OnCommitActiveTextEditorsRequested;
+            vm.ExitActionsStarting -= OnExitActionsStarting;
+            vm.ExitActionsStopped -= OnExitActionsStopped;
             vm.DetachEditorCore(_editorCore);
         }
 
@@ -126,5 +132,12 @@ namespace ShareX.ImageEditor.Presentation.Views
         private void OnUndoRequested(object? sender, EventArgs e) => PerformUndo();
         private void OnRedoRequested(object? sender, EventArgs e) => PerformRedo();
         private void OnClearAnnotationsRequested(object? sender, EventArgs e) => ClearAllAnnotations();
+        private void OnCommitActiveTextEditorsRequested(object? sender, MainViewModel.CommitTextEditorsEventArgs e)
+        {
+            if (CommitActiveTextEditors())
+            {
+                e.AddedText = true;
+            }
+        }
     }
 }
