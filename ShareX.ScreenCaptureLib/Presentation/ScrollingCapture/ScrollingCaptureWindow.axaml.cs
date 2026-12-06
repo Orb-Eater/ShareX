@@ -57,7 +57,7 @@ public partial class ScrollingCaptureWindow : Window
     private int _captureGeneration;
     private string? _savedTiffPath;
     private Task<string?>? _pendingTiffSaveTask;
-    private bool _isSavingTiff;
+    private int _savingTiffGeneration = -1;
     private bool _isPanning;
     private Point _panStart;
     private Vector _panStartOffset;
@@ -353,6 +353,7 @@ public partial class ScrollingCaptureWindow : Window
                         if (!_isClosed && generation == _captureGeneration)
                         {
                             _savedTiffPath = tiffPath;
+                            StatusText.Text = Localization.Strings.ScrollingCaptureWindow_Saved_tiff_copied_file;
                         }
                     });
                 }
@@ -366,7 +367,7 @@ public partial class ScrollingCaptureWindow : Window
 
     private async Task CopyResultAsync()
     {
-        if (_service.Result == null || _isSavingTiff)
+        if (_service.Result == null || _savingTiffGeneration == _captureGeneration)
         {
             return;
         }
@@ -374,33 +375,46 @@ public partial class ScrollingCaptureWindow : Window
         if (_service.Options.ShouldAutoSaveAsTiff(_service.Result.Width, _service.Result.Height))
         {
             int generation = _captureGeneration;
-            if (_pendingTiffSaveTask != null && !_pendingTiffSaveTask.IsCompleted)
+            if (string.IsNullOrEmpty(_savedTiffPath) && _pendingTiffSaveTask != null)
             {
-                _isSavingTiff = true;
-                CopyButton.IsEnabled = false;
-                try
+                if (_pendingTiffSaveTask.IsCompletedSuccessfully)
                 {
-                    string? pendingPath = await _pendingTiffSaveTask;
-                    if (_isClosed || generation != _captureGeneration)
+                    if (!string.IsNullOrEmpty(_pendingTiffSaveTask.Result))
                     {
-                        return;
+                        _savedTiffPath = _pendingTiffSaveTask.Result;
                     }
+                }
+                else if (!_pendingTiffSaveTask.IsCompleted)
+                {
+                    _savingTiffGeneration = generation;
+                    CopyButton.IsEnabled = false;
+                    try
+                    {
+                        string? pendingPath = await _pendingTiffSaveTask;
+                        if (_isClosed || generation != _captureGeneration)
+                        {
+                            return;
+                        }
 
-                    if (!string.IsNullOrEmpty(pendingPath))
-                    {
-                        _savedTiffPath = pendingPath;
+                        if (!string.IsNullOrEmpty(pendingPath))
+                        {
+                            _savedTiffPath = pendingPath;
+                        }
                     }
-                }
-                catch (Exception ex)
-                {
-                    DebugHelper.WriteException(ex, "ScrollingCapture: Pending TIFF save failed.");
-                }
-                finally
-                {
-                    _isSavingTiff = false;
-                    if (!_isClosed)
+                    catch (Exception ex)
                     {
-                        CopyButton.IsEnabled = !_service.IsCapturing && _service.Result != null;
+                        DebugHelper.WriteException(ex, "ScrollingCapture: Pending TIFF save failed.");
+                    }
+                    finally
+                    {
+                        if (_savingTiffGeneration == generation)
+                        {
+                            _savingTiffGeneration = -1;
+                        }
+                        if (!_isClosed && generation == _captureGeneration)
+                        {
+                            CopyButton.IsEnabled = !_service.IsCapturing && _service.Result != null;
+                        }
                     }
                 }
             }
@@ -426,13 +440,13 @@ public partial class ScrollingCaptureWindow : Window
 
     private async Task SaveAndCopyTallTiffAsync()
     {
-        if (_service.Result == null || _saveTallTiffRequested == null || _isSavingTiff)
+        if (_service.Result == null || _saveTallTiffRequested == null || _savingTiffGeneration == _captureGeneration)
         {
             return;
         }
 
         int generation = _captureGeneration;
-        _isSavingTiff = true;
+        _savingTiffGeneration = generation;
         CopyButton.IsEnabled = false;
         StatusText.Text = Localization.Strings.ScrollingCaptureWindow_Saving_tiff;
 
@@ -447,8 +461,11 @@ public partial class ScrollingCaptureWindow : Window
         {
             copy.Dispose();
             DebugHelper.WriteException(ex, "ScrollingCapture: Failed to start TIFF auto-save.");
-            _isSavingTiff = false;
-            if (!_isClosed)
+            if (_savingTiffGeneration == generation)
+            {
+                _savingTiffGeneration = -1;
+            }
+            if (!_isClosed && generation == _captureGeneration)
             {
                 StatusText.Text = Localization.Strings.ScrollingCaptureWindow_Save_tiff_failed;
                 CopyButton.IsEnabled = !_service.IsCapturing && _service.Result != null;
@@ -486,8 +503,11 @@ public partial class ScrollingCaptureWindow : Window
         }
         finally
         {
-            _isSavingTiff = false;
-            if (!_isClosed)
+            if (_savingTiffGeneration == generation)
+            {
+                _savingTiffGeneration = -1;
+            }
+            if (!_isClosed && generation == _captureGeneration)
             {
                 CopyButton.IsEnabled = !_service.IsCapturing && _service.Result != null;
             }
@@ -554,7 +574,9 @@ public partial class ScrollingCaptureWindow : Window
 
     private void UpdateTallTiffThresholdsEnabled()
     {
-        TallTiffThresholdsPanel.IsEnabled = AutoSaveTallAsTiffInput.IsChecked == true;
+        bool enabled = AutoSaveTallAsTiffInput.IsChecked == true;
+        TallTiffThresholdsPanel.IsEnabled = enabled;
+        TallTiffThresholdsPanel.Opacity = enabled ? 1.0 : 0.5;
     }
 
     private void UpdateScrollAmountVisibility()

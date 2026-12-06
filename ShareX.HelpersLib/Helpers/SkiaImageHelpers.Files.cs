@@ -57,10 +57,18 @@ public static partial class SkiaImageHelpers
     public static bool SaveImage(SKBitmap img, string filePath)
     {
         FileHelpers.CreateDirectoryFromFilePath(filePath);
-        ImageFileFormat imageFormat = GetImageFormat(filePath);
+        string ext = Path.GetExtension(filePath);
 
         try
         {
+            if (ext.Equals(".tif", StringComparison.OrdinalIgnoreCase) || ext.Equals(".tiff", StringComparison.OrdinalIgnoreCase))
+            {
+                using FileStream stream = new(filePath, FileMode.Create, FileAccess.Write, FileShare.Read);
+                SaveTIFF(img, stream);
+                return true;
+            }
+
+            ImageFileFormat imageFormat = GetImageFormat(filePath);
             img.Save(filePath, imageFormat);
             return true;
         }

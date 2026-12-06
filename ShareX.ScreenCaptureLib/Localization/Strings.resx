@@ -582,10 +582,10 @@
     <value>Auto-save tall captures as .tif &amp; copy file to clipboard</value>
   </data>
   <data name="ScrollingCaptureWindow_Tall_tiff_min_height" xml:space="preserve">
-    <value>Min height:</value>
+    <value>Height over:</value>
   </data>
   <data name="ScrollingCaptureWindow_Tall_tiff_min_aspect_ratio" xml:space="preserve">
-    <value>Min aspect ratio:</value>
+    <value>Aspect ratio over:</value>
   </data>
   <data name="ScrollingCaptureWindow_Pixels" xml:space="preserve">
     <value>px</value>

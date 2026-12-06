@@ -197,7 +197,8 @@ public sealed class QuickTaskMenu
         if (ReferenceEquals(_menu, menu)) _menu = null;
         if (ReferenceEquals(_placementWindow, placementWindow)) _placementWindow = null;
         if (placementWindow.IsVisible) placementWindow.Close();
-        Dispatcher.UIThread.Post(() => MenuClosed?.Invoke(), DispatcherPriority.Background);
+        // Post strictly below DispatcherPriority.Background so any selected item's action runs before MenuClosed.
+        Dispatcher.UIThread.Post(() => MenuClosed?.Invoke(), DispatcherPriority.ContextIdle);
     }
 
     private void CloseContextMenu(ContextMenu menu, Window placementWindow)
