@@ -1,171 +1,113 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 448" width="820" height="448" role="img" aria-label="ShareX v21.0 vs Official v22.5.0 vs v22.4 Fork vs New v22.5.0 (.NET 11) Speed Fork Benchmarks">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 340" width="920" height="340" role="img" aria-label="ShareX v22.5.0 (.NET 11) speed fork vertical cylinder benchmark summary — lower is better">
   <defs>
+    <linearGradient id="gStock" x1="0" x2="1" y1="0" y2="0">
+      <stop offset="0%" stop-color="#9e3f19"/><stop offset="35%" stop-color="#ec7a4d"/><stop offset="70%" stop-color="#d95926"/><stop offset="100%" stop-color="#8c3614"/>
+    </linearGradient>
+    <linearGradient id="gStockCap" x1="0" x2="0" y1="0" y2="1">
+      <stop offset="0%" stop-color="#f59a74"/><stop offset="100%" stop-color="#c44d1d"/>
+    </linearGradient>
+    <linearGradient id="g224" x1="0" x2="1" y1="0" y2="0">
+      <stop offset="0%" stop-color="#1e4eb8"/><stop offset="35%" stop-color="#6997f7"/><stop offset="70%" stop-color="#346bf1"/><stop offset="100%" stop-color="#19429e"/>
+    </linearGradient>
+    <linearGradient id="g224Cap" x1="0" x2="0" y1="0" y2="1">
+      <stop offset="0%" stop-color="#8fb2fa"/><stop offset="100%" stop-color="#2859d1"/>
+    </linearGradient>
+    <linearGradient id="g225" x1="0" x2="1" y1="0" y2="0">
+      <stop offset="0%" stop-color="#0b7a55"/><stop offset="35%" stop-color="#45d39f"/><stop offset="70%" stop-color="#10b981"/><stop offset="100%" stop-color="#086647"/>
+    </linearGradient>
+    <linearGradient id="g225Cap" x1="0" x2="0" y1="0" y2="1">
+      <stop offset="0%" stop-color="#6ee7b7"/><stop offset="100%" stop-color="#0d9668"/>
+    </linearGradient>
     <style>
       .bg { fill: #0d1117; }
-      .card { fill: #161b22; stroke: #30363d; stroke-width: 1; }
-      .title { font: 700 18px system-ui, -apple-system, Segoe UI, sans-serif; fill: #e6edf3; }
-      .sub { font: 400 11.5px system-ui, -apple-system, Segoe UI, sans-serif; fill: #8b949e; }
-      .h2 { font: 700 13px system-ui, -apple-system, Segoe UI, sans-serif; fill: #e6edf3; }
-      .lbl { font: 500 11px system-ui, -apple-system, Segoe UI, sans-serif; fill: #8b949e; }
-      .lbl-hi { font: 700 11px system-ui, -apple-system, Segoe UI, sans-serif; fill: #e6edf3; }
-      .val { font: 600 11px ui-monospace, SFMono-Regular, Consolas, monospace; fill: #e6edf3; }
-      .val-hi { font: 700 11px ui-monospace, SFMono-Regular, Consolas, monospace; fill: #34d399; }
-      .kpi-lbl { font: 500 11px system-ui, -apple-system, Segoe UI, sans-serif; fill: #8b949e; }
-      .kpi-old { font: 500 11px ui-monospace, Consolas, monospace; fill: #8b949e; text-decoration: line-through; }
-      .kpi-new { font: 700 17px ui-monospace, Consolas, monospace; fill: #34d399; }
-      .pill-bg { fill: #0f2e22; }
-      .pill-tx { font: 700 10px system-ui, -apple-system, Segoe UI, sans-serif; fill: #34d399; }
-      .track { fill: #21262d; }
-      .v21 { fill: #f59e0b; }
-      .v22 { fill: #ef4444; }
-      .prev { fill: #38bdf8; }
-      .live { fill: #10b981; }
+      .card { fill: #161b22; stroke: #30363d; stroke-width: 1; rx: 10; }
+      .t-h1 { fill: #f0f6fc; font: 700 15px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .t-sub { fill: #8b949e; font: 400 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .t-ch { fill: #f0f6fc; font: 700 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .t-vl { fill: #f0f6fc; font: 700 9.5px ui-monospace, Consolas, monospace; }
+      .t-xl { fill: #c9d1d9; font: 600 9.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .t-gain { fill: #60a5fa; font: 700 9px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .t-warn { fill: #ffb900; font: 700 9px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .grid { stroke: #21262d; stroke-width: 1; }
+      .base { stroke: #484f58; stroke-width: 1; }
     </style>
   </defs>
-
-  <rect class="bg" width="820" height="448" rx="14"/>
-
-  <!-- Header -->
-  <text x="24" y="30" class="title">ShareX v21.0 → 22.5.0 (.NET 11) Speed Fork (2026-12-04)</text>
-  <text x="24" y="47" class="val-hi">Pure v22.5.0 speed/RAM optimization (013bb08de) + merged main-22.5 (9f87f0ee4) · 0 conflicts vs develop</text>
-  <text x="24" y="61" class="sub">Windows 11 x64 · Dual-monitor NVIDIA desktop · Dec 3 same-harness A/B + Nov 26 live baselines · Shorter bars = faster / lower RAM</text>
-
+  <rect class="bg" width="920" height="340" rx="12"/>
+  <text class="t-h1" x="22" y="28">ShareX v22.5.0 (.NET 11) Speed Fork — Real Measured Benchmarks (2026-12-06)</text>
+  <text class="t-sub" x="22" y="45">Vertical cylinders · lower = better · no simulated 3h trims · full-speed-build-22.5 (fbb03911d) · fork 75054d7c3 vs Official v22.5.0 (706503d26) &amp; v22.4 Fork</text>
   <!-- Legend -->
-  <rect x="24" y="70" width="10" height="10" rx="2" class="v21"/><text x="39" y="79" class="lbl">v21.0 (WinForms)</text>
-  <rect x="148" y="70" width="10" height="10" rx="2" class="v22"/><text x="163" y="79" class="lbl">Official v22.5.0 (.NET 11)</text>
-  <rect x="310" y="70" width="10" height="10" rx="2" class="prev"/><text x="325" y="79" class="lbl">Prev Fork (v22.4 Nov 26)</text>
-  <rect x="468" y="70" width="10" height="10" rx="2" class="live"/><text x="483" y="79" class="lbl-hi">New v22.5 Fork (Dec 3 · 013bb08de)</text>
+  <rect x="22" y="56" width="10" height="10" rx="3" fill="#d95926"/><text class="t-sub" x="37" y="65">Official v22.5.0</text>
+  <rect x="132" y="56" width="10" height="10" rx="3" fill="#346bf1"/><text class="t-sub" x="147" y="65">v22.4 Fork (Nov 26, live)</text>
+  <rect x="285" y="56" width="10" height="10" rx="3" fill="#10b981"/><text class="t-sub" x="300" y="65">v22.5 Fork 75054d7c3 (Dec 6)</text>
 
-  <!-- KPI Row -->
-  <g transform="translate(24,90)">
-    <rect width="184" height="72" rx="10" class="card"/>
-    <text x="14" y="21" class="kpi-lbl">Full Desktop → Disk</text>
-    <text x="14" y="44" class="kpi-new">14.7 ms</text>
-    <text x="96" y="43" class="kpi-old">789 v22.5</text>
-    <rect x="14" y="51" width="124" height="15" rx="4" class="pill-bg"/>
-    <text x="20" y="62" class="pill-tx">54× v22.5 · 2.3× prev</text>
-  </g>
-  <g transform="translate(220,90)">
-    <rect width="184" height="72" rx="10" class="card"/>
-    <text x="14" y="21" class="kpi-lbl">Region Overlay Open</text>
-    <text x="14" y="44" class="kpi-new">10.5 ms</text>
-    <text x="96" y="43" class="kpi-old">88.6 v22.5</text>
-    <rect x="14" y="51" width="132" height="15" rx="4" class="pill-bg"/>
-    <text x="20" y="62" class="pill-tx">8.4× v22.5 · 31× v21</text>
-  </g>
-  <g transform="translate(416,90)">
-    <rect width="184" height="72" rx="10" class="card"/>
-    <text x="14" y="21" class="kpi-lbl">Region Machine Wait</text>
-    <text x="14" y="44" class="kpi-new">16.5 ms</text>
-    <text x="96" y="43" class="kpi-old">127 v22.5</text>
-    <rect x="14" y="51" width="132" height="15" rx="4" class="pill-bg"/>
-    <text x="20" y="62" class="pill-tx">7.7× v22.5 · 12s 19.4</text>
-  </g>
-  <g transform="translate(612,90)">
-    <rect width="184" height="72" rx="10" class="card"/>
-    <text x="14" y="21" class="kpi-lbl">Idle RAM (PrivateWS)</text>
-    <text x="14" y="44" class="kpi-new">7.9 MB</text>
-    <text x="86" y="43" class="kpi-old">80.0 v22.5</text>
-    <rect x="14" y="51" width="138" height="15" rx="4" class="pill-bg"/>
-    <text x="20" y="62" class="pill-tx">10× v22.5 · 133 Commit</text>
-  </g>
+  <!-- Panel 1: Warm Region Overlay (max 70 ms, base y=268, top y=128, h=140) -->
+  <rect class="card" x="18" y="78" width="212" height="244" rx="10"/>
+  <text class="t-ch" x="30" y="99">Region Overlay Open (ms)</text>
+  <text class="t-sub" x="30" y="112">Warm repeat · GPU 7/7 reuse</text>
+  <line class="grid" x1="32" y1="163" x2="216" y2="163"/><line class="grid" x1="32" y1="215" x2="216" y2="215"/><line class="base" x1="32" y1="268" x2="216" y2="268"/>
+  <!-- 62.47 / 70 * 140 = 125 -->
+  <path d="M52,266 A17,4 0 0 0 86,266 L86,147 L52,147 Z" fill="url(#gStock)"/><ellipse cx="69" cy="147" rx="17" ry="5" fill="url(#gStockCap)"/>
+  <text class="t-vl" x="69" y="138" text-anchor="middle">62.5</text><text class="t-xl" x="69" y="284" text-anchor="middle">Stock</text>
+  <!-- 13.41 / 70 * 140 = 26.8 -->
+  <path d="M107,266 A17,4 0 0 0 141,266 L141,245 L107,245 Z" fill="url(#g224)"/><ellipse cx="124" cy="245" rx="17" ry="4.5" fill="url(#g224Cap)"/>
+  <text class="t-vl" x="124" y="236" text-anchor="middle">13.4*</text><text class="t-xl" x="124" y="284" text-anchor="middle">v22.4</text>
+  <!-- 6.09 / 70 * 140 = 12.2 -->
+  <path d="M162,266 A17,3 0 0 0 196,266 L196,258 L162,258 Z" fill="url(#g225)"/><ellipse cx="179" cy="258" rx="17" ry="3.5" fill="url(#g225Cap)"/>
+  <text class="t-vl" x="179" y="249" text-anchor="middle">6.09</text><text class="t-xl" x="179" y="284" text-anchor="middle">v22.5</text>
+  <text class="t-gain" x="124" y="302" text-anchor="middle">10.3× vs stock · 2.2× vs v22.4*</text>
+  <text class="t-sub" x="124" y="314" text-anchor="middle">Live rapid 15.4 · live idle 31.5 ms</text>
 
-  <!-- Left Card: Capture Latency -->
-  <g transform="translate(24,176)">
-    <rect width="380" height="248" rx="10" class="card"/>
-    <text x="14" y="24" class="h2">Capture Latency (Warm Medians)</text>
+  <!-- Panel 2: PrintScreen 6200x1920 -> Disk (max 850 ms, base 268, h=140) -->
+  <rect class="card" x="242" y="78" width="212" height="244" rx="10"/>
+  <text class="t-ch" x="254" y="99">PrintScreen → Disk (ms)</text>
+  <text class="t-sub" x="254" y="112">6200×1920 opaque PNG (n=7)</text>
+  <line class="grid" x1="256" y1="163" x2="440" y2="163"/><line class="grid" x1="256" y1="215" x2="440" y2="215"/><line class="base" x1="256" y1="268" x2="440" y2="268"/>
+  <!-- 769 / 850 * 140 = 126.7 -->
+  <path d="M276,266 A17,4 0 0 0 310,266 L310,145 L276,145 Z" fill="url(#gStock)"/><ellipse cx="293" cy="145" rx="17" ry="5" fill="url(#gStockCap)"/>
+  <text class="t-vl" x="293" y="136" text-anchor="middle">769</text><text class="t-xl" x="293" y="284" text-anchor="middle">Stock</text>
+  <!-- 34.53 / 850 * 140 = 6 -->
+  <path d="M331,266 A17,3 0 0 0 365,266 L365,261 L331,261 Z" fill="url(#g224)"/><ellipse cx="348" cy="261" rx="17" ry="3" fill="url(#g224Cap)"/>
+  <text class="t-vl" x="348" y="252" text-anchor="middle">34.5</text><text class="t-xl" x="348" y="284" text-anchor="middle">v22.4</text>
+  <!-- 12.7 / 850 * 140 = 3 -->
+  <path d="M386,266 A17,2.5 0 0 0 420,266 L420,264 L386,264 Z" fill="url(#g225)"/><ellipse cx="403" cy="264" rx="17" ry="2.5" fill="url(#g225Cap)"/>
+  <text class="t-vl" x="403" y="255" text-anchor="middle">12.7</text><text class="t-xl" x="403" y="284" text-anchor="middle">v22.5</text>
+  <text class="t-gain" x="348" y="302" text-anchor="middle">60.5× vs stock · 2.7× vs v22.4</text>
+  <text class="t-sub" x="348" y="314" text-anchor="middle">Copy+save: 1,729 → 11.4 ms (151.5×)</text>
 
-    <!-- Group 1: PrintScreen -->
-    <text x="14" y="46" class="lbl-hi">Full Desktop → Disk (6200×1920, 11.9 MP)</text>
-    <text x="14" y="63" class="lbl">v21.0</text>
-    <rect x="92" y="54" width="196" height="11" rx="3" class="track"/>
-    <rect x="92" y="54" width="166" height="11" rx="3" class="v21"/>
-    <text x="296" y="63" class="val">668 ms</text>
+  <!-- Panel 3: Startup & Region Release (startup max 1400 ms, base 268, h=140) -->
+  <rect class="card" x="466" y="78" width="212" height="244" rx="10"/>
+  <text class="t-ch" x="478" y="99">Startup Time -silent (ms)</text>
+  <text class="t-sub" x="478" y="112">Tray-ready (live install log)</text>
+  <line class="grid" x1="480" y1="163" x2="664" y2="163"/><line class="grid" x1="480" y1="215" x2="664" y2="215"/><line class="base" x1="480" y1="268" x2="664" y2="268"/>
+  <!-- 1222 / 1400 * 140 = 122 -->
+  <path d="M500,266 A17,4 0 0 0 534,266 L534,150 L500,150 Z" fill="url(#gStock)"/><ellipse cx="517" cy="150" rx="17" ry="5" fill="url(#gStockCap)"/>
+  <text class="t-vl" x="517" y="141" text-anchor="middle">1,222</text><text class="t-xl" x="517" y="284" text-anchor="middle">Stock</text>
+  <!-- 1046 / 1400 * 140 = 104.6 -->
+  <path d="M555,266 A17,4 0 0 0 589,266 L589,167 L555,167 Z" fill="url(#g224)"/><ellipse cx="572" cy="167" rx="17" ry="5" fill="url(#g224Cap)"/>
+  <text class="t-vl" x="572" y="158" text-anchor="middle">1,046</text><text class="t-xl" x="572" y="284" text-anchor="middle">v22.4</text>
+  <!-- 428 / 1400 * 140 = 42.8 -->
+  <path d="M610,266 A17,4 0 0 0 644,266 L644,229 L610,229 Z" fill="url(#g225)"/><ellipse cx="627" cy="229" rx="17" ry="4.5" fill="url(#g225Cap)"/>
+  <text class="t-vl" x="627" y="220" text-anchor="middle">428</text><text class="t-xl" x="627" y="284" text-anchor="middle">v22.5</text>
+  <text class="t-gain" x="572" y="302" text-anchor="middle">2.9× vs stock · 2.4× vs v22.4</text>
+  <text class="t-sub" x="572" y="314" text-anchor="middle">Release 1080p: 18.3 → 5.69 ms (3.2×)</text>
 
-    <text x="14" y="79" class="lbl">Stock v22.5</text>
-    <rect x="92" y="70" width="196" height="11" rx="3" class="track"/>
-    <rect x="92" y="70" width="196" height="11" rx="3" class="v22"/>
-    <text x="296" y="79" class="val">789 ms</text>
-
-    <text x="14" y="95" class="lbl">v22.4 Fork</text>
-    <rect x="92" y="86" width="196" height="11" rx="3" class="track"/>
-    <rect x="92" y="86" width="9" height="11" rx="3" class="prev"/>
-    <text x="296" y="95" class="val">34.5 ms</text>
-
-    <text x="14" y="111" class="lbl-hi">New v22.5</text>
-    <rect x="92" y="102" width="196" height="11" rx="3" class="track"/>
-    <rect x="92" y="102" width="4" height="11" rx="3" class="live"/>
-    <text x="296" y="111" class="val-hi">14.7 ms</text>
-
-    <!-- Group 2: Region Overlay Open -->
-    <text x="14" y="136" class="lbl-hi">Region Overlay Open (Warm · 7/7 Reuse)</text>
-    <text x="14" y="153" class="lbl">v21.0</text>
-    <rect x="92" y="144" width="196" height="11" rx="3" class="track"/>
-    <rect x="92" y="144" width="196" height="11" rx="3" class="v21"/>
-    <text x="296" y="153" class="val">330 ms</text>
-
-    <text x="14" y="169" class="lbl">Stock v22.5</text>
-    <rect x="92" y="160" width="196" height="11" rx="3" class="track"/>
-    <rect x="92" y="160" width="53" height="11" rx="3" class="v22"/>
-    <text x="296" y="169" class="val">88.6 ms</text>
-
-    <text x="14" y="185" class="lbl">v22.4 Fork</text>
-    <rect x="92" y="176" width="196" height="11" rx="3" class="track"/>
-    <rect x="92" y="176" width="8" height="11" rx="3" class="prev"/>
-    <text x="296" y="185" class="val">13.4 ms</text>
-
-    <text x="14" y="201" class="lbl-hi">New v22.5</text>
-    <rect x="92" y="192" width="196" height="11" rx="3" class="track"/>
-    <rect x="92" y="192" width="6" height="11" rx="3" class="live"/>
-    <text x="296" y="201" class="val-hi">10.5 ms</text>
-
-    <line x1="14" y1="216" x2="366" y2="216" stroke="#30363d" stroke-width="1"/>
-    <text x="14" y="234" class="sub">Copy+Save 6200: 1,915 → 11.1 ms (172×) · Ctrl+C UI: 0.10 ms</text>
-  </g>
-
-  <!-- Right Card: Memory & Verification -->
-  <g transform="translate(416,176)">
-    <rect width="380" height="248" rx="10" class="card"/>
-    <text x="14" y="24" class="h2">Memory (RAM) &amp; Verification</text>
-
-    <!-- Group 1: Tray Idle RAM -->
-    <text x="14" y="46" class="lbl-hi">Tray Idle RAM (PrivateWS · Silent Startup)</text>
-    <text x="14" y="63" class="lbl">v21.0</text>
-    <rect x="92" y="54" width="156" height="11" rx="3" class="track"/>
-    <rect x="92" y="54" width="156" height="11" rx="3" class="v21"/>
-    <text x="256" y="63" class="val">100 MB</text>
-
-    <text x="14" y="79" class="lbl">Stock v22.5</text>
-    <rect x="92" y="70" width="156" height="11" rx="3" class="track"/>
-    <rect x="92" y="70" width="125" height="11" rx="3" class="v22"/>
-    <text x="256" y="79" class="val">80.0 MB</text>
-
-    <text x="14" y="95" class="lbl-hi">New v22.5</text>
-    <rect x="92" y="86" width="156" height="11" rx="3" class="track"/>
-    <rect x="92" y="86" width="12" height="11" rx="3" class="live"/>
-    <text x="256" y="95" class="val-hi">7.9 / 133 MB Cmt</text>
-
-    <!-- Group 2: Post-Capture 20s Idle -->
-    <text x="14" y="120" class="lbl-hi">Post-Capture 20 s Idle (Commit / PrivateWS)</text>
-    <text x="14" y="137" class="lbl">Stock v22.5</text>
-    <rect x="92" y="128" width="156" height="11" rx="3" class="track"/>
-    <rect x="92" y="128" width="156" height="11" rx="3" class="v22"/>
-    <text x="256" y="137" class="val">591 / 198 MB</text>
-
-    <text x="14" y="153" class="lbl">Base v22.5</text>
-    <rect x="92" y="144" width="156" height="11" rx="3" class="track"/>
-    <rect x="92" y="144" width="82" height="11" rx="3" class="prev"/>
-    <text x="256" y="153" class="val">312 / 234 MB</text>
-
-    <text x="14" y="169" class="lbl-hi">New v22.5</text>
-    <rect x="92" y="160" width="156" height="11" rx="3" class="track"/>
-    <rect x="92" y="160" width="51" height="11" rx="3" class="live"/>
-    <text x="256" y="169" class="val-hi">194 / 4.3 MB</text>
-
-    <!-- Verification Chips -->
-    <line x1="14" y1="188" x2="366" y2="188" stroke="#30363d" stroke-width="1"/>
-    <text x="14" y="206" class="lbl-hi">Verification &amp; Quality Gates (013bb08de / 9f87f0ee4):</text>
-    <text x="14" y="223" class="sub">✓ 4,049 PNG · ✓ 2,181 Editor · ✓ 329 m6–m8 · ✓ 120 Savebench</text>
-    <text x="14" y="237" class="sub">✓ 108 IdleRam · ✓ 22 DXGI (0 leaks) · ✓ 3-rd Audit · ✓ 0W/0E</text>
-  </g>
+  <!-- Panel 4: Post-20s Idle & Burst Commit (max 950 MB, base 268, h=140) -->
+  <rect class="card" x="690" y="78" width="212" height="244" rx="10"/>
+  <text class="t-ch" x="702" y="99">Private Commit RAM (MB)</text>
+  <text class="t-sub" x="702" y="112">Same-harness ABBA (2× rounds)</text>
+  <line class="grid" x1="704" y1="163" x2="888" y2="163"/><line class="grid" x1="704" y1="215" x2="888" y2="215"/><line class="base" x1="704" y1="268" x2="888" y2="268"/>
+  <!-- Idle20: 499.8 -> 73.7, 195.6 -> 28.8 -->
+  <path d="M715,266 A13,3.5 0 0 0 741,266 L741,197 L715,197 Z" fill="url(#gStock)"/><ellipse cx="728" cy="197" rx="13" ry="4" fill="url(#gStockCap)"/>
+  <text class="t-vl" x="728" y="188" text-anchor="middle">500</text>
+  <path d="M746,266 A13,3.5 0 0 0 772,266 L772,242 L746,242 Z" fill="url(#g225)"/><ellipse cx="759" cy="242" rx="13" ry="4" fill="url(#g225Cap)"/>
+  <text class="t-vl" x="759" y="233" text-anchor="middle">196</text>
+  <text class="t-xl" x="743" y="284" text-anchor="middle">20s Idle</text>
+  <!-- Burst peak: 773.9 -> 114, 845.3 -> 124.6 -->
+  <path d="M812,266 A13,3.5 0 0 0 838,266 L838,157 L812,157 Z" fill="url(#gStock)"/><ellipse cx="825" cy="157" rx="13" ry="4" fill="url(#gStockCap)"/>
+  <text class="t-vl" x="825" y="148" text-anchor="middle">774</text>
+  <path d="M843,266 A13,3.5 0 0 0 869,266 L869,147 L843,147 Z" fill="url(#g225)"/><ellipse cx="856" cy="147" rx="13" ry="4" fill="url(#g225Cap)"/>
+  <text class="t-vl" x="856" y="138" text-anchor="middle">⚠845</text>
+  <text class="t-xl" x="840" y="284" text-anchor="middle">7× Burst</text>
+  <text class="t-gain" x="796" y="302" text-anchor="middle">Idle −60.9% · Pre-cap −4.9 MB</text>
+  <text class="t-warn" x="796" y="314" text-anchor="middle">⚠ Burst +71.5 MB peak (PWS −28.9)</text>
 </svg>
