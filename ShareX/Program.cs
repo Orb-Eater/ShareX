@@ -232,6 +232,7 @@ internal static class Program
         MainWindowIntegration.Initialize(hotkeyHost.TrayIconService, showMainWindow);
         SingleInstanceCommandRouter.MarkReady();
         IdleMemoryCoordinator.Initialize();
+        MemoryGrowthLog.Start();
         _ = Task.Run(FileTypeRegistration.RegisterMissingExtensions);
         if (ApplicationState.Settings.PrewarmRegionCapture)
         {

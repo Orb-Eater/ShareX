@@ -72,6 +72,7 @@ internal static class ApplicationLifecycle
         Interlocked.Exchange(ref _exitStarted, 1);
         StartupWarmupCoordinator.Cancel();
         IdleMemoryCoordinator.Shutdown();
+        MemoryGrowthLog.Stop();
         ShareX.Tools.MouseHighlighterManager.Shutdown();
         ShareX.ScreenCaptureLib.Presentation.RegionCapture.RegionCaptureIntegration.Shutdown();
         MainWindowIntegration.Close();
@@ -91,6 +92,7 @@ internal static class ApplicationLifecycle
         DebugHelper.WriteLine("ShareX closing.");
         StartupWarmupCoordinator.Cancel();
         IdleMemoryCoordinator.Shutdown();
+        MemoryGrowthLog.Stop();
         ShareX.ScreenCaptureLib.Presentation.RegionCapture.RegionCaptureIntegration.Shutdown();
         ApplicationState.WatchFolderManager?.Dispose();
         ApplicationState.WatchFolderManager = null;
@@ -144,6 +146,7 @@ internal static class ApplicationLifecycle
 
             StartupWarmupCoordinator.Cancel();
             IdleMemoryCoordinator.Shutdown();
+            MemoryGrowthLog.Stop();
 
             if (_hotkeyHost is { IsDisposed: false } hotkeyHost)
             {
