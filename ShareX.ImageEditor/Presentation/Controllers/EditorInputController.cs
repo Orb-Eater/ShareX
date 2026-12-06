@@ -100,6 +100,7 @@ public class EditorInputController
     private Rect _cropDragStartRect;
     private readonly CropAdorner _cropAdorner = new();
     private Button? _cropConfirmButton;
+    private Action? _dismissActiveCreationTextEditor;
 
     public EditorInputController(EditorView view, EditorSelectionController selectionController, EditorZoomController zoomController)
     {
@@ -107,6 +108,12 @@ public class EditorInputController
         _selectionController = selectionController;
         _zoomController = zoomController;
     }
+
+    /// <summary>
+    /// Removes an active new-text creation TextBox without running commit/focus callbacks,
+    /// used when resetting a reusable embedded workspace between sessions.
+    /// </summary>
+    public void DismissActiveCreationTextEditor() => _dismissActiveCreationTextEditor?.Invoke();
 
     public bool IsDrawingActive => _isDrawing;
     public bool IsCropInteractionActive => _isDraggingCropHandle;
@@ -1712,10 +1719,21 @@ public class EditorInputController
         Canvas.SetLeft(textBox, _startPoint.X);
         Canvas.SetTop(textBox, _startPoint.Y);
 
+        bool dismissed = false;
+        Action? dismissSelf = null;
+
         void OnCreationLostFocus(object? s, global::Avalonia.Interactivity.RoutedEventArgs args)
         {
+            if (dismissed) return;
+
             if (s is TextBox tb && tb.Tag is TextAnnotation annotation)
             {
+                dismissed = true;
+                if (ReferenceEquals(_dismissActiveCreationTextEditor, dismissSelf))
+                {
+                    _dismissActiveCreationTextEditor = null;
+                }
+
                 tb.LostFocus -= OnCreationLostFocus;
 
                 tb.PropertyChanged -= OnCreationTextBoxPropertyChanged;
@@ -1808,6 +1826,20 @@ public class EditorInputController
         textBox.PropertyChanged += OnCreationTextBoxPropertyChanged;
         textBox.LostFocus += OnCreationLostFocus;
 
+        dismissSelf = () =>
+        {
+            if (dismissed) return;
+            dismissed = true;
+            textBox.LostFocus -= OnCreationLostFocus;
+            textBox.PropertyChanged -= OnCreationTextBoxPropertyChanged;
+            (textBox.Parent as Panel)?.Children.Remove(textBox);
+            if (ReferenceEquals(_dismissActiveCreationTextEditor, dismissSelf))
+            {
+                _dismissActiveCreationTextEditor = null;
+            }
+        };
+        _dismissActiveCreationTextEditor = dismissSelf;
+
         AnnotationTextEditorHelper.AttachKeyHandlers(textBox, () => _view.Focus());
 
         canvas.Children.Add(textBox);
@@ -1817,6 +1849,11 @@ public class EditorInputController
 
         Dispatcher.UIThread.Post(() =>
         {
+            if (dismissed || textBox.Parent == null)
+            {
+                return;
+            }
+
             textBox.Focus();
             textBox.CaretIndex = 0;
 
