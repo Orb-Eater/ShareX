@@ -2,7 +2,7 @@
 
 **Note:** AI agents wrote and independently reviewed these changes for a user, with the user's go-ahead. This benchmark summary was generated from real measured runs on the user's PC (Windows 11 x64, dual-monitor NVIDIA desktop, 100 % scaling, Release x64, `.NET 11.0.0`, `TieredPGO=false`). **Real measured numbers only — no simulated 3-hour trims are included.**
 
-Interactive vertical-cylinder dashboard (GitHub Pages): **https://orb-eater.github.io/ShareX/** (`index.html`)
+Interactive benchmark dashboard (GitHub Pages): **https://orb-eater.github.io/ShareX/** (`index.html`)
 
 ![ShareX v22.5.0 (.NET 11) Speed Fork Benchmarks](./benchmarks-summary.svg)
 
