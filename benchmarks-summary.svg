@@ -62,9 +62,9 @@
   <text class="t-ch" x="254" y="99">PrintScreen → Disk (ms)</text>
   <text class="t-sub" x="254" y="112">6200×1920 opaque PNG (n=7)</text>
   <line class="grid" x1="256" y1="163" x2="440" y2="163"/><line class="grid" x1="256" y1="215" x2="440" y2="215"/><line class="base" x1="256" y1="268" x2="440" y2="268"/>
-  <!-- 769 / 850 * 140 = 126.7 -->
-  <path d="M276,266 A17,4 0 0 0 310,266 L310,145 L276,145 Z" fill="url(#gStock)"/><ellipse cx="293" cy="145" rx="17" ry="5" fill="url(#gStockCap)"/>
-  <text class="t-vl" x="293" y="136" text-anchor="middle">769</text><text class="t-xl" x="293" y="284" text-anchor="middle">Stock</text>
+  <!-- 769 / 850 * 140 = 126.7 -> top y=141 -->
+  <path d="M276,266 A17,4 0 0 0 310,266 L310,141 L276,141 Z" fill="url(#gStock)"/><ellipse cx="293" cy="141" rx="17" ry="4.5" fill="url(#gStockCap)"/>
+  <text class="t-vl" x="293" y="132" text-anchor="middle">769</text><text class="t-xl" x="293" y="284" text-anchor="middle">Stock</text>
   <!-- 34.53 / 850 * 140 = 6 -->
   <path d="M331,266 A17,3 0 0 0 365,266 L365,261 L331,261 Z" fill="url(#g224)"/><ellipse cx="348" cy="261" rx="17" ry="3" fill="url(#g224Cap)"/>
   <text class="t-vl" x="348" y="252" text-anchor="middle">34.5</text><text class="t-xl" x="348" y="284" text-anchor="middle">v22.4</text>
@@ -79,15 +79,15 @@
   <text class="t-ch" x="478" y="99">Startup Time -silent (ms)</text>
   <text class="t-sub" x="478" y="112">Tray-ready (live install log)</text>
   <line class="grid" x1="480" y1="163" x2="664" y2="163"/><line class="grid" x1="480" y1="215" x2="664" y2="215"/><line class="base" x1="480" y1="268" x2="664" y2="268"/>
-  <!-- 1222 / 1400 * 140 = 122 -->
-  <path d="M500,266 A17,4 0 0 0 534,266 L534,150 L500,150 Z" fill="url(#gStock)"/><ellipse cx="517" cy="150" rx="17" ry="5" fill="url(#gStockCap)"/>
-  <text class="t-vl" x="517" y="141" text-anchor="middle">1,222</text><text class="t-xl" x="517" y="284" text-anchor="middle">Stock</text>
-  <!-- 1046 / 1400 * 140 = 104.6 -->
-  <path d="M555,266 A17,4 0 0 0 589,266 L589,167 L555,167 Z" fill="url(#g224)"/><ellipse cx="572" cy="167" rx="17" ry="5" fill="url(#g224Cap)"/>
-  <text class="t-vl" x="572" y="158" text-anchor="middle">1,046</text><text class="t-xl" x="572" y="284" text-anchor="middle">v22.4</text>
-  <!-- 428 / 1400 * 140 = 42.8 -->
-  <path d="M610,266 A17,4 0 0 0 644,266 L644,229 L610,229 Z" fill="url(#g225)"/><ellipse cx="627" cy="229" rx="17" ry="4.5" fill="url(#g225Cap)"/>
-  <text class="t-vl" x="627" y="220" text-anchor="middle">428</text><text class="t-xl" x="627" y="284" text-anchor="middle">v22.5</text>
+  <!-- 1222 / 1400 * 140 = 122.2 -> top y=146 -->
+  <path d="M500,266 A17,4 0 0 0 534,266 L534,146 L500,146 Z" fill="url(#gStock)"/><ellipse cx="517" cy="146" rx="17" ry="4.5" fill="url(#gStockCap)"/>
+  <text class="t-vl" x="517" y="137" text-anchor="middle">1,222</text><text class="t-xl" x="517" y="284" text-anchor="middle">Stock</text>
+  <!-- 1046 / 1400 * 140 = 104.6 -> top y=163 -->
+  <path d="M555,266 A17,4 0 0 0 589,266 L589,163 L555,163 Z" fill="url(#g224)"/><ellipse cx="572" cy="163" rx="17" ry="4.5" fill="url(#g224Cap)"/>
+  <text class="t-vl" x="572" y="154" text-anchor="middle">1,046</text><text class="t-xl" x="572" y="284" text-anchor="middle">v22.4</text>
+  <!-- 428 / 1400 * 140 = 42.8 -> top y=225 -->
+  <path d="M610,266 A17,4 0 0 0 644,266 L644,225 L610,225 Z" fill="url(#g225)"/><ellipse cx="627" cy="225" rx="17" ry="4" fill="url(#g225Cap)"/>
+  <text class="t-vl" x="627" y="216" text-anchor="middle">428</text><text class="t-xl" x="627" y="284" text-anchor="middle">v22.5</text>
   <text class="t-gain" x="572" y="302" text-anchor="middle">2.9× vs stock · 2.4× vs v22.4</text>
   <text class="t-sub" x="572" y="314" text-anchor="middle">Release 1080p: 18.3 → 5.69 ms (3.2×)</text>
 

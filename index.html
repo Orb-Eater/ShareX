@@ -476,7 +476,7 @@ tr.sec td { background: var(--secondary); font-weight: 700; color: var(--foregro
       <div class="k-lbl">Region Overlay Open (warm · GPU bench)</div>
       <div class="k-nums"><span class="k-old">13.4</span><span class="k-arr">→</span>6.09 <small>ms</small></div>
       <div class="k-foot">
-        <span class="k-sub">Stock 62.5 ms · live rapid 18.1</span>
+        <span class="k-sub">Stock 62.5 ms · live rapid 24.8 ms med</span>
         <span class="pill v224">2.2× vs v22.4*</span>
       </div>
     </div>
@@ -573,7 +573,7 @@ tr.sec td { background: var(--secondary); font-weight: 700; color: var(--foregro
         <h2>Real 3-Hour Idle Soak Status <span class="when">no simulated 3h trim charted</span></h2>
       </div>
       <p class="note" id="soak-note">
-        <b>Live desktop process (<code>75054d7c3</code>):</b> ran 4+ hours (2026-12-06 20:13–00:32, restarted cleanly at 00:33 in 429 ms) with the real DXGI screen-link keeper active — <code>0</code> exceptions, <code>19</code> normal DXGI region captures (median <b>32.3 ms</b>; <code>0.3</code> start, <code>3.8</code> DXGI read, <code>11.1</code> window show/expand, <code>9.2</code> compositor commit [<code>1.0 ms</code> draw]). <b>One <code>Memory growth:</code> line fired at 23:28:33</b> (<code>1,289 MB</code> commit, up <code>1,189 MB</code> over 195 min, largest block <code>436 MB</code>, <code>437 MB</code> local GPU) with the scrolling-capture window open during a scrolling/recording burst — <code>0</code> of Dec 5's screen-sized leak block groups after <code>9,081</code> keeper frames copied; dropped back to <code>390 MB</code> (post-restart live PID: <code>227.6 MB</code> commit, <code>104.6 MB</code> GPU Local).<br>
+        <b>Live desktop process (<code>75054d7c3</code>):</b> ran 4+ hours (2026-12-06 20:13–00:32, restarted cleanly at 00:33 in 429 ms) with the real DXGI screen-link keeper active — <code>0</code> exceptions, <code>19</code> normal DXGI region captures (median <b>32.3 ms</b>; per-phase medians <code>0.3</code> start, <code>3.8</code> DXGI read, <code>11.1</code> window show/expand, <code>9.2</code> compositor commit [<code>1.0 ms</code> draw]). <b>One <code>Memory growth:</code> line fired at 23:28:33</b> (<code>1,289 MB</code> commit, up <code>1,189 MB</code> over 195 min, largest block <code>436 MB</code>, <code>437 MB</code> local GPU) with the scrolling-capture window open during a scrolling/recording burst — <code>0</code> of Dec 5's leak-signature block groups <em>in that 23:28:33 log line</em> (after <code>9,081</code> keeper frames copied). Afterwards, read-only sampling saw a <code>1,514 MB</code> peak (23:35), a brief drop to <code>390 MB</code> (23:36–23:38), plateaus of <code>516 → 844 → 1,013 → 990 MB</code> after Photo Editor opened (23:41), and one transient <code>1,361 MB</code> spike (00:26, <code>10.56 MB × 30</code> blocks settling to <code>×3</code>, cause unchecked) before the 00:33 restart (<code>227.6 MB</code> commit, <code>104.6 MB</code> GPU Local).<br>
         <b>Hidden-desktop 3-hour idle soak (<code>75054d7c3</code>, synthetic GPU screens):</b> <em>in progress</em> (<b>87+ / 180 min</b> complete as of 00:51; commit flat <code>196.9 → 204.0 MB</code>, GPU Local <code>29.4 MB</code> flat, <code>0</code> 30-min GC spike; finishes ~02:24). Hidden desktops refuse real DXGI <code>DuplicateOutput</code> (<code>E_ACCESSDENIED</code>), so real keeper stability comes from continued live use.
       </p>
     </article>
@@ -595,11 +595,11 @@ tr.sec td { background: var(--secondary); font-weight: 700; color: var(--foregro
           <b>Not Tested / Known Quirks</b>
           <ul>
             <li><b>DWM restart quirk:</b> if Windows Desktop Window Manager (<code>dwm.exe</code>) restarts while ShareX runs, restart ShareX.</li>
-            <li><b>Dec 5 one-time leak &amp; Dec 6 burst trigger:</b> a prior build (<code>aeeea2a27</code>) hit 157–161 GB commit once (unreproduced, cause unproven; also logged 2 bitmap exceptions during the spike). <code>MemoryGrowthLog</code> fired once on <code>75054d7c3</code> at 23:28:33 (<code>1,289 MB</code> commit during a scrolling/recording burst, <code>0</code> leak-signature blocks, dropped back to <code>390 MB</code>).</li>
+            <li><b>Dec 5 one-time leak &amp; Dec 6/7 live memory:</b> a prior build (<code>aeeea2a27</code>) hit 157–161 GB commit once (unreproduced, cause unproven; also logged 2 bitmap exceptions during the spike). On <code>75054d7c3</code>, <code>MemoryGrowthLog</code> fired once at 23:28:33 (<code>1,289 MB</code> commit during a scrolling/recording burst, <code>0</code> leak-signature blocks in that line), briefly dropped to <code>390 MB</code>, then settled at <code>516–1,013 MB</code> after Photo Editor opened (23:41) with one transient <code>1,361 MB</code> / <code>10.56 MB × 30</code> spike at 00:26 (cause unchecked) before the 00:33 restart.</li>
             <li><b>Open low findings &amp; API caveats:</b> <code>31</code> Low review faults + <code>18</code> accepted trade-offs stay open; <code>TieredPGO=false</code>, <code>VirtualUnlock</code>, <code>NtQuerySystemInformation</code> (Store-cert hazard), and Stage 7B ON while live DWM correlation gate stays open. <code>full-speed</code> + <code>text-tool</code> conflict in 2 files if merged directly.</li>
             <li><b>Transparent PNGs:</b> images with alpha still fall back to Skia's single-core encoder (340–450 ms at 6200×1920).</li>
             <li><b>Hardware/OS matrix:</b> one Windows 11 x64 PC, 100% scaling, NVIDIA GPU. Untested on HDR, AMD/Intel GPUs, ARM64 runtime, mixed-DPI hotplug, and native Linux/macOS runtime.</li>
-            <li><code>*</code> Live <code>v22.4</code> vs. hidden-desktop <code>v22.5</code> bench ratios reflect different harnesses; live rapid <code>v22.5</code> overlay is <code>15.4 ms</code> vs. live <code>v22.4</code> <code>13.41 ms</code> (with dual-display 5124×2520 vs. 6200×1920).</li>
+            <li><code>*</code> Live <code>v22.4</code> vs. hidden-desktop <code>v22.5</code> bench ratios reflect different harnesses; live rapid overlay on <code>75054d7c3</code> is <code>18.1 / 31.5 ms</code> (<code>n=2</code>, median <code>24.8 ms</code>; prior <code>aeeea2a27</code> rapid <code>n=3</code>: <code>15.4 ms</code>) vs. live <code>v22.4</code> <code>13.41 ms</code> (dual-display 5124×2520 vs. 6200×1920).</li>
           </ul>
         </div>
       </div>
@@ -654,7 +654,7 @@ const FAM_NAME = {
   stock: 'Official v22.5.0 (.NET 11)',
   f224: 'v22.4 Fork (Nov 26, live)',
   f225: 'v22.5 Fork 75054d7c3 (Dec 6, bench)',
-  live: 'v22.5 Fork 75054d7c3 (Dec 5–6, live log)',
+  live: 'v22.5 Fork 75054d7c3 (Dec 6–7, live log)',
 };
 let gid = 0;
 
@@ -837,7 +837,7 @@ const CARDS = {
         unit: 'ms',
         how: 'Hidden-desktop fixture (5124×2520 layout, 6200×1920 image, ClipCursor stubbed). Alternating ABBA 2× rounds for CPU path (n=14 warm/burst, n=6 12s/20s idle, n=2 first) + 1× GPU ANGLE zero-copy (n=7 warm/burst, n=3 12s/20s). No simulated 3h bars.',
         legend: ['stock', 'f224', 'f225'],
-        note: '<b>Window reuse:</b> 0/7 on Official v22.5.0 vs. <b>14/14 (CPU) and 7/7 (GPU)</b> on v22.5 Fork. <code>*</code> v22.4 bars are historical live-desktop medians on the same PC (different harness than Dec 6 hidden bench).',
+        note: '<b>Window reuse:</b> 0/14 on Official v22.5.0 vs. <b>14/14 (CPU) and 7/7 (GPU)</b> on v22.5 Fork. <code>*</code> v22.4 bars are historical live-desktop medians on the same PC (different harness than Dec 6 hidden bench).',
         cats: [
           {
             label: 'First Shot',
@@ -877,7 +877,7 @@ const CARDS = {
         ],
       },
       {
-        label: 'Live Desktop Logs (Dec 5–6)',
+        label: 'Live Desktop Logs (Dec 6–7)',
         title: 'Live Desktop Region Overlay (Real Hotkey → First Frame)',
         unit: 'ms',
         how: 'Real DXGI desktop duplication & DWM composition from live ShareX logs (5124×2520 combined dual-monitor desktop: 1920×1080 + 5120×1440). Compared against historical live v21.0 and v22.4 fork.',
@@ -886,11 +886,11 @@ const CARDS = {
         cats: [
           {
             label: 'Warm Rapid\n(≤ 8 s)',
-            gain: '18.2× vs v21',
+            gain: '13.3× vs v21‡',
             bars: [
               { v: 330, fam: 'v21', extra: 'Historical live pixel-poll', src: 'v21.0 baseline' },
               { v: 13.41, fam: 'f224', extra: 'Nov 26 live warm median (6200×1920)', src: 'publish-20261126' },
-              { v: 18.1, fam: 'live', hollow: true, extra: '75054d7c3 rapid n=2: 18.1 & 31.5 ms (prior aeeea2a27 n=3: 15.4 ms)', src: 'Dec 6 live log' },
+              { v: 24.8, fam: 'live', hollow: true, extra: '75054d7c3 rapid n=2 median (18.1 & 31.5 ms; prior aeeea2a27 n=3: 15.4 ms)', src: 'Dec 6–7 live log' },
             ],
           },
           {
