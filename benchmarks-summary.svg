@@ -55,7 +55,7 @@
   <path d="M162,266 A17,3 0 0 0 196,266 L196,256 L162,256 Z" fill="url(#g225)"/><ellipse cx="179" cy="256" rx="17" ry="3.5" fill="url(#g225Cap)"/>
   <text class="t-vl" x="179" y="247" text-anchor="middle">6.09</text><text class="t-xl" x="179" y="284" text-anchor="middle">v22.5</text>
   <text class="t-gain" x="124" y="302" text-anchor="middle">10.2× vs stock · 2.2× vs v22.4*</text>
-  <text class="t-sub" x="124" y="314" text-anchor="middle">Live 75054d7c3: 32.3 ms med (n=19)</text>
+  <text class="t-sub" x="124" y="314" text-anchor="middle">Live 75054d7c3: 28.2 ms med (n=26)</text>
 
   <!-- Panel 2: PrintScreen 6200x1920 -> Disk (max 850 ms, base 268, h=140) -->
   <rect class="card" x="242" y="78" width="212" height="244" rx="10"/>
