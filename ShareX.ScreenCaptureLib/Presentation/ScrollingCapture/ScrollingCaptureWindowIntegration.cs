@@ -42,7 +42,7 @@ public static class ScrollingCaptureWindowIntegration
         Action<Bitmap>? uploadRequested = null,
         Action? playNotificationSound = null,
         RegionCaptureOptions? regionCaptureOptions = null,
-        Action<Bitmap, Action<ScrollingCaptureTiffSaveResult>?>? uploadWithSavedPathRequested = null,
+        Action<Bitmap, Func<bool>, Action<ScrollingCaptureTiffSaveResult>?>? uploadWithSavedPathRequested = null,
         Func<Bitmap, Func<bool>, Task<ScrollingCaptureTiffSaveResult>>? saveTallTiffRequested = null)
     {
         AvaloniaBootstrapper.EnsureInitialized();
