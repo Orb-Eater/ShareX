@@ -319,12 +319,14 @@ namespace ShareX.ScreenCaptureLib
                         $"MaxSizeReached({frameWidth}x{projectedHeight})");
                 }
 
-                int minCutY = Math.Max(pendingStartY, roi.ViewportTop + dy);
+                int overlapTopY = roi.ViewportTop + dy;
+                int overlapHeight = Math.Max(0, roi.ViewportBottom - overlapTopY);
+                int minCutY = Math.Max(pendingStartY, overlapTopY);
                 int maxCutY = Math.Max(minCutY, Math.Min(frameHeight, roi.ViewportBottom));
                 if (match.Reason == "MatchedFadeEdge")
                 {
                     int fadeMargin = Math.Min(MaxFadeEdgeHeight, match.Best.OverlapHeight / 4);
-                    int coreMinCutY = Math.Max(minCutY, roi.ViewportTop + dy + fadeMargin);
+                    int coreMinCutY = Math.Max(minCutY, overlapTopY + fadeMargin);
                     int coreMaxCutY = Math.Min(maxCutY, roi.ViewportBottom - fadeMargin);
                     if (coreMinCutY < coreMaxCutY)
                     {
@@ -332,7 +334,7 @@ namespace ShareX.ScreenCaptureLib
                         maxCutY = coreMaxCutY;
                     }
                 }
-                cutY = ChooseSeamRow(prev, curr, roi.ActiveLeft, roi.ActiveRight, dy, minCutY, maxCutY);
+                cutY = ChooseSeamRow(prev, curr, roi.ActiveLeft, roi.ActiveRight, dy, minCutY, maxCutY, overlapTopY, overlapHeight);
                 stripHeight = cutY - pendingStartY;
 
                 // Allocate both new bitmaps before mutating any stitcher state so an OOM cannot leave inconsistent state.
@@ -2563,7 +2565,7 @@ namespace ShareX.ScreenCaptureLib
             return diff < low ? low - diff : (diff > high ? diff - high : 0);
         }
 
-        private static unsafe int ChooseSeamRow(PinnedBgra prev, PinnedBgra curr, int xLeft, int xRight, int dy, int minCutY, int maxCutY)
+        private static unsafe int ChooseSeamRow(PinnedBgra prev, PinnedBgra curr, int xLeft, int xRight, int dy, int minCutY, int maxCutY, int overlapTopY, int overlapHeight)
         {
             if (maxCutY <= minCutY)
             {
@@ -2578,13 +2580,13 @@ namespace ShareX.ScreenCaptureLib
             int checkW = checkRight - xLeft;
             int xStep = Math.Max(1, checkW / 256);
             int searchFloor = Math.Max(minCutY, maxCutY - Math.Min(120, maxCutY - minCutY));
-            int topFadeGuard = Math.Min(MaxFadeEdgeHeight, (maxCutY - minCutY) / 3);
+            int topFadeEndY = overlapTopY + Math.Min(MaxFadeEdgeHeight, Math.Max(0, overlapHeight) / 3);
             int driftLen = DriftSegmentCount(xLeft, checkRight, xStep) * 3;
             Span<int> drift = driftLen <= 96 ? stackalloc int[driftLen] : new int[driftLen];
 
             // Scan the bottom overlap zone [searchFloor, maxCutY) to detect any floating bottom overlay (e.g. a "scroll to bottom" button hovering above the composer).
-            // Once scanning upward clears a clean interior band (>= 16 consecutive clean rows) and enters curr's top-fade
-            // guard band near minCutY, stop raising highestOverlayRow so tight overlaps do not jump into curr's top fade.
+            // Once scanning upward clears a clean interior band (>= 16 consecutive clean rows) and enters curr's actual top-fade
+            // band near overlapTopY (roi.ViewportTop + dy), stop raising highestOverlayRow so tight overlaps do not jump into curr's top fade.
             int highestDriftOverlayRow = -1;
             int highestRawOverlayRow = -1;
             int driftCleanStreak = 0;
@@ -2663,7 +2665,7 @@ namespace ShareX.ScreenCaptureLib
                 bool hasLocalizedOverlay = ratio < 0.985 || (maxMismatchRun >= 3 && maxMismatchRun * xStep >= 16);
                 double rawRatio = (double)rawMatched / total;
                 bool hasRawOverlay = rawRatio < 0.985 || (maxRawMismatchRun >= 3 && maxRawMismatchRun * xStep >= 16);
-                bool inTopFadeBand = y < minCutY + topFadeGuard;
+                bool inTopFadeBand = y < topFadeEndY;
 
                 if (hasLocalizedOverlay)
                 {
@@ -2715,8 +2717,8 @@ namespace ShareX.ScreenCaptureLib
             // pages have no raw-clean rows in the window and stay on the drift result so seams never climb into top chrome.
             if (anyRawCleanRow && !stopRawOverlay && highestRawOverlayRow >= 0 && highestRawOverlayRow <= searchFloor + 24 && searchFloor > minCutY)
             {
-                int extFloor = Math.Max(minCutY + topFadeGuard, maxCutY - Math.Min(240, maxCutY - minCutY));
-                int cleanStreak = 0;
+                int extFloor = Math.Max(minCutY, maxCutY - Math.Min(240, maxCutY - minCutY));
+                int cleanStreak = rawCleanStreak;
 
                 for (int y = searchFloor - 1; y >= extFloor; y--)
                 {
@@ -2758,6 +2760,11 @@ namespace ShareX.ScreenCaptureLib
                     bool hasRawOverlay = rawRatio < 0.985 || (maxRawMismatchRun >= 3 && maxRawMismatchRun * xStep >= 16);
                     if (hasRawOverlay)
                     {
+                        if (y < topFadeEndY && cleanStreak >= 16)
+                        {
+                            break;
+                        }
+
                         highestRawOverlayRow = y;
                         cleanStreak = 0;
                     }
