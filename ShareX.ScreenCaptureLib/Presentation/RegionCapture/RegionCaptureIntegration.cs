@@ -819,6 +819,9 @@ public static class RegionCaptureIntegration
         }
     }
 
+    public static bool HasUntrimmedParkedWindow =>
+        _parkedWindow is { IsDisposed: false, IsParkedForReuse: true, WasTrimmedForIdle: false, IsVisible: false };
+
     /// <summary>
     /// Shrinks the parked hidden overlay window's ANGLE swapchain down to 1x1 off-screen while idle so
     /// idle commit stays minimal while keeping XAML, EditorView, and the DPI-locked HWND warm.

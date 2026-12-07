@@ -1022,6 +1022,8 @@ public class EditorInputController
                             bool wasSpotlight = _currentShape?.Tag is SpotlightAnnotation;
                             if (_currentShape != null)
                             {
+                                Views.EditorView.ReleaseControlDisplayBitmap(_currentShape);
+                                (_currentShape.Tag as IDisposable)?.Dispose();
                                 canvas.Children.Remove(_currentShape);
                             }
                             _currentShape = null;
@@ -1138,8 +1140,10 @@ public class EditorInputController
     private void CancelActiveDrawing(Canvas canvas)
     {
         var shape = _currentShape;
-        if (shape is not global::Avalonia.Controls.Shapes.Rectangle { Name: "CropOverlay" or "CutOutOverlay" or "CloneOverlay" } && shape != null)
+        bool isSharedOverlay = shape is global::Avalonia.Controls.Shapes.Rectangle { Name: "CropOverlay" or "CutOutOverlay" or "CloneOverlay" };
+        if (!isSharedOverlay && shape != null)
         {
+            Views.EditorView.ReleaseControlDisplayBitmap(shape);
             canvas.Children.Remove(shape);
 
             // The step tool bumps the counter on press, so give the number back.
@@ -1157,6 +1161,10 @@ public class EditorInputController
         if (shape?.Tag is SpotlightAnnotation)
         {
             _view.RefreshSpotlightOverlay();
+        }
+        if (!isSharedOverlay)
+        {
+            (shape?.Tag as IDisposable)?.Dispose();
         }
         _view.ClearInteractiveEffectPreviewCache();
     }

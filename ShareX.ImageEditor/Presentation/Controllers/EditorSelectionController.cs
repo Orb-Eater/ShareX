@@ -1460,6 +1460,7 @@ public partial class EditorSelectionController
             var canvas = _view.FindControl<Canvas>("AnnotationCanvas");
             if (canvas != null && canvas.Children.Contains(_selectedShape))
             {
+                Views.EditorView.ReleaseControlDisplayBitmap(_selectedShape);
                 canvas.Children.Remove(_selectedShape);
 
                 if (_selectedShape is SpeechBalloonControl && _balloonTextEditor != null)
