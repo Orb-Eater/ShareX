@@ -36,6 +36,7 @@ using Avalonia.Platform;
 using Avalonia.Rendering.Composition;
 using Avalonia.VisualTree;
 using ShareX.AvaloniaUI.Input;
+using ShareX.AvaloniaUI.Integration;
 using ShareX.AvaloniaUI.Theming;
 using ShareX.HelpersLib;
 using ShareX.ImageEditor.Core.Annotations;
@@ -210,9 +211,16 @@ public partial class RegionCaptureWindow : Window
     {
         RequestedThemeVariant = ThemeManager.GetCurrentTheme();
         AvaloniaXamlLoader.Load(this);
+        if (SimHarnessGuard.IsActive)
+        {
+            SimHarnessGuard.ApplyCloakedWindowGuards(this);
+        }
+        else
+        {
 #if !DEBUG
-        Topmost = true;
+            Topmost = true;
 #endif
+        }
         ResolveControls();
         AddHandler(PointerPressedEvent, OnCaptureHostPointerPressed, RoutingStrategies.Tunnel, handledEventsToo: true);
         AddHandler(PointerMovedEvent, OnCaptureHostPointerMoved, RoutingStrategies.Tunnel, handledEventsToo: true);
@@ -265,10 +273,18 @@ public partial class RegionCaptureWindow : Window
 
         try
         {
+            if (SimHarnessGuard.IsActive)
+            {
+                Topmost = false;
+                ShowActivated = false;
+            }
+            else
+            {
 #if !DEBUG
-            Topmost = true;
+                Topmost = true;
 #endif
-            ShowActivated = true;
+                ShowActivated = true;
+            }
             double scaling = GetRenderScaling();
             Width = bounds.Width / scaling;
             Height = bounds.Height / scaling;
@@ -446,16 +462,24 @@ public partial class RegionCaptureWindow : Window
         }
         else if (WasTrimmedForIdle || _appliedScreenBounds != _request.ScreenBounds)
         {
+            if (SimHarnessGuard.IsActive)
+            {
+                Topmost = false;
+                ShowActivated = false;
+            }
+            else
+            {
 #if !DEBUG
-            Topmost = !_request.Prewarm;
+                Topmost = !_request.Prewarm;
 #endif
-            ShowActivated = !_request.Prewarm;
+                ShowActivated = !_request.Prewarm;
+            }
             ApplyPixelSize();
             Helpers.EnsureWindowPosition(this, _request.ScreenBounds.X, _request.ScreenBounds.Y);
             _appliedScreenBounds = _request.ScreenBounds;
             WasTrimmedForIdle = false;
         }
-        else
+        else if (!SimHarnessGuard.IsActive)
         {
 #if !DEBUG
             if (!Topmost && !_request.Prewarm) Topmost = true;
@@ -485,6 +509,17 @@ public partial class RegionCaptureWindow : Window
                 }
             }
             return _completionSource.Task;
+        }
+
+        if (SimHarnessGuard.IsActive)
+        {
+            SimHarnessGuard.ApplyCloakedWindowGuards(this);
+            IntPtr preShowHandle = TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+            if (preShowHandle != IntPtr.Zero && !SimHarnessGuard.EnsureHandleCloaked(preShowHandle))
+            {
+                AllowReuse = false;
+                throw new InvalidOperationException("SimHarnessGuard failed to cloak RegionCaptureWindow prior to Show().");
+            }
         }
 
         _request.Diagnostics?.RecordShowStart();
@@ -784,6 +819,13 @@ public partial class RegionCaptureWindow : Window
             return;
         }
 
+        if (SimHarnessGuard.IsActive)
+        {
+            SimHarnessGuard.RecordFocusCallBlocked();
+            UpdateEscapeHookState();
+            return;
+        }
+
         Activate();
 
         IntPtr handle = TryGetPlatformHandle()?.Handle ?? _anchoredHandle;
@@ -804,7 +846,8 @@ public partial class RegionCaptureWindow : Window
 
     private void TryAcquireCursorClip()
     {
-        if (!_clipCursorEnabled || _windowDeactivated || !IsActive || !IsGeometryInputAllowed || !OperatingSystem.IsWindows())
+        bool activeOrSim = IsActive || SimHarnessGuard.IsActive;
+        if (!_clipCursorEnabled || _windowDeactivated || !activeOrSim || !IsGeometryInputAllowed || !OperatingSystem.IsWindows())
         {
             return;
         }
@@ -1656,6 +1699,13 @@ public partial class RegionCaptureWindow : Window
             }
 
             req.Diagnostics?.RecordOpenedEvent();
+
+            if (SimHarnessGuard.IsActive && !SimHarnessGuard.EnsureWindowCloakedAndVerified(this))
+            {
+                AllowReuse = false;
+                CancelCapture("sim harness fail-closed: cloak verification failed");
+                return;
+            }
 
             bool needsFullDesktopPlacementAndLog = !isWarmReuse || !HasVerifiedFullDesktopSession;
             if (needsFullDesktopPlacementAndLog)
@@ -3956,6 +4006,16 @@ public partial class RegionCaptureWindow : Window
         Complete(GetSelectedRegions(), trigger);
     }
 
+    internal void CompleteRegionForSimHarness(Rect selection, string trigger)
+    {
+        if (!SimHarnessGuard.IsActive || _closing || _disposed || _request == null)
+        {
+            return;
+        }
+
+        Complete(selection, trigger, includeWindowInfo: false);
+    }
+
     private void Complete(Rect selection, string trigger, bool includeWindowInfo = true)
     {
         Complete([CaptureRegion.FromRectangle(selection)], trigger, includeWindowInfo);
@@ -4518,6 +4578,16 @@ public partial class RegionCaptureWindow : Window
         RegionCaptureFixedScale.Apply(handle);
         DisableWindowTransitions();
         _request.Diagnostics?.RecordFixedScaleApplied(handle);
+
+        if (SimHarnessGuard.IsActive)
+        {
+            SimHarnessGuard.ApplyCloakedWindowGuards(this);
+            if (!SimHarnessGuard.EnsureHandleCloaked(handle))
+            {
+                AllowReuse = false;
+                throw new InvalidOperationException("SimHarnessGuard failed to cloak RegionCaptureWindow before show.");
+            }
+        }
 
         // A rehearsal opens at the real bounds, so it may only go ahead once Windows confirms the window is cloaked.
         if (_request.Prewarm && _request.Rehearsal)

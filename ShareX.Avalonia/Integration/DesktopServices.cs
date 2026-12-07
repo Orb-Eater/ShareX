@@ -78,7 +78,14 @@ public static class DesktopServices
             throw new InvalidOperationException("Application is exiting.");
         }
 
-        _serviceWindow ??= new Window { ShowInTaskbar = false, Title = "ShareX" };
+        if (_serviceWindow == null)
+        {
+            _serviceWindow = new Window { ShowInTaskbar = false, Title = "ShareX" };
+            if (SimHarnessGuard.IsActive)
+            {
+                SimHarnessGuard.ApplyCloakedWindowGuards(_serviceWindow);
+            }
+        }
         return _serviceWindow;
     }
 

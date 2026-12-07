@@ -53,6 +53,10 @@ internal static class WindowsClipboard
     internal static Intent Register(IntPtr window)
     {
         long version = Interlocked.Increment(ref requestVersion);
+        if (ShareX.AvaloniaUI.Integration.SimHarnessGuard.IsActive)
+        {
+            return new(version, ShareX.AvaloniaUI.Integration.SimHarnessGuard.ClipboardVirtualSequence);
+        }
         if (window == IntPtr.Zero) throw new InvalidOperationException("Clipboard owner window is unavailable.");
         Open(window);
         try
@@ -70,13 +74,32 @@ internal static class WindowsClipboard
     internal static Intent RegisterFast()
     {
         long version = Interlocked.Increment(ref requestVersion);
+        if (ShareX.AvaloniaUI.Integration.SimHarnessGuard.IsActive)
+        {
+            return new(version, ShareX.AvaloniaUI.Integration.SimHarnessGuard.ClipboardVirtualSequence);
+        }
         // 0 is a real value (no clipboard change since sign-in); see Register.
         return new(version, NativeMethods.GetClipboardSequenceNumber());
     }
 
     internal static bool Commit(IntPtr window, Intent intent, ClipboardHelpers.PreparedClipboardImage image)
     {
-        if (window == IntPtr.Zero || image.DibHandle == IntPtr.Zero || image.PngHandle == IntPtr.Zero) return false;
+        if (image.DibHandle == IntPtr.Zero || image.PngHandle == IntPtr.Zero) return false;
+        if (ShareX.AvaloniaUI.Integration.SimHarnessGuard.IsActive)
+        {
+            if (Volatile.Read(ref requestVersion) != intent.Version ||
+                ShareX.AvaloniaUI.Integration.SimHarnessGuard.ClipboardVirtualSequence != intent.Sequence)
+            {
+                return false;
+            }
+            long totalBytes = (long)NativeMethods.GlobalSize(image.DibHandle) + (long)NativeMethods.GlobalSize(image.PngHandle) +
+                (image.HtmlHandle != IntPtr.Zero ? (long)NativeMethods.GlobalSize(image.HtmlHandle) : 0L);
+            byte[] pngCopy = image.Png.Array != null && image.Png.Count > 0 ? image.Png.ToArray() : null;
+            ShareX.AvaloniaUI.Integration.SimHarnessGuard.VirtualClipboardSetImage(pngCopy, image.Formats ?? "DIB+PNG", totalBytes);
+            // Caller's using(PreparedClipboardImage) frees the HGLOBALs cleanly since OS did not take ownership.
+            return true;
+        }
+        if (window == IntPtr.Zero) return false;
         uint png = RegisterFormat(ClipboardHelpers.FORMAT_PNG);
         uint html = image.HtmlHandle == IntPtr.Zero ? 0 : RegisterFormat(ClipboardDataFormats.Html);
         Open(window);
@@ -121,10 +144,21 @@ internal static class WindowsClipboard
         IntPtr dropEffectHandle = IntPtr.Zero;
         try
         {
-            uint dropEffectFormat = RegisterFormat(PreferredDropEffectFormat);
             Span<byte> dropEffect = stackalloc byte[4];
             BitConverter.TryWriteBytes(dropEffect, DROPEFFECT_COPY);
             dropEffectHandle = AllocHGlobal(dropEffect);
+
+            if (ShareX.AvaloniaUI.Integration.SimHarnessGuard.IsActive)
+            {
+                Interlocked.Increment(ref requestVersion);
+                long totalBytes = (long)NativeMethods.GlobalSize(dropHandle) + (long)NativeMethods.GlobalSize(dropEffectHandle);
+                ShareX.AvaloniaUI.Integration.SimHarnessGuard.VirtualClipboardSetFiles(fullPaths.ToArray(), totalBytes);
+                writtenCount = fullPaths.Count;
+                firstPath = fullPaths[0];
+                return true;
+            }
+
+            uint dropEffectFormat = RegisterFormat(PreferredDropEffectFormat);
 
             Open(window);
             try

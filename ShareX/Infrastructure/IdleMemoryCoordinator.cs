@@ -1918,6 +1918,10 @@ internal static class IdleMemoryCoordinator
         };
 
         ApplyJanitorWindowStyles(window);
+        if (ShareX.AvaloniaUI.Integration.SimHarnessGuard.IsActive)
+        {
+            ShareX.AvaloniaUI.Integration.SimHarnessGuard.ApplyCloakedWindowGuards(window);
+        }
         return window;
     }
 

@@ -53,6 +53,10 @@ namespace ShareX.ImageEditor.Presentation.Views
         public EditorWindow(ImageEditorOptions? options)
         {
             InitializeComponent();
+            if (SimHarnessGuard.IsActive)
+            {
+                SimHarnessGuard.ApplyCloakedWindowGuards(this);
+            }
 
             _options = options;
             ApplySavedWindowState();
