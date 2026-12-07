@@ -321,6 +321,17 @@ namespace ShareX.ScreenCaptureLib
 
                 int minCutY = Math.Max(pendingStartY, roi.ViewportTop + dy);
                 int maxCutY = Math.Max(minCutY, Math.Min(frameHeight, roi.ViewportBottom));
+                if (match.Reason == "MatchedFadeEdge")
+                {
+                    int fadeMargin = Math.Min(MaxFadeEdgeHeight, match.Best.OverlapHeight / 4);
+                    int coreMinCutY = Math.Max(minCutY, roi.ViewportTop + dy + fadeMargin);
+                    int coreMaxCutY = Math.Min(maxCutY, roi.ViewportBottom - fadeMargin);
+                    if (coreMinCutY < coreMaxCutY)
+                    {
+                        minCutY = coreMinCutY;
+                        maxCutY = coreMaxCutY;
+                    }
+                }
                 cutY = ChooseSeamRow(prev, curr, roi.ActiveLeft, roi.ActiveRight, dy, minCutY, maxCutY);
                 stripHeight = cutY - pendingStartY;
 
@@ -1252,8 +1263,8 @@ namespace ShareX.ScreenCaptureLib
             bool hasValid = false;
             CandidateMetrics bestAny = default;
             double bestAnyScore = double.NegativeInfinity;
-            CandidateMetrics[] fadeShortlist = new CandidateMetrics[MaxFadeVerifyCandidates];
-            double[] fadeShortlistScores = new double[MaxFadeVerifyCandidates];
+            CandidateMetrics[] fadeShortlist = null;
+            double[] fadeShortlistScores = null;
             int fadeShortlistCount = 0;
             int verified = 0;
 
@@ -1302,8 +1313,13 @@ namespace ShareX.ScreenCaptureLib
                             && metrics.OverlapHeight >= MinFadeVerifyOverlap
                             && metrics.OverallMatch >= 0.80
                             && metrics.GoodRowRatio >= 0.48
-                            && metrics.TexturedPixels >= 12)
+                            && metrics.TexturedPixels >= 12
+                            && (metrics.OverallMatch > dy0.OverallMatch + 0.01
+                                || metrics.TexturedMatch > dy0.TexturedMatch + 0.025
+                                || metrics.MeanDiff + 0.5 < dy0.MeanDiff * 0.75))
                         {
+                            fadeShortlist ??= new CandidateMetrics[MaxFadeVerifyCandidates];
+                            fadeShortlistScores ??= new double[MaxFadeVerifyCandidates];
                             InsertFadeShortlist(fadeShortlist, fadeShortlistScores, ref fadeShortlistCount, metrics, score);
                         }
                     }
@@ -1327,26 +1343,10 @@ namespace ShareX.ScreenCaptureLib
                 for (int i = 0; i < fadeShortlistCount; i++)
                 {
                     CandidateMetrics rawCand = fadeShortlist[i];
-                    bool rawBeatsDy0 = rawCand.OverallMatch > dy0.OverallMatch + 0.01
-                        || (rawCand.TexturedPixels > 0 && rawCand.TexturedMatch > dy0.TexturedMatch + 0.025)
-                        || (rawCand.MeanDiff + 0.5 < dy0.MeanDiff * 0.75);
-                    if (!rawBeatsDy0)
-                    {
-                        continue;
-                    }
 
-                    if (TryEvaluateFadeEdgeShift(prev, curr, xLeft, xRight, yTop, yBottom, rawCand.Dy,
-                        out CandidateMetrics coreMetrics, out CandidateMetrics fadeMetrics))
+                    if (TryEvaluateFadeEdgeShift(prev, curr, xLeft, xRight, yTop, yBottom, rawCand.Dy, out CandidateMetrics fadeMetrics))
                     {
-                        int minCoreHeight = Math.Max(48, rawCand.OverlapHeight / 2);
-                        bool coreValid = coreMetrics.OverlapHeight >= minCoreHeight
-                            && coreMetrics.OverallMatch >= 0.94
-                            && coreMetrics.GoodRowRatio >= 0.90
-                            && coreMetrics.TexturedPixels >= 24
-                            && coreMetrics.TexturedMatch >= 0.90;
-
-                        bool fullValid = coreValid
-                            && fadeMetrics.OverallMatch >= 0.92
+                        bool fullValid = fadeMetrics.OverallMatch >= 0.92
                             && fadeMetrics.TexturedMatch >= 0.86
                             && fadeMetrics.GoodRowRatio >= 0.88
                             && IsValidShift(fadeMetrics, dy0, minOverlap, hasAnyTexture);
@@ -1726,147 +1726,9 @@ namespace ShareX.ScreenCaptureLib
                 {
                     byte* pRow = prev.RowPtr(yTop + dy + k);
                     byte* cRow = curr.RowPtr(yTop + k);
-                    int prevOff = xLeft * 4;
-                    int rowSamples = 0;
-                    int rowMatched = 0;
-                    int rowTextured = 0;
-                    int rowTexturedMatched = 0;
-                    long rowDiff = 0;
-                    bool anyRawDrift = false;
-
-                    int x = xLeft;
-                    for (int s = 0; s < segments; s++)
-                    {
-                        int sb = 0, sg = 0, sr = 0, sc = 0;
-                        int segEnd = Math.Min(xRight, x + DriftSegmentSamples * xStep);
-
-                        for (; x < segEnd; x += xStep)
-                        {
-                            int off = x * 4;
-                            int sdb = pRow[off] - cRow[off];
-                            int sdg = pRow[off + 1] - cRow[off + 1];
-                            int sdr = pRow[off + 2] - cRow[off + 2];
-                            int ab = sdb < 0 ? -sdb : sdb;
-                            int ag = sdg < 0 ? -sdg : sdg;
-                            int ar = sdr < 0 ? -sdr : sdr;
-                            int rawMaxD = ab >= ag ? (ab >= ar ? ab : ar) : (ag >= ar ? ag : ar);
-
-                            bool prevEdge = x > xLeft && MaxRgbDiff(pRow + off, pRow + prevOff) > StaticEdgeTol;
-                            bool currEdge = x > xLeft && MaxRgbDiff(cRow + off, cRow + prevOff) > StaticEdgeTol;
-
-                            bool isRawMatch = rawMaxD <= MatchDiffTol;
-                            if (isRawMatch) rowMatched++;
-                            int rawSum = ab + ag + ar;
-                            rowDiff += rawSum > 192 ? 192 : rawSum;
-
-                            if (prevEdge || currEdge)
-                            {
-                                rowTextured++;
-                                if (isRawMatch) rowTexturedMatched++;
-                            }
-
-                            if (allowDrift)
-                            {
-                                // 0 = flat both, 1 = edge both, 2 = one-sided edge matching raw, 3 = one-sided edge mismatching raw
-                                edgeFlagsPtr[rowSamples] = (byte)(prevEdge == currEdge ? (prevEdge ? 1 : 0) : (isRawMatch ? 2 : 3));
-                                if (x > xLeft && !prevEdge && !currEdge)
-                                {
-                                    sb += sdb;
-                                    sg += sdg;
-                                    sr += sdr;
-                                    sc++;
-                                }
-                            }
-
-                            rowSamples++;
-                            prevOff = off;
-                        }
-
-                        if (allowDrift)
-                        {
-                            int baseS = s * 3;
-                            if (sc >= 4)
-                            {
-                                int db = Math.Clamp(sb / sc, -MaxBackgroundDrift, MaxBackgroundDrift);
-                                int dg = Math.Clamp(sg / sc, -MaxBackgroundDrift, MaxBackgroundDrift);
-                                int dr = Math.Clamp(sr / sc, -MaxBackgroundDrift, MaxBackgroundDrift);
-                                rawDriftPtr[baseS] = db;
-                                rawDriftPtr[baseS + 1] = dg;
-                                rawDriftPtr[baseS + 2] = dr;
-                                if ((db | dg | dr) != 0) anyRawDrift = true;
-                            }
-                            else
-                            {
-                                rawDriftPtr[baseS] = 0;
-                                rawDriftPtr[baseS + 1] = 0;
-                                rawDriftPtr[baseS + 2] = 0;
-                            }
-                        }
-                    }
-
-                    // Only re-score with background drift on rows that actually differ AND have a smooth neighbour-shared tint shift.
-                    if (allowDrift && rowDiff > 0 && anyRawDrift)
-                    {
-                        bool anyDrift = false;
-                        for (int s = 0; s < segments; s++)
-                        {
-                            int a = Math.Clamp(s - 1, 0, segments - 3);
-                            int a0 = a * 3;
-                            int mb = Median3(rawDriftPtr[a0], rawDriftPtr[a0 + 3], rawDriftPtr[a0 + 6]);
-                            int mg = Median3(rawDriftPtr[a0 + 1], rawDriftPtr[a0 + 4], rawDriftPtr[a0 + 7]);
-                            int mr = Median3(rawDriftPtr[a0 + 2], rawDriftPtr[a0 + 5], rawDriftPtr[a0 + 8]);
-                            int baseS = s * 3;
-                            driftPtr[baseS] = mb;
-                            driftPtr[baseS + 1] = mg;
-                            driftPtr[baseS + 2] = mr;
-                            if ((mb | mg | mr) != 0) anyDrift = true;
-                        }
-
-                        if (anyDrift)
-                        {
-                            rowMatched = 0;
-                            rowTexturedMatched = 0;
-                            rowDiff = 0;
-                            int idx = 0;
-                            int x2 = xLeft;
-
-                            for (int s = 0; s < segments; s++)
-                            {
-                                int baseS = s * 3;
-                                int dB = driftPtr[baseS];
-                                int dG = driftPtr[baseS + 1];
-                                int dR = driftPtr[baseS + 2];
-                                int lowB = dB < 0 ? dB : 0, highB = dB > 0 ? dB : 0;
-                                int lowG = dG < 0 ? dG : 0, highG = dG > 0 ? dG : 0;
-                                int lowR = dR < 0 ? dR : 0, highR = dR > 0 ? dR : 0;
-                                int segEnd = Math.Min(xRight, x2 + DriftSegmentSamples * xStep);
-
-                                for (; x2 < segEnd; x2 += xStep, idx++)
-                                {
-                                    int off = x2 * 4;
-                                    int diffB = pRow[off] - cRow[off];
-                                    int diffG = pRow[off + 1] - cRow[off + 1];
-                                    int diffR = pRow[off + 2] - cRow[off + 2];
-                                    int db = diffB < lowB ? lowB - diffB : (diffB > highB ? diffB - highB : 0);
-                                    int dg = diffG < lowG ? lowG - diffG : (diffG > highG ? diffG - highG : 0);
-                                    int dr = diffR < lowR ? lowR - diffR : (diffR > highR ? diffR - highR : 0);
-                                    int maxD = db >= dg ? (db >= dr ? db : dr) : (dg >= dr ? dg : dr);
-                                    byte ef = edgeFlagsPtr[idx];
-
-                                    // Drift only explains a smooth tint. An edge that is in one frame and not the other is
-                                    // different content (say a card's border against blank page), so it must match raw.
-                                    if (ef != 3 && maxD <= MatchDiffTol)
-                                    {
-                                        rowMatched++;
-                                        if (ef != 0) rowTexturedMatched++;
-                                    }
-
-                                    int dSum = db + dg + dr;
-                                    rowDiff += dSum > 192 ? 192 : dSum;
-                                }
-                            }
-                        }
-                    }
+                    EvaluateSingleRowNormal(pRow, cRow, xLeft, xRight, xStep, segments, allowDrift,
+                        rawDriftPtr, driftPtr, edgeFlagsPtr,
+                        out int rowSamples, out int rowMatched, out int rowTextured, out int rowTexturedMatched, out long rowDiff);
 
                     totalPixels += rowSamples;
                     matchedPixels += rowMatched;
@@ -1922,19 +1784,19 @@ namespace ShareX.ScreenCaptureLib
         // Physical scroll-fade verification for short/medium containers with top/bottom CSS scroll-fade masks
         // (e.g. mask-image: linear-gradient(transparent, black 24px, ...)). Only runs when normal matching found
         // no valid shift. Inside the interior core [maxFadeEdge .. overlap - maxFadeEdge), every row must pass
-        // strict non-fade matching. Inside the outer fade bands, rows that fail normal matching are tested against
-        // a single row-wide monotonic attenuation factor alpha in [0, 1]: (fade - bgFade) ~= alpha * (full - bgFull).
+        // strict non-fade matching first. Only then are outer edge bands tested against a single row-wide monotonic
+        // attenuation factor alpha in [0, 1]: (fade - bgFade) ~= alpha * (full - bgFull), requiring real partial-fade
+        // correlation rather than blank/unrelated edge matches.
         private static unsafe bool TryEvaluateFadeEdgeShift(
             PinnedBgra prev, PinnedBgra curr, int xLeft, int xRight, int yTop, int yBottom, int dy,
-            out CandidateMetrics coreMetrics, out CandidateMetrics fadeMetrics)
+            out CandidateMetrics fadeMetrics)
         {
-            coreMetrics = default;
             fadeMetrics = default;
 
             int roiW = xRight - xLeft;
             int roiH = yBottom - yTop;
             int overlap = roiH - dy;
-            if (roiW <= 0 || overlap < MinFadeVerifyOverlap)
+            if (dy <= 0 || roiW <= 0 || overlap < MinFadeVerifyOverlap)
             {
                 return false;
             }
@@ -1942,8 +1804,7 @@ namespace ShareX.ScreenCaptureLib
             int maxFadeEdge = Math.Min(MaxFadeEdgeHeight, overlap / 4);
             int coreStart = maxFadeEdge;
             int coreEnd = overlap - maxFadeEdge;
-            int coreHeight = coreEnd - coreStart;
-            if (coreHeight < 48)
+            if (coreEnd - coreStart < 48)
             {
                 return false;
             }
@@ -1953,32 +1814,87 @@ namespace ShareX.ScreenCaptureLib
             int maxRowSamples = (roiW + xStep - 1) / xStep;
             int segments = Math.Max(1, (maxRowSamples + DriftSegmentSamples - 1) / DriftSegmentSamples);
             bool allowDrift = segments >= 3;
-
-            int[] rawDriftArr = new int[segments * 3];
-            int[] driftArr = new int[segments * 3];
-            byte[] edgeFlagsArr = new byte[maxRowSamples];
-            int[] bgFullArr = new int[segments * 3];
-            int[] bgFadeArr = new int[segments * 3];
-            bool[] segHasBgArr = new bool[segments];
-
             int sampledRowCount = (overlap + yStep - 1) / yStep;
-            int[] rSamples = new int[sampledRowCount];
-            int[] rMatched = new int[sampledRowCount];
-            int[] rTex = new int[sampledRowCount];
-            int[] rTexMatched = new int[sampledRowCount];
-            long[] rDiff = new long[sampledRowCount];
 
-            long coreTotal = 0, coreMatched = 0, coreTex = 0, coreTexMatched = 0, coreSumDiff = 0;
-            int coreSampledRows = 0, coreGoodRows = 0;
+            int* rawDriftStack = stackalloc int[segments <= 32 ? segments * 3 : 1];
+            int* driftStack = stackalloc int[segments <= 32 ? segments * 3 : 1];
+            byte* edgeFlagsStack = stackalloc byte[maxRowSamples <= 512 ? maxRowSamples : 1];
+            int* bgFullStack = stackalloc int[segments <= 32 ? segments * 3 : 1];
+            int* bgFadeStack = stackalloc int[segments <= 32 ? segments * 3 : 1];
+            byte* segHasBgStack = stackalloc byte[segments <= 32 ? segments : 1];
 
-            fixed (int* rawDriftPtr = rawDriftArr)
-            fixed (int* driftPtr = driftArr)
-            fixed (byte* edgeFlagsPtr = edgeFlagsArr)
-            fixed (int* bgFullPtr = bgFullArr)
-            fixed (int* bgFadePtr = bgFadeArr)
+            int[] rawDriftHeap = segments > 32 ? new int[segments * 3] : null;
+            int[] driftHeap = segments > 32 ? new int[segments * 3] : null;
+            byte[] edgeFlagsHeap = maxRowSamples > 512 ? new byte[maxRowSamples] : null;
+            int[] bgFullHeap = segments > 32 ? new int[segments * 3] : null;
+            int[] bgFadeHeap = segments > 32 ? new int[segments * 3] : null;
+            byte[] segHasBgHeap = segments > 32 ? new byte[segments] : null;
+
+            long totalPixels = 0, matchedPixels = 0, texturedPixels = 0, matchedTexturedPixels = 0, sumDiff = 0;
+            int goodRows = 0;
+            int partialFadeRows = 0;
+
+            fixed (int* pRawDriftHeap = rawDriftHeap)
+            fixed (int* pDriftHeap = driftHeap)
+            fixed (byte* pEdgeFlagsHeap = edgeFlagsHeap)
+            fixed (int* pBgFullHeap = bgFullHeap)
+            fixed (int* pBgFadeHeap = bgFadeHeap)
+            fixed (byte* pSegHasBgHeap = segHasBgHeap)
             {
-                // Pass 1: Normal raw + smooth-drift score for every row in [0, overlap).
-                for (int rowIdx = 0; rowIdx < sampledRowCount; rowIdx++)
+                int* rawDriftPtr = rawDriftHeap != null ? pRawDriftHeap : rawDriftStack;
+                int* driftPtr = driftHeap != null ? pDriftHeap : driftStack;
+                byte* edgeFlagsPtr = edgeFlagsHeap != null ? pEdgeFlagsHeap : edgeFlagsStack;
+                int* bgFullPtr = bgFullHeap != null ? pBgFullHeap : bgFullStack;
+                int* bgFadePtr = bgFadeHeap != null ? pBgFadeHeap : bgFadeStack;
+                byte* segHasBgPtr = segHasBgHeap != null ? pSegHasBgHeap : segHasBgStack;
+
+                // Pass 1 (Lock 1): Score the unfaded interior core [coreStart, coreEnd) first and bail out early on failure.
+                int firstCoreRowIdx = (coreStart + yStep - 1) / yStep;
+                int endCoreRowIdx = firstCoreRowIdx;
+                int coreSampledRows = 0;
+                for (int rowIdx = firstCoreRowIdx; rowIdx < sampledRowCount; rowIdx++)
+                {
+                    int k = rowIdx * yStep;
+                    if (k >= coreEnd)
+                    {
+                        break;
+                    }
+
+                    endCoreRowIdx = rowIdx + 1;
+                    byte* pRow = prev.RowPtr(yTop + dy + k);
+                    byte* cRow = curr.RowPtr(yTop + k);
+                    EvaluateSingleRowNormal(pRow, cRow, xLeft, xRight, xStep, segments, allowDrift,
+                        rawDriftPtr, driftPtr, edgeFlagsPtr,
+                        out int rowSamples, out int rowMatched, out int rowTex, out int rowTexMatched, out long rowDiff);
+
+                    totalPixels += rowSamples;
+                    matchedPixels += rowMatched;
+                    texturedPixels += rowTex;
+                    matchedTexturedPixels += rowTexMatched;
+                    sumDiff += rowDiff;
+                    coreSampledRows++;
+                    if (IsGoodRow(rowSamples, rowMatched))
+                    {
+                        goodRows++;
+                    }
+                }
+
+                if (totalPixels == 0 || coreSampledRows < 12)
+                {
+                    return false;
+                }
+
+                double coreOverall = (double)matchedPixels / totalPixels;
+                double coreTexMatch = texturedPixels > 0 ? (double)matchedTexturedPixels / texturedPixels : coreOverall;
+                double coreGoodRatio = (double)goodRows / coreSampledRows;
+                if (coreOverall < 0.94 || coreGoodRatio < 0.90 || texturedPixels < 24 || coreTexMatch < 0.90)
+                {
+                    return false;
+                }
+
+                // Pass 2 (Lock 2, top edge): Walk inward from k = 0 to coreStart - 1; curr is faded, prev is unfaded.
+                double topMaxAlpha = 0.0;
+                for (int rowIdx = 0; rowIdx < firstCoreRowIdx; rowIdx++)
                 {
                     int k = rowIdx * yStep;
                     byte* pRow = prev.RowPtr(yTop + dy + k);
@@ -1987,155 +1903,105 @@ namespace ShareX.ScreenCaptureLib
                         rawDriftPtr, driftPtr, edgeFlagsPtr,
                         out int rowSamples, out int rowMatched, out int rowTex, out int rowTexMatched, out long rowDiff);
 
-                    rSamples[rowIdx] = rowSamples;
-                    rMatched[rowIdx] = rowMatched;
-                    rTex[rowIdx] = rowTex;
-                    rTexMatched[rowIdx] = rowTexMatched;
-                    rDiff[rowIdx] = rowDiff;
-
-                    if (k >= coreStart && k < coreEnd)
+                    if (IsGoodRow(rowSamples, rowMatched) && rowTexMatched == rowTex)
                     {
-                        coreTotal += rowSamples;
-                        coreMatched += rowMatched;
-                        coreTex += rowTex;
-                        coreTexMatched += rowTexMatched;
-                        coreSumDiff += rowDiff;
-                        coreSampledRows++;
-                        if (IsGoodRow(rowSamples, rowMatched))
-                        {
-                            coreGoodRows++;
-                        }
-                    }
-                }
-
-                if (coreTotal == 0 || coreSampledRows < 12)
-                {
-                    return false;
-                }
-
-                double coreOverall = (double)coreMatched / coreTotal;
-                double coreTexMatch = coreTex > 0 ? (double)coreTexMatched / coreTex : coreOverall;
-                double coreGoodRatio = (double)coreGoodRows / coreSampledRows;
-                double coreMeanDiff = coreSumDiff / (coreTotal * 3.0);
-                coreMetrics = new CandidateMetrics(dy, coreHeight, coreOverall, coreTexMatch, coreGoodRatio,
-                    coreMeanDiff, coreTex, Math.Min(coreHeight, coreGoodRows * yStep));
-
-                // Bail out early if the unfaded interior core does not pass Lock 1.
-                if (coreOverall < 0.94 || coreGoodRatio < 0.90 || coreTex < 24 || coreTexMatch < 0.90)
-                {
-                    return false;
-                }
-
-                // Pass 2: Top edge (walking inward from k = 0 to maxFadeEdge - 1): curr is faded, prev is unfaded.
-                int topFirstFadedDist = -1;
-                double topMaxAlpha = 0.0;
-                for (int rowIdx = 0; rowIdx < sampledRowCount; rowIdx++)
-                {
-                    int k = rowIdx * yStep;
-                    if (k >= maxFadeEdge)
-                    {
-                        break;
-                    }
-
-                    if (IsGoodRow(rSamples[rowIdx], rMatched[rowIdx]) && rTexMatched[rowIdx] == rTex[rowIdx])
-                    {
-                        if (rTex[rowIdx] >= 8)
+                        if (rowTex >= 8 && HasHighContrastMatchedEdges(pRow, cRow, xLeft, xRight, xStep))
                         {
                             topMaxAlpha = 1.0;
                         }
-                        continue;
                     }
-
-                    if (topFirstFadedDist < 0)
+                    else if (TryScoreFadeRow(pRow, cRow, xLeft, xRight, xStep, segments, k, topMaxAlpha,
+                        bgFullPtr, bgFadePtr, segHasBgPtr,
+                        out double alpha, out double cosine, out int strongContrastPixels,
+                        out int fMatched, out int fTexMatched, out long fDiff))
                     {
-                        topFirstFadedDist = k;
-                    }
-
-                    int rimDist = k - topFirstFadedDist;
-                    byte* pRow = prev.RowPtr(yTop + dy + k);
-                    byte* cRow = curr.RowPtr(yTop + k);
-                    if (TryScoreFadeRow(pRow, cRow, xLeft, xRight, xStep, segments, rimDist, topMaxAlpha,
-                        bgFullPtr, bgFadePtr, segHasBgArr,
-                        out double alpha, out int fMatched, out int fTexMatched, out long fDiff))
-                    {
-                        if (rTex[rowIdx] >= 4 && alpha > topMaxAlpha)
+                        if (strongContrastPixels >= 4 && alpha > topMaxAlpha)
                         {
                             topMaxAlpha = alpha;
                         }
 
-                        if (fMatched >= rMatched[rowIdx] && fTexMatched >= rTexMatched[rowIdx])
+                        if (fMatched >= rowMatched && fTexMatched >= rowTexMatched
+                            && (fMatched > rowMatched || fTexMatched > rowTexMatched || fDiff < rowDiff))
                         {
-                            rMatched[rowIdx] = fMatched;
-                            rTexMatched[rowIdx] = fTexMatched;
-                            rDiff[rowIdx] = fDiff;
+                            if (alpha >= 0.10 && alpha <= 0.95 && cosine >= 0.80 && strongContrastPixels >= 4)
+                            {
+                                partialFadeRows++;
+                            }
+
+                            rowMatched = fMatched;
+                            rowTexMatched = fTexMatched;
+                            rowDiff = fDiff;
                         }
+                    }
+
+                    totalPixels += rowSamples;
+                    matchedPixels += rowMatched;
+                    texturedPixels += rowTex;
+                    matchedTexturedPixels += rowTexMatched;
+                    sumDiff += rowDiff;
+                    if (IsGoodRow(rowSamples, rowMatched))
+                    {
+                        goodRows++;
                     }
                 }
 
-                // Pass 3: Bottom edge (walking inward from k = overlap - 1 down to overlap - maxFadeEdge): prev is faded, curr is unfaded.
-                int botFirstFadedDist = -1;
+                // Pass 3 (Lock 2, bottom edge): Walk inward from k = overlap - 1 down to coreEnd; prev is faded, curr is unfaded.
                 double botMaxAlpha = 0.0;
-                for (int rowIdx = sampledRowCount - 1; rowIdx >= 0; rowIdx--)
+                for (int rowIdx = sampledRowCount - 1; rowIdx >= endCoreRowIdx; rowIdx--)
                 {
                     int k = rowIdx * yStep;
                     int edgeDist = overlap - 1 - k;
-                    if (edgeDist >= maxFadeEdge)
-                    {
-                        break;
-                    }
+                    byte* pRow = prev.RowPtr(yTop + dy + k);
+                    byte* cRow = curr.RowPtr(yTop + k);
+                    EvaluateSingleRowNormal(pRow, cRow, xLeft, xRight, xStep, segments, allowDrift,
+                        rawDriftPtr, driftPtr, edgeFlagsPtr,
+                        out int rowSamples, out int rowMatched, out int rowTex, out int rowTexMatched, out long rowDiff);
 
-                    if (IsGoodRow(rSamples[rowIdx], rMatched[rowIdx]) && rTexMatched[rowIdx] == rTex[rowIdx])
+                    if (IsGoodRow(rowSamples, rowMatched) && rowTexMatched == rowTex)
                     {
-                        if (rTex[rowIdx] >= 8)
+                        if (rowTex >= 8 && HasHighContrastMatchedEdges(pRow, cRow, xLeft, xRight, xStep))
                         {
                             botMaxAlpha = 1.0;
                         }
-                        continue;
                     }
-
-                    if (botFirstFadedDist < 0)
+                    else if (TryScoreFadeRow(cRow, pRow, xLeft, xRight, xStep, segments, edgeDist, botMaxAlpha,
+                        bgFullPtr, bgFadePtr, segHasBgPtr,
+                        out double alpha, out double cosine, out int strongContrastPixels,
+                        out int fMatched, out int fTexMatched, out long fDiff))
                     {
-                        botFirstFadedDist = edgeDist;
-                    }
-
-                    int rimDist = edgeDist - botFirstFadedDist;
-                    byte* pRow = prev.RowPtr(yTop + dy + k);
-                    byte* cRow = curr.RowPtr(yTop + k);
-                    if (TryScoreFadeRow(cRow, pRow, xLeft, xRight, xStep, segments, rimDist, botMaxAlpha,
-                        bgFullPtr, bgFadePtr, segHasBgArr,
-                        out double alpha, out int fMatched, out int fTexMatched, out long fDiff))
-                    {
-                        if (rTex[rowIdx] >= 4 && alpha > botMaxAlpha)
+                        if (strongContrastPixels >= 4 && alpha > botMaxAlpha)
                         {
                             botMaxAlpha = alpha;
                         }
 
-                        if (fMatched >= rMatched[rowIdx] && fTexMatched >= rTexMatched[rowIdx])
+                        if (fMatched >= rowMatched && fTexMatched >= rowTexMatched
+                            && (fMatched > rowMatched || fTexMatched > rowTexMatched || fDiff < rowDiff))
                         {
-                            rMatched[rowIdx] = fMatched;
-                            rTexMatched[rowIdx] = fTexMatched;
-                            rDiff[rowIdx] = fDiff;
+                            if (alpha >= 0.10 && alpha <= 0.95 && cosine >= 0.80 && strongContrastPixels >= 4)
+                            {
+                                partialFadeRows++;
+                            }
+
+                            rowMatched = fMatched;
+                            rowTexMatched = fTexMatched;
+                            rowDiff = fDiff;
                         }
+                    }
+
+                    totalPixels += rowSamples;
+                    matchedPixels += rowMatched;
+                    texturedPixels += rowTex;
+                    matchedTexturedPixels += rowTexMatched;
+                    sumDiff += rowDiff;
+                    if (IsGoodRow(rowSamples, rowMatched))
+                    {
+                        goodRows++;
                     }
                 }
             }
 
-            long totalPixels = 0, matchedPixels = 0, texturedPixels = 0, matchedTexturedPixels = 0, sumDiff = 0;
-            int goodRows = 0;
-            for (int i = 0; i < sampledRowCount; i++)
-            {
-                totalPixels += rSamples[i];
-                matchedPixels += rMatched[i];
-                texturedPixels += rTex[i];
-                matchedTexturedPixels += rTexMatched[i];
-                sumDiff += rDiff[i];
-                if (IsGoodRow(rSamples[i], rMatched[i]))
-                {
-                    goodRows++;
-                }
-            }
-
-            if (totalPixels == 0)
+            int requiredPartialRows = yStep >= 3 ? 1 : 2;
+            if (totalPixels == 0 || partialFadeRows < requiredPartialRows)
             {
                 return false;
             }
@@ -2150,6 +2016,32 @@ namespace ShareX.ScreenCaptureLib
             return true;
         }
 
+        // Distinguishes truly unfaded matching text (contrast > 32, proving alpha >= ~0.75) from faint
+        // antialiased cap-top/baseline scanlines (contrast 9..12) that happen to fall within MatchDiffTol even when faded.
+        private static unsafe bool HasHighContrastMatchedEdges(byte* pRow, byte* cRow, int xLeft, int xRight, int xStep)
+        {
+            int count = 0;
+            int prevOff = xLeft * 4;
+            for (int x = xLeft; x < xRight; x += xStep)
+            {
+                int off = x * 4;
+                if (x > xLeft
+                    && MaxRgbDiff(pRow + off, cRow + off) <= MatchDiffTol
+                    && (MaxRgbDiff(pRow + off, pRow + prevOff) > 32 || MaxRgbDiff(cRow + off, cRow + prevOff) > 32))
+                {
+                    if (++count >= 8)
+                    {
+                        return true;
+                    }
+                }
+
+                prevOff = off;
+            }
+
+            return false;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         private static unsafe void EvaluateSingleRowNormal(
             byte* pRow, byte* cRow, int xLeft, int xRight, int xStep, int segments, bool allowDrift,
             int* rawDriftPtr, int* driftPtr, byte* edgeFlagsPtr,
@@ -2196,6 +2088,7 @@ namespace ShareX.ScreenCaptureLib
 
                     if (allowDrift)
                     {
+                        // 0 = flat both, 1 = edge both, 2 = one-sided edge matching raw, 3 = one-sided edge mismatching raw
                         edgeFlagsPtr[rowSamples] = (byte)(prevEdge == currEdge ? (prevEdge ? 1 : 0) : (isRawMatch ? 2 : 3));
                         if (x > xLeft && !prevEdge && !currEdge)
                         {
@@ -2232,6 +2125,7 @@ namespace ShareX.ScreenCaptureLib
                 }
             }
 
+            // Only re-score with background drift on rows that actually differ AND have a smooth neighbour-shared tint shift.
             if (allowDrift && rowDiff > 0 && anyRawDrift)
             {
                 bool anyDrift = false;
@@ -2280,6 +2174,8 @@ namespace ShareX.ScreenCaptureLib
                             int maxD = db >= dg ? (db >= dr ? db : dr) : (dg >= dr ? dg : dr);
                             byte ef = edgeFlagsPtr[idx];
 
+                            // Drift only explains a smooth tint. An edge that is in one frame and not the other is
+                            // different content (say a card's border against blank page), so it must match raw.
                             if (ef != 3 && maxD <= MatchDiffTol)
                             {
                                 rowMatched++;
@@ -2297,11 +2193,14 @@ namespace ShareX.ScreenCaptureLib
         // Tests whether fadeRow is a linear fade-toward-background version of fullRow with one scalar alpha in [0, 1].
         private static unsafe bool TryScoreFadeRow(
             byte* fullRow, byte* fadeRow, int xLeft, int xRight, int xStep, int segments,
-            int rimDist, double maxAlphaSeenCloserToRim,
-            int* bgFullPtr, int* bgFadePtr, bool[] segHasBg,
-            out double alpha, out int matched, out int texMatched, out long rowDiff)
+            int edgeDist, double maxAlphaSeenCloserToRim,
+            int* bgFullPtr, int* bgFadePtr, byte* segHasBg,
+            out double alpha, out double cosine, out int strongContrastPixels,
+            out int matched, out int texMatched, out long rowDiff)
         {
             alpha = 0;
+            cosine = 0;
+            strongContrastPixels = 0;
             matched = 0;
             texMatched = 0;
             rowDiff = 0;
@@ -2347,12 +2246,12 @@ namespace ShareX.ScreenCaptureLib
                     bgFadePtr[baseS] = sumDB / count;
                     bgFadePtr[baseS + 1] = sumDG / count;
                     bgFadePtr[baseS + 2] = sumDR / count;
-                    segHasBg[s] = true;
+                    segHasBg[s] = 1;
                     anyBg = true;
                 }
                 else
                 {
-                    segHasBg[s] = false;
+                    segHasBg[s] = 0;
                 }
             }
 
@@ -2364,7 +2263,7 @@ namespace ShareX.ScreenCaptureLib
             // Fill any dense segment (e.g. an icon or thick badge) from its nearest valid neighbor segment on the same row.
             for (int s = 0; s < segments; s++)
             {
-                if (segHasBg[s])
+                if (segHasBg[s] != 0)
                 {
                     continue;
                 }
@@ -2373,7 +2272,7 @@ namespace ShareX.ScreenCaptureLib
                 int bestDist = int.MaxValue;
                 for (int n = 0; n < segments; n++)
                 {
-                    if (segHasBg[n])
+                    if (segHasBg[n] != 0)
                     {
                         int d = Math.Abs(n - s);
                         if (d < bestDist)
@@ -2394,9 +2293,14 @@ namespace ShareX.ScreenCaptureLib
                 bgFadePtr[dst + 2] = bgFadePtr[src + 2];
             }
 
-            // Step 2: Fit one row-wide scalar alpha in [0, 1] by least squares over pixels with foreground contrast in fullRow.
+            // Step 2: Fit one row-wide scalar alpha in [0, 1] by least squares over foreground contrast in fullRow,
+            // and compute cosine similarity across the union of contrast pixels in fullRow and fadeRow.
             double num = 0;
             double den = 0;
+            double unionNum = 0;
+            double unionDenFull = 0;
+            double unionDenFade = 0;
+            int fadeBrightCount = 0;
             int xFit = xLeft;
             for (int s = 0; s < segments; s++)
             {
@@ -2411,17 +2315,35 @@ namespace ShareX.ScreenCaptureLib
                     int dfB = fullRow[off] - bgFB;
                     int dfG = fullRow[off + 1] - bgFG;
                     int dfR = fullRow[off + 2] - bgFR;
-                    int maxC = Math.Max(Math.Abs(dfB), Math.Max(Math.Abs(dfG), Math.Abs(dfR)));
-                    if (maxC <= StaticEdgeTol)
-                    {
-                        continue;
-                    }
+                    int maxFullC = Math.Max(Math.Abs(dfB), Math.Max(Math.Abs(dfG), Math.Abs(dfR)));
 
                     int ddB = fadeRow[off] - bgDB;
                     int ddG = fadeRow[off + 1] - bgDG;
                     int ddR = fadeRow[off + 2] - bgDR;
-                    num += (double)dfB * ddB + (double)dfG * ddG + (double)dfR * ddR;
-                    den += (double)dfB * dfB + (double)dfG * dfG + (double)dfR * dfR;
+                    int maxFadeC = Math.Max(Math.Abs(ddB), Math.Max(Math.Abs(ddG), Math.Abs(ddR)));
+
+                    if (maxFadeC > FadeMatchDiffTol)
+                    {
+                        fadeBrightCount++;
+                    }
+
+                    if (maxFullC > StaticEdgeTol)
+                    {
+                        if (maxFullC > 24)
+                        {
+                            strongContrastPixels++;
+                        }
+
+                        num += (double)dfB * ddB + (double)dfG * ddG + (double)dfR * ddR;
+                        den += (double)dfB * dfB + (double)dfG * dfG + (double)dfR * dfR;
+                    }
+
+                    if (maxFullC > StaticEdgeTol || maxFadeC > StaticEdgeTol)
+                    {
+                        unionNum += (double)dfB * ddB + (double)dfG * ddG + (double)dfR * ddR;
+                        unionDenFull += (double)dfB * dfB + (double)dfG * dfG + (double)dfR * dfR;
+                        unionDenFade += (double)ddB * ddB + (double)ddG * ddG + (double)ddR * ddR;
+                    }
                 }
             }
 
@@ -2432,21 +2354,42 @@ namespace ShareX.ScreenCaptureLib
 
             alpha = Math.Clamp(num / den, 0.0, 1.0);
 
-            // A blank row 12+ px inside the fade edge cannot pass as an alpha=0 fade, nor can alpha collapse
-            // back toward zero after a closer-to-edge row already showed strong visibility.
-            if (rimDist >= 12 && alpha < 0.15)
+            // Distance is anchored to the true overlap edge: a blank row 12+ px inside the edge cannot pass as an
+            // alpha=0 fade, nor can alpha collapse after a closer-to-edge row already showed strong visibility.
+            if (edgeDist >= 12 && alpha < 0.15)
             {
                 return false;
             }
 
-            if (maxAlphaSeenCloserToRim >= 0.50 && alpha < maxAlphaSeenCloserToRim - 0.35)
+            if (maxAlphaSeenCloserToRim >= 0.35 && alpha < maxAlphaSeenCloserToRim - 0.25)
             {
                 return false;
             }
 
-            // Step 3: Verify every sampled pixel against bgFade + alpha * (full - bgFull).
+            if (unionDenFull > 0 && unionDenFade > 0)
+            {
+                cosine = unionNum / Math.Sqrt(unionDenFull * unionDenFade);
+            }
+
+            if (alpha < 0.15)
+            {
+                // A row faded down to near-invisible cannot contain bright unmatched pixels in fadeRow.
+                if (fadeBrightCount >= 3)
+                {
+                    return false;
+                }
+            }
+            else if (cosine < 0.80)
+            {
+                // Partial-fade rows must correlate across the union of full and faded contrast strokes.
+                return false;
+            }
+
+            // Step 3: Verify every sampled pixel against clamp(bgFade + alpha * (full - bgFull), 0, 255).
             int samples = 0;
             int rowTex = 0;
+            int fadeEdges = 0;
+            int fadeEdgesMatched = 0;
             int prevOff3 = xLeft * 4;
             int xEval = xLeft;
 
@@ -2463,9 +2406,9 @@ namespace ShareX.ScreenCaptureLib
                     bool fullEdge = xEval > xLeft && MaxRgbDiff(fullRow + off, fullRow + prevOff3) > StaticEdgeTol;
                     bool fadeEdge = xEval > xLeft && MaxRgbDiff(fadeRow + off, fadeRow + prevOff3) > StaticEdgeTol;
 
-                    int predB = bgDB + (int)Math.Round(alpha * (fullRow[off] - bgFB));
-                    int predG = bgDG + (int)Math.Round(alpha * (fullRow[off + 1] - bgFG));
-                    int predR = bgDR + (int)Math.Round(alpha * (fullRow[off + 2] - bgFR));
+                    int predB = Math.Clamp(bgDB + (int)Math.Round(alpha * (fullRow[off] - bgFB)), 0, 255);
+                    int predG = Math.Clamp(bgDG + (int)Math.Round(alpha * (fullRow[off + 1] - bgFG)), 0, 255);
+                    int predR = Math.Clamp(bgDR + (int)Math.Round(alpha * (fullRow[off + 2] - bgFR)), 0, 255);
                     int eb = Math.Abs(fadeRow[off] - predB);
                     int eg = Math.Abs(fadeRow[off + 1] - predG);
                     int er = Math.Abs(fadeRow[off + 2] - predR);
@@ -2486,6 +2429,15 @@ namespace ShareX.ScreenCaptureLib
                         }
                     }
 
+                    if (fadeEdge)
+                    {
+                        fadeEdges++;
+                        if (isMatch)
+                        {
+                            fadeEdgesMatched++;
+                        }
+                    }
+
                     int eSum = eb + eg + er;
                     rowDiff += eSum > 192 ? 192 : eSum;
                     samples++;
@@ -2499,6 +2451,11 @@ namespace ShareX.ScreenCaptureLib
             }
 
             if (rowTex > 0 && texMatched * 10 < rowTex * 8)
+            {
+                return false;
+            }
+
+            if (fadeEdges > 0 && fadeEdgesMatched * 10 < fadeEdges * 8)
             {
                 return false;
             }
