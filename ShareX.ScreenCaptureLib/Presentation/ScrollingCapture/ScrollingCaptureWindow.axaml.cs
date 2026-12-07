@@ -35,6 +35,7 @@ using ShareX.HelpersLib;
 using ShareX.Icons;
 using System;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using AvaloniaBitmap = Avalonia.Media.Imaging.Bitmap;
 using DrawingBitmap = SkiaSharp.SKBitmap;
@@ -47,8 +48,8 @@ public partial class ScrollingCaptureWindow : Window
 
     private readonly ScrollingCaptureService _service;
     private readonly Action<DrawingBitmap>? _uploadRequested;
-    private readonly Action<DrawingBitmap, Action<string?>?>? _uploadWithSavedPathRequested;
-    private readonly Func<DrawingBitmap, Task<string?>>? _saveTallTiffRequested;
+    private readonly Action<DrawingBitmap, Action<ScrollingCaptureTiffSaveResult>?>? _uploadWithSavedPathRequested;
+    private readonly Func<DrawingBitmap, Func<bool>, Task<ScrollingCaptureTiffSaveResult>>? _saveTallTiffRequested;
     private readonly Action? _playNotificationSound;
     private AvaloniaBitmap? _previewBitmap;
     private bool _captureOperation;
@@ -56,7 +57,7 @@ public partial class ScrollingCaptureWindow : Window
     private bool _isClosed;
     private int _captureGeneration;
     private string? _savedTiffPath;
-    private Task<string?>? _pendingTiffSaveTask;
+    private Task<ScrollingCaptureTiffSaveResult>? _pendingTiffSaveTask;
     private int _savingTiffGeneration = -1;
     private bool _isPanning;
     private Point _panStart;
@@ -81,8 +82,8 @@ public partial class ScrollingCaptureWindow : Window
         Action<DrawingBitmap>? uploadRequested,
         Action? playNotificationSound,
         RegionCaptureOptions? regionCaptureOptions,
-        Action<DrawingBitmap, Action<string?>?>? uploadWithSavedPathRequested,
-        Func<DrawingBitmap, Task<string?>>? saveTallTiffRequested)
+        Action<DrawingBitmap, Action<ScrollingCaptureTiffSaveResult>?>? uploadWithSavedPathRequested,
+        Func<DrawingBitmap, Func<bool>, Task<ScrollingCaptureTiffSaveResult>>? saveTallTiffRequested)
     {
         _service = new ScrollingCaptureService(options, regionCaptureOptions);
         _uploadRequested = uploadRequested;
@@ -295,7 +296,7 @@ public partial class ScrollingCaptureWindow : Window
 
     private void ResetPreview()
     {
-        _captureGeneration++;
+        Interlocked.Increment(ref _captureGeneration);
         _savedTiffPath = null;
         _pendingTiffSaveTask = null;
         PreviewImage.Source = null;
@@ -328,36 +329,48 @@ public partial class ScrollingCaptureWindow : Window
         DrawingBitmap copy = (DrawingBitmap)_service.Result.Copy();
         if (_uploadWithSavedPathRequested != null)
         {
-            int generation = _captureGeneration;
+            int generation = Volatile.Read(ref _captureGeneration);
             bool expectTiff = _service.Options.ShouldAutoSaveAsTiff(copy.Width, copy.Height);
-            TaskCompletionSource<string?>? tcs = expectTiff
-                ? new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously)
+            TaskCompletionSource<ScrollingCaptureTiffSaveResult>? tcs = expectTiff
+                ? new TaskCompletionSource<ScrollingCaptureTiffSaveResult>(TaskCreationOptions.RunContinuationsAsynchronously)
                 : null;
             if (tcs != null)
             {
                 _pendingTiffSaveTask = tcs.Task;
             }
 
-            _uploadWithSavedPathRequested.Invoke(copy, savedPath =>
+            try
             {
-                string? tiffPath = !string.IsNullOrEmpty(savedPath) &&
-                    (savedPath.EndsWith(".tif", StringComparison.OrdinalIgnoreCase) || savedPath.EndsWith(".tiff", StringComparison.OrdinalIgnoreCase))
-                    ? savedPath
-                    : null;
-                tcs?.TrySetResult(tiffPath);
-
-                if (tiffPath != null)
+                _uploadWithSavedPathRequested.Invoke(copy, saveResult =>
                 {
-                    Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+                    string? tiffPath = !string.IsNullOrEmpty(saveResult.FilePath) &&
+                        (saveResult.FilePath.EndsWith(".tif", StringComparison.OrdinalIgnoreCase) || saveResult.FilePath.EndsWith(".tiff", StringComparison.OrdinalIgnoreCase))
+                        ? saveResult.FilePath
+                        : null;
+                    ScrollingCaptureTiffSaveResult normalized = new(tiffPath, tiffPath != null && saveResult.CopiedToClipboard);
+                    tcs?.TrySetResult(normalized);
+
+                    if (tiffPath != null)
                     {
-                        if (!_isClosed && generation == _captureGeneration)
+                        Avalonia.Threading.Dispatcher.UIThread.Post(() =>
                         {
-                            _savedTiffPath = tiffPath;
-                            StatusText.Text = Localization.Strings.ScrollingCaptureWindow_Saved_tiff_copied_file;
-                        }
-                    });
-                }
-            });
+                            if (!_isClosed && Volatile.Read(ref _captureGeneration) == generation)
+                            {
+                                _savedTiffPath = tiffPath;
+                                StatusText.Text = normalized.CopiedToClipboard
+                                    ? Localization.Strings.ScrollingCaptureWindow_Saved_tiff_copied_file
+                                    : Localization.Strings.ScrollingCaptureWindow_Saved_tiff_copy_failed;
+                            }
+                        });
+                    }
+                });
+            }
+            catch (Exception ex)
+            {
+                copy.Dispose();
+                tcs?.TrySetResult(default);
+                DebugHelper.WriteException(ex, "ScrollingCapture: Failed to start upload/save task.");
+            }
         }
         else
         {
@@ -367,38 +380,39 @@ public partial class ScrollingCaptureWindow : Window
 
     private async Task CopyResultAsync()
     {
-        if (_service.Result == null || _savingTiffGeneration == _captureGeneration)
+        int generation = Volatile.Read(ref _captureGeneration);
+        if (_service.Result == null || _savingTiffGeneration == generation)
         {
             return;
         }
 
         if (_service.Options.ShouldAutoSaveAsTiff(_service.Result.Width, _service.Result.Height))
         {
-            int generation = _captureGeneration;
-            if (string.IsNullOrEmpty(_savedTiffPath) && _pendingTiffSaveTask != null)
+            Task<ScrollingCaptureTiffSaveResult>? pendingTask = _pendingTiffSaveTask;
+            if (string.IsNullOrEmpty(_savedTiffPath) && pendingTask != null)
             {
-                if (_pendingTiffSaveTask.IsCompletedSuccessfully)
+                if (pendingTask.IsCompleted)
                 {
-                    if (!string.IsNullOrEmpty(_pendingTiffSaveTask.Result))
+                    if (pendingTask.IsCompletedSuccessfully && !string.IsNullOrEmpty(pendingTask.Result.FilePath))
                     {
-                        _savedTiffPath = _pendingTiffSaveTask.Result;
+                        _savedTiffPath = pendingTask.Result.FilePath;
                     }
                 }
-                else if (!_pendingTiffSaveTask.IsCompleted)
+                else
                 {
                     _savingTiffGeneration = generation;
                     CopyButton.IsEnabled = false;
                     try
                     {
-                        string? pendingPath = await _pendingTiffSaveTask;
-                        if (_isClosed || generation != _captureGeneration)
+                        ScrollingCaptureTiffSaveResult pendingResult = await pendingTask;
+                        if (_isClosed || Volatile.Read(ref _captureGeneration) != generation)
                         {
                             return;
                         }
 
-                        if (!string.IsNullOrEmpty(pendingPath))
+                        if (!string.IsNullOrEmpty(pendingResult.FilePath))
                         {
-                            _savedTiffPath = pendingPath;
+                            _savedTiffPath = pendingResult.FilePath;
                         }
                     }
                     catch (Exception ex)
@@ -411,7 +425,7 @@ public partial class ScrollingCaptureWindow : Window
                         {
                             _savingTiffGeneration = -1;
                         }
-                        if (!_isClosed && generation == _captureGeneration)
+                        if (!_isClosed && Volatile.Read(ref _captureGeneration) == generation)
                         {
                             CopyButton.IsEnabled = !_service.IsCapturing && _service.Result != null;
                         }
@@ -424,6 +438,10 @@ public partial class ScrollingCaptureWindow : Window
                 if (ClipboardHelpers.CopyFile(_savedTiffPath))
                 {
                     StatusText.Text = Localization.Strings.ScrollingCaptureWindow_Copied_tiff_file;
+                }
+                else
+                {
+                    StatusText.Text = Localization.Strings.ScrollingCaptureWindow_Saved_tiff_copy_failed;
                 }
                 return;
             }
@@ -440,22 +458,24 @@ public partial class ScrollingCaptureWindow : Window
 
     private async Task SaveAndCopyTallTiffAsync()
     {
-        if (_service.Result == null || _saveTallTiffRequested == null || _savingTiffGeneration == _captureGeneration)
+        int generation = Volatile.Read(ref _captureGeneration);
+        if (_service.Result == null || _saveTallTiffRequested == null || _savingTiffGeneration == generation)
         {
             return;
         }
 
-        int generation = _captureGeneration;
         _savingTiffGeneration = generation;
         CopyButton.IsEnabled = false;
         StatusText.Text = Localization.Strings.ScrollingCaptureWindow_Saving_tiff;
 
         // Copy synchronously before awaiting so closing the window cannot dispose the bitmap while encoding.
         DrawingBitmap copy = (DrawingBitmap)_service.Result.Copy();
-        Task<string?> saveTask;
+        Task<ScrollingCaptureTiffSaveResult> saveTask;
         try
         {
-            saveTask = _saveTallTiffRequested(copy);
+            // Remains true if the window closes mid-save (OnClosed does not bump _captureGeneration),
+            // and turns false only if a newer capture starts via ResetPreview().
+            saveTask = _saveTallTiffRequested(copy, () => Volatile.Read(ref _captureGeneration) == generation);
         }
         catch (Exception ex)
         {
@@ -465,7 +485,7 @@ public partial class ScrollingCaptureWindow : Window
             {
                 _savingTiffGeneration = -1;
             }
-            if (!_isClosed && generation == _captureGeneration)
+            if (!_isClosed && Volatile.Read(ref _captureGeneration) == generation)
             {
                 StatusText.Text = Localization.Strings.ScrollingCaptureWindow_Save_tiff_failed;
                 CopyButton.IsEnabled = !_service.IsCapturing && _service.Result != null;
@@ -477,16 +497,18 @@ public partial class ScrollingCaptureWindow : Window
 
         try
         {
-            string? savedPath = await saveTask;
-            if (_isClosed || generation != _captureGeneration)
+            ScrollingCaptureTiffSaveResult result = await saveTask;
+            if (_isClosed || Volatile.Read(ref _captureGeneration) != generation)
             {
                 return;
             }
 
-            if (!string.IsNullOrEmpty(savedPath) && File.Exists(savedPath))
+            if (!string.IsNullOrEmpty(result.FilePath) && File.Exists(result.FilePath))
             {
-                _savedTiffPath = savedPath;
-                StatusText.Text = Localization.Strings.ScrollingCaptureWindow_Saved_tiff_copied_file;
+                _savedTiffPath = result.FilePath;
+                StatusText.Text = result.CopiedToClipboard
+                    ? Localization.Strings.ScrollingCaptureWindow_Saved_tiff_copied_file
+                    : Localization.Strings.ScrollingCaptureWindow_Saved_tiff_copy_failed;
             }
             else
             {
@@ -496,7 +518,7 @@ public partial class ScrollingCaptureWindow : Window
         catch (Exception ex)
         {
             DebugHelper.WriteException(ex, "ScrollingCapture: TIFF auto-save failed.");
-            if (!_isClosed && generation == _captureGeneration)
+            if (!_isClosed && Volatile.Read(ref _captureGeneration) == generation)
             {
                 StatusText.Text = Localization.Strings.ScrollingCaptureWindow_Save_tiff_failed;
             }
@@ -507,7 +529,7 @@ public partial class ScrollingCaptureWindow : Window
             {
                 _savingTiffGeneration = -1;
             }
-            if (!_isClosed && generation == _captureGeneration)
+            if (!_isClosed && Volatile.Read(ref _captureGeneration) == generation)
             {
                 CopyButton.IsEnabled = !_service.IsCapturing && _service.Result != null;
             }

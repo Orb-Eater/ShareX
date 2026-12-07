@@ -323,6 +323,9 @@ namespace ShareX.ScreenCaptureLib.Localization {
         public static string ScrollingCaptureWindow_Saved_tiff_copied_file {
             get { return ResourceManager.GetString("ScrollingCaptureWindow_Saved_tiff_copied_file", resourceCulture); }
         }
+        public static string ScrollingCaptureWindow_Saved_tiff_copy_failed {
+            get { return ResourceManager.GetString("ScrollingCaptureWindow_Saved_tiff_copy_failed", resourceCulture); }
+        }
         public static string ScrollingCaptureWindow_Copied_tiff_file {
             get { return ResourceManager.GetString("ScrollingCaptureWindow_Copied_tiff_file", resourceCulture); }
         }

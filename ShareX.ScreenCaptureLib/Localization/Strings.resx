@@ -599,6 +599,9 @@
   <data name="ScrollingCaptureWindow_Saved_tiff_copied_file" xml:space="preserve">
     <value>Saved .tif and copied file to clipboard</value>
   </data>
+  <data name="ScrollingCaptureWindow_Saved_tiff_copy_failed" xml:space="preserve">
+    <value>Saved .tif (clipboard copy failed)</value>
+  </data>
   <data name="ScrollingCaptureWindow_Copied_tiff_file" xml:space="preserve">
     <value>Copied .tif file to clipboard</value>
   </data>
