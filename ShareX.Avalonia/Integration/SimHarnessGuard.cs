@@ -33,10 +33,12 @@ using System.Threading;
 namespace ShareX.AvaloniaUI.Integration;
 
 /// <summary>
-/// Opt-in zero-interference isolation guard for automated WinSta0\Default simulation and benchmark runs.
-/// Strictly inactive unless SHAREX_SIM_HARNESS=1 is set at process launch (zero overhead in normal runs).
-/// Virtualizes WinSta0-global state (ClipCursor, SetCursorPos, SendInput, OS Clipboard, focus grabs, LL hooks)
-/// and enforces fail-closed DWMWA_CLOAK + WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW on windows.
+/// Opt-in zero-interference isolation guard for automated WinSta0\Default simulation and benchmark runs
+/// (scoped to ShareXSimBench and guarded ShareX windows: RegionCaptureWindow, EditorWindow,
+/// ScrollingCaptureWindow, ScrollingCaptureRegionWindow, DesktopServices._serviceWindow, and IdleMemoryCoordinator
+/// janitor windows). Strictly inactive unless SHAREX_SIM_HARNESS=1 is set at process launch (zero overhead in
+/// normal runs). Virtualizes WinSta0-global state (ClipCursor, SetCursorPos, SendInput, OS Clipboard, focus grabs,
+/// LL hooks) and enforces fail-closed DWMWA_CLOAK + WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW.
 /// </summary>
 public static class SimHarnessGuard
 {
@@ -52,8 +54,11 @@ public static class SimHarnessGuard
     private const uint WmMouseActivate = 0x0021;
     private const uint WmWindowPosChanging = 0x0046;
     private const uint WmNcHitTest = 0x0084;
+    private const uint SwpNoSize = 0x0001;
+    private const uint SwpNoMove = 0x0002;
     private const uint SwpNoZOrder = 0x0004;
     private const uint SwpNoActivate = 0x0010;
+    private const uint SwpFrameChanged = 0x0020;
     private const uint SwpShowWindow = 0x0040;
     private const int MouseActivateNoActivate = 3;
     private const int DwmwaCloak = 13;
@@ -149,13 +154,14 @@ public static class SimHarnessGuard
             _virtualClipboardFiles = null;
             _lastVirtualClipboardFormats = "";
             _lastVirtualClipboardBytes = 0;
+            Interlocked.Increment(ref _clipboardVirtualClearCount);
+            Interlocked.Increment(ref _clipboardVirtualSequence);
         }
-        Interlocked.Increment(ref _clipboardVirtualClearCount);
-        Interlocked.Increment(ref _clipboardVirtualSequence);
     }
 
-    public static void VirtualClipboardSetText(string text)
+    public static bool VirtualClipboardSetText(string? text)
     {
+        if (string.IsNullOrEmpty(text)) return false;
         lock (ClipboardLock)
         {
             _virtualClipboardText = text;
@@ -163,9 +169,10 @@ public static class SimHarnessGuard
             _virtualClipboardFiles = null;
             _lastVirtualClipboardFormats = "Text";
             _lastVirtualClipboardBytes = text.Length * 2L;
+            Interlocked.Increment(ref _clipboardVirtualWriteCount);
+            Interlocked.Increment(ref _clipboardVirtualSequence);
         }
-        Interlocked.Increment(ref _clipboardVirtualWriteCount);
-        Interlocked.Increment(ref _clipboardVirtualSequence);
+        return true;
     }
 
     public static string? VirtualClipboardGetText()
@@ -174,18 +181,39 @@ public static class SimHarnessGuard
         lock (ClipboardLock) { return _virtualClipboardText; }
     }
 
-    public static void VirtualClipboardSetImage(byte[]? pngBytes, string formats, long totalBytes)
+    public static bool VirtualClipboardSetImage(byte[]? pngBytes, string formats, long totalBytes)
     {
+        if ((pngBytes == null || pngBytes.Length == 0) && totalBytes <= 0) return false;
         lock (ClipboardLock)
         {
             _virtualClipboardText = null;
             _virtualClipboardPng = pngBytes != null ? (byte[])pngBytes.Clone() : null;
             _virtualClipboardFiles = null;
-            _lastVirtualClipboardFormats = formats;
+            _lastVirtualClipboardFormats = formats ?? "";
             _lastVirtualClipboardBytes = totalBytes;
+            Interlocked.Increment(ref _clipboardVirtualWriteCount);
+            Interlocked.Increment(ref _clipboardVirtualSequence);
         }
-        Interlocked.Increment(ref _clipboardVirtualWriteCount);
-        Interlocked.Increment(ref _clipboardVirtualSequence);
+        return true;
+    }
+
+    public static bool TryCommitVirtualClipboardImage(uint expectedSequence, byte[]? pngBytes, string formats, long totalBytes)
+    {
+        lock (ClipboardLock)
+        {
+            if (unchecked((uint)Volatile.Read(ref _clipboardVirtualSequence)) != expectedSequence)
+            {
+                return false;
+            }
+            _virtualClipboardText = null;
+            _virtualClipboardPng = pngBytes != null ? (byte[])pngBytes.Clone() : null;
+            _virtualClipboardFiles = null;
+            _lastVirtualClipboardFormats = formats ?? "";
+            _lastVirtualClipboardBytes = totalBytes;
+            Interlocked.Increment(ref _clipboardVirtualWriteCount);
+            Interlocked.Increment(ref _clipboardVirtualSequence);
+            return true;
+        }
     }
 
     public static byte[]? VirtualClipboardGetImage()
@@ -194,8 +222,9 @@ public static class SimHarnessGuard
         lock (ClipboardLock) { return _virtualClipboardPng != null ? (byte[])_virtualClipboardPng.Clone() : null; }
     }
 
-    public static void VirtualClipboardSetFiles(string[] paths, long totalBytes)
+    public static bool VirtualClipboardSetFiles(string[]? paths, long totalBytes)
     {
+        if (paths == null || paths.Length == 0) return false;
         lock (ClipboardLock)
         {
             _virtualClipboardText = null;
@@ -203,9 +232,10 @@ public static class SimHarnessGuard
             _virtualClipboardFiles = (string[])paths.Clone();
             _lastVirtualClipboardFormats = "CF_HDROP";
             _lastVirtualClipboardBytes = totalBytes;
+            Interlocked.Increment(ref _clipboardVirtualWriteCount);
+            Interlocked.Increment(ref _clipboardVirtualSequence);
         }
-        Interlocked.Increment(ref _clipboardVirtualWriteCount);
-        Interlocked.Increment(ref _clipboardVirtualSequence);
+        return true;
     }
 
     public static string[]? VirtualClipboardGetFiles()
@@ -231,13 +261,14 @@ public static class SimHarnessGuard
 
     /// <summary>
     /// Enforces DWMWA_CLOAK + WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW and click/activation blocking
-    /// on an Avalonia window before it is ever shown on WinSta0\Default.
+    /// on an Avalonia window before it is ever shown on WinSta0\Default. Returns true when either no HWND exists yet
+    /// (guarded via WndProc/styles callbacks) or the existing HWND was cloaked and verified.
     /// </summary>
-    public static void ApplyCloakedWindowGuards(Window window)
+    public static bool ApplyCloakedWindowGuards(Window window)
     {
         if (!IsActive || !OperatingSystem.IsWindows() || window == null)
         {
-            return;
+            return true;
         }
 
         window.ShowActivated = false;
@@ -255,10 +286,7 @@ public static class SimHarnessGuard
         }
 
         IntPtr handle = window.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
-        if (handle != IntPtr.Zero)
-        {
-            EnsureHandleCloaked(handle);
-        }
+        return handle == IntPtr.Zero || EnsureHandleCloaked(handle);
     }
 
     public static bool EnsureWindowCloakedAndVerified(Window window)
@@ -340,7 +368,10 @@ public static class SimHarnessGuard
 
         if (msg == WmShowWindow && wParam != IntPtr.Zero)
         {
-            EnsureHandleCloaked(hWnd);
+            if (!EnsureHandleCloaked(hWnd))
+            {
+                Interlocked.Increment(ref _cloakVerificationFailedCount);
+            }
         }
         else if (msg == WmWindowPosChanging && lParam != IntPtr.Zero)
         {
@@ -348,7 +379,12 @@ public static class SimHarnessGuard
             wp->flags |= SwpNoActivate;
             if ((wp->flags & SwpShowWindow) != 0)
             {
-                EnsureHandleCloaked(hWnd);
+                if (!EnsureHandleCloaked(hWnd))
+                {
+                    // Fail closed: suppress showing an uncloaked window on WinSta0\Default.
+                    wp->flags &= ~SwpShowWindow;
+                    Interlocked.Increment(ref _cloakVerificationFailedCount);
+                }
             }
             if ((wp->flags & SwpNoZOrder) == 0 && wp->hwndInsertAfter == HwndTopmost)
             {
@@ -366,6 +402,8 @@ public static class SimHarnessGuard
         if (desired != current)
         {
             SetWindowLongPtr(handle, GwlExStyle, new IntPtr(desired));
+            SetWindowPos(handle, IntPtr.Zero, 0, 0, 0, 0,
+                SwpNoMove | SwpNoSize | SwpNoZOrder | SwpNoActivate | SwpFrameChanged);
         }
     }
 
@@ -392,4 +430,8 @@ public static class SimHarnessGuard
 
     [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
     private static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
 }

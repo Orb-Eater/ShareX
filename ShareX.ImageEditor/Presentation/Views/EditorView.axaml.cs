@@ -35,6 +35,7 @@ using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using ShareX.AvaloniaUI.Controls;
+using ShareX.AvaloniaUI.Integration;
 using ShareX.ImageEditor.Core.Annotations;
 using ShareX.ImageEditor.Core.Editor;
 using ShareX.ImageEditor.Integration;
@@ -2326,18 +2327,26 @@ namespace ShareX.ImageEditor.Presentation.Views
 
             try
             {
-                var topLevel = TopLevel.GetTopLevel(this);
-                if (topLevel?.Clipboard != null)
+                string? text = null;
+                if (SimHarnessGuard.IsActive)
                 {
-                    var text = await topLevel.Clipboard.TryGetTextAsync();
-                    if (!string.IsNullOrWhiteSpace(text))
+                    text = SimHarnessGuard.VirtualClipboardGetText();
+                }
+                else
+                {
+                    var topLevel = TopLevel.GetTopLevel(this);
+                    if (topLevel?.Clipboard != null)
                     {
-                        text = text.Trim();
-                        if (Uri.TryCreate(text, UriKind.Absolute, out var uri) &&
-                            (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
-                        {
-                            clipboardUrl = text;
-                        }
+                        text = await topLevel.Clipboard.TryGetTextAsync();
+                    }
+                }
+                if (!string.IsNullOrWhiteSpace(text))
+                {
+                    text = text.Trim();
+                    if (Uri.TryCreate(text, UriKind.Absolute, out var uri) &&
+                        (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
+                    {
+                        clipboardUrl = text;
                     }
                 }
             }
@@ -2358,6 +2367,22 @@ namespace ShareX.ImageEditor.Presentation.Views
         private async void OnLoadFromClipboardRequested(object? sender, EventArgs e)
         {
             if (DataContext is not MainViewModel vm) return;
+            if (SimHarnessGuard.IsActive)
+            {
+                byte[]? pngBytes = SimHarnessGuard.VirtualClipboardGetImage();
+                if (pngBytes is { Length: > 0 })
+                {
+                    var skBitmap = SKBitmap.Decode(pngBytes);
+                    if (skBitmap != null)
+                    {
+                        vm.CloseModalCommand.Execute(null);
+                        LoadBitmapIntoEditor(vm, skBitmap, null);
+                        return;
+                    }
+                }
+                ShowStartScreenStatus(vm, Strings.EditorView_FailedToLoadImageFromClipboard);
+                return;
+            }
 
             var topLevel = TopLevel.GetTopLevel(this);
             if (topLevel?.Clipboard == null)
@@ -2626,6 +2651,17 @@ namespace ShareX.ImageEditor.Presentation.Views
         {
             if (DataContext is not MainViewModel vm) return;
             if (vm.HasHostCopyHandler) return;
+
+            if (SimHarnessGuard.IsActive)
+            {
+                using var virtBmp = GetSnapshot();
+                if (virtBmp == null) return;
+                using var virtImg = SKImage.FromBitmap(virtBmp);
+                using var virtEncoded = virtImg.Encode(SKEncodedImageFormat.Png, 100);
+                byte[] virtBytes = virtEncoded.ToArray();
+                SimHarnessGuard.VirtualClipboardSetImage(virtBytes, "PNG", virtBytes.Length);
+                return;
+            }
 
             TopLevel? topLevel = TopLevel.GetTopLevel(this);
             IClipboard? clipboard = topLevel?.Clipboard;

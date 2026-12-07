@@ -94,6 +94,10 @@ public partial class ScrollingCaptureWindow : Window
         _playNotificationSound = playNotificationSound;
 
         InitializeComponent();
+        if (ShareX.AvaloniaUI.Integration.SimHarnessGuard.IsActive)
+        {
+            ShareX.AvaloniaUI.Integration.SimHarnessGuard.ApplyCloakedWindowGuards(this);
+        }
         RequestedThemeVariant = ThemeManager.GetCurrentTheme();
         ScrollMethodInput.ItemsSource = Helpers.GetLocalizedEnumDescriptions<ScrollMethod>();
         WindowState = Avalonia.Controls.WindowState.Minimized;

@@ -73,6 +73,10 @@ public partial class ScrollingCaptureRegionWindow : Window
         }
 
         InitializeComponent();
+        if (ShareX.AvaloniaUI.Integration.SimHarnessGuard.IsActive)
+        {
+            ShareX.AvaloniaUI.Integration.SimHarnessGuard.ApplyCloakedWindowGuards(this);
+        }
         Position = _initialPosition;
         ConfigureGeometry(1);
 
