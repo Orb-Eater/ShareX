@@ -40,43 +40,67 @@ internal static class AvaloniaClipboard
     private static IClipboard Clipboard => DesktopServices.GetWindow().Clipboard ??
         throw new PlatformNotSupportedException("Clipboard access is unavailable.");
 
-    public static bool Clear() => DesktopServices.Run(async () => { await Clipboard.ClearAsync(); return true; });
-    public static string GetText() => DesktopServices.Run(() => Clipboard.TryGetTextAsync());
-    public static bool SetText(string text) => DesktopServices.Run(async () =>
+    public static bool Clear()
     {
-        await Clipboard.SetTextAsync(text);
-        await Clipboard.FlushAsync();
-        return true;
-    });
-
-    public static string[] GetFiles() => DesktopServices.Run(async () =>
-        (await Clipboard.TryGetFilesAsync())?.Select(x => x.TryGetLocalPath()).Where(x => !string.IsNullOrEmpty(x)).ToArray());
-
-    public static bool SetFiles(string[] paths) => DesktopServices.Run(async () =>
+        if (SimHarnessGuard.IsActive) { SimHarnessGuard.VirtualClipboardClear(); return true; }
+        return DesktopServices.Run(async () => { await Clipboard.ClearAsync(); return true; });
+    }
+    public static string GetText()
     {
-        IStorageProvider storage = DesktopServices.GetWindow().StorageProvider;
-        List<IStorageItem> files = new();
-        foreach (string path in paths)
+        if (SimHarnessGuard.IsActive) return SimHarnessGuard.VirtualClipboardGetText();
+        return DesktopServices.Run(() => Clipboard.TryGetTextAsync());
+    }
+    public static bool SetText(string text)
+    {
+        if (SimHarnessGuard.IsActive) { SimHarnessGuard.VirtualClipboardSetText(text); return true; }
+        return DesktopServices.Run(async () =>
         {
-            IStorageItem file = Directory.Exists(path)
-                ? await storage.TryGetFolderFromPathAsync(path) : await storage.TryGetFileFromPathAsync(path);
-            if (file != null) files.Add(file);
-        }
-        if (files.Count == 0) return false;
-        await Clipboard.SetFilesAsync(files);
-        await Clipboard.FlushAsync();
-        return true;
-    });
+            await Clipboard.SetTextAsync(text);
+            await Clipboard.FlushAsync();
+            return true;
+        });
+    }
 
-    public static bool SetImage(byte[] png, string html) => DesktopServices.Run(async () =>
+    public static string[] GetFiles()
     {
-        OwnedImageTransfer owned = CreateImageTransfer(png, html);
-        try { await Clipboard.SetDataAsync(owned); }
-        catch { owned.Dispose(); throw; }
-        // Ownership has passed to Avalonia even if persisting the clipboard fails.
-        await Clipboard.FlushAsync();
-        return true;
-    });
+        if (SimHarnessGuard.IsActive) return SimHarnessGuard.VirtualClipboardGetFiles();
+        return DesktopServices.Run(async () =>
+            (await Clipboard.TryGetFilesAsync())?.Select(x => x.TryGetLocalPath()).Where(x => !string.IsNullOrEmpty(x)).ToArray());
+    }
+
+    public static bool SetFiles(string[] paths)
+    {
+        if (SimHarnessGuard.IsActive) { SimHarnessGuard.VirtualClipboardSetFiles(paths, paths?.Sum(p => (p?.Length ?? 0) * 2L) ?? 0L); return paths is { Length: > 0 }; }
+        return DesktopServices.Run(async () =>
+        {
+            IStorageProvider storage = DesktopServices.GetWindow().StorageProvider;
+            List<IStorageItem> files = new();
+            foreach (string path in paths)
+            {
+                IStorageItem file = Directory.Exists(path)
+                    ? await storage.TryGetFolderFromPathAsync(path) : await storage.TryGetFileFromPathAsync(path);
+                if (file != null) files.Add(file);
+            }
+            if (files.Count == 0) return false;
+            await Clipboard.SetFilesAsync(files);
+            await Clipboard.FlushAsync();
+            return true;
+        });
+    }
+
+    public static bool SetImage(byte[] png, string html)
+    {
+        if (SimHarnessGuard.IsActive) { SimHarnessGuard.VirtualClipboardSetImage(png, "PNG" + (html != null ? "+HTML" : ""), png?.Length ?? 0); return png is { Length: > 0 }; }
+        return DesktopServices.Run(async () =>
+        {
+            OwnedImageTransfer owned = CreateImageTransfer(png, html);
+            try { await Clipboard.SetDataAsync(owned); }
+            catch { owned.Dispose(); throw; }
+            // Ownership has passed to Avalonia even if persisting the clipboard fails.
+            await Clipboard.FlushAsync();
+            return true;
+        });
+    }
 
     private static OwnedImageTransfer CreateImageTransfer(byte[] png, string html)
     {
@@ -96,31 +120,61 @@ internal static class AvaloniaClipboard
         catch { ((IDisposable)transfer).Dispose(); bitmap.Dispose(); throw; }
     }
 
-    public static bool Contains(string kind) => DesktopServices.Run(async () =>
+    public static bool Contains(string kind)
     {
-        IReadOnlyList<DataFormat> formats = await Clipboard.GetDataFormatsAsync();
-        return kind switch
+        if (SimHarnessGuard.IsActive)
         {
-            ClipboardDataFormats.Text => formats.Contains(DataFormat.Text),
-            ClipboardDataFormats.FileDrop => formats.Contains(DataFormat.File),
-            ClipboardDataFormats.Bitmap => formats.Contains(DataFormat.Bitmap) ||
-                formats.Any(x => x.Identifier is "PNG" or "image/png" or "CF_DIB" or "CF_DIBV5"),
-            _ => formats.Any(x => x.Identifier.Equals(kind, StringComparison.OrdinalIgnoreCase))
-        };
-    });
+            return kind switch
+            {
+                ClipboardDataFormats.Text => SimHarnessGuard.VirtualClipboardHasText(),
+                ClipboardDataFormats.FileDrop => SimHarnessGuard.VirtualClipboardHasFiles(),
+                ClipboardDataFormats.Bitmap => SimHarnessGuard.VirtualClipboardHasImage(),
+                _ => false
+            };
+        }
+        return DesktopServices.Run(async () =>
+        {
+            IReadOnlyList<DataFormat> formats = await Clipboard.GetDataFormatsAsync();
+            return kind switch
+            {
+                ClipboardDataFormats.Text => formats.Contains(DataFormat.Text),
+                ClipboardDataFormats.FileDrop => formats.Contains(DataFormat.File),
+                ClipboardDataFormats.Bitmap => formats.Contains(DataFormat.Bitmap) ||
+                    formats.Any(x => x.Identifier is "PNG" or "image/png" or "CF_DIB" or "CF_DIBV5"),
+                _ => formats.Any(x => x.Identifier.Equals(kind, StringComparison.OrdinalIgnoreCase))
+            };
+        });
+    }
 
-    public static byte[] GetImage() => DesktopServices.Run(async () =>
+    public static byte[] GetImage()
     {
-        byte[] png = await Clipboard.TryGetValueAsync(DataFormat.CreateBytesPlatformFormat(OperatingSystem.IsWindows() ? "PNG" : "image/png"));
-        if (png != null) return png;
-        using AvaloniaBitmap bitmap = await Clipboard.TryGetBitmapAsync();
-        if (bitmap == null) return null;
-        using MemoryStream stream = new();
-        bitmap.Save(stream, Avalonia.Media.Imaging.PngBitmapEncoderOptions.Default);
-        return stream.ToArray();
-    });
+        if (SimHarnessGuard.IsActive) return SimHarnessGuard.VirtualClipboardGetImage();
+        return DesktopServices.Run(async () =>
+        {
+            byte[] png = await Clipboard.TryGetValueAsync(DataFormat.CreateBytesPlatformFormat(OperatingSystem.IsWindows() ? "PNG" : "image/png"));
+            if (png != null) return png;
+            using AvaloniaBitmap bitmap = await Clipboard.TryGetBitmapAsync();
+            if (bitmap == null) return null;
+            using MemoryStream stream = new();
+            bitmap.Save(stream, Avalonia.Media.Imaging.PngBitmapEncoderOptions.Default);
+            return stream.ToArray();
+        });
+    }
 
-    public static ClipboardData Capture() => DesktopServices.Run(async () =>
+    public static ClipboardData Capture()
+    {
+        if (SimHarnessGuard.IsActive)
+        {
+            ClipboardData virtualSnap = new();
+            string text = SimHarnessGuard.VirtualClipboardGetText();
+            if (text != null) virtualSnap.SetData(ClipboardDataFormats.UnicodeText, text);
+            byte[] png = SimHarnessGuard.VirtualClipboardGetImage();
+            if (png != null) virtualSnap.SetData(ClipboardHelpers.FORMAT_PNG, png);
+            string[] files = SimHarnessGuard.VirtualClipboardGetFiles();
+            if (files != null) virtualSnap.SetData(ClipboardDataFormats.FileDrop, files);
+            return virtualSnap;
+        }
+        return DesktopServices.Run(async () =>
     {
         ClipboardData snapshot = new();
         using IAsyncDataTransfer transfer = await Clipboard.TryGetDataAsync();
@@ -161,7 +215,8 @@ internal static class AvaloniaClipboard
             catch (Exception exception) { DebugHelper.WriteException(exception, $"Unable to read clipboard format {name}."); }
         }
         return snapshot;
-    });
+        });
+    }
 
     // Avalonia owns a posted transfer until the clipboard changes. Keep its bitmap
     // alive for lazy requests (X11/Wayland), and release it with the transfer.

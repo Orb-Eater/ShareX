@@ -241,6 +241,12 @@ public static class RegionCaptureIntegration
 
     private static void EnsureEscapeHookStarted()
     {
+        if (SimHarnessGuard.IsActive)
+        {
+            SimHarnessGuard.RecordEscapeHookBlocked();
+            return;
+        }
+
         if (!OperatingSystem.IsWindows() ||
             Avalonia.Application.Current?.ApplicationLifetime is not Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime)
         {

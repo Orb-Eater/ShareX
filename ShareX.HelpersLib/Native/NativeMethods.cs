@@ -53,8 +53,18 @@ namespace ShareX.HelpersLib
         [DllImport("user32.dll")]
         public static extern bool AnimateWindow(IntPtr hwnd, int time, AnimateWindowFlags flags);
 
-        [DllImport("user32.dll")]
-        public static extern bool BringWindowToTop(IntPtr hWnd);
+        [DllImport("user32.dll", EntryPoint = "BringWindowToTop")]
+        private static extern bool BringWindowToTopNative(IntPtr hWnd);
+
+        public static bool BringWindowToTop(IntPtr hWnd)
+        {
+            if (ShareX.AvaloniaUI.Integration.SimHarnessGuard.IsActive)
+            {
+                ShareX.AvaloniaUI.Integration.SimHarnessGuard.RecordFocusCallBlocked();
+                return true;
+            }
+            return BringWindowToTopNative(hWnd);
+        }
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -150,13 +160,33 @@ namespace ShareX.HelpersLib
         [DllImport("user32.dll", CharSet = CharSet.Auto, ExactSpelling = true, CallingConvention = CallingConvention.Winapi)]
         public static extern short GetKeyState(int keyCode);
 
-        [DllImport("user32.dll")]
+        [DllImport("user32.dll", EntryPoint = "ClipCursor")]
         [return: MarshalAs(UnmanagedType.Bool)]
-        public static extern bool ClipCursor(in RECT rectangle);
+        private static extern bool ClipCursorRectNative(in RECT rectangle);
 
-        [DllImport("user32.dll")]
+        [DllImport("user32.dll", EntryPoint = "ClipCursor")]
         [return: MarshalAs(UnmanagedType.Bool)]
-        public static extern bool ClipCursor(IntPtr rectangle);
+        private static extern bool ClipCursorPtrNative(IntPtr rectangle);
+
+        public static bool ClipCursor(in RECT rectangle)
+        {
+            if (ShareX.AvaloniaUI.Integration.SimHarnessGuard.IsActive)
+            {
+                ShareX.AvaloniaUI.Integration.SimHarnessGuard.RecordClipCursorBlocked();
+                return true;
+            }
+            return ClipCursorRectNative(in rectangle);
+        }
+
+        public static bool ClipCursor(IntPtr rectangle)
+        {
+            if (ShareX.AvaloniaUI.Integration.SimHarnessGuard.IsActive)
+            {
+                ShareX.AvaloniaUI.Integration.SimHarnessGuard.RecordClipCursorBlocked();
+                return true;
+            }
+            return ClipCursorPtrNative(rectangle);
+        }
 
         [DllImport("user32.dll", CharSet = CharSet.Auto, ExactSpelling = true)]
         public static extern IntPtr GetParent(IntPtr hWnd);
@@ -247,11 +277,31 @@ namespace ShareX.HelpersLib
         [DllImport("user32.dll")]
         public static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
 
-        [DllImport("user32.dll")]
-        public static extern uint SendInput(uint nInputs, ref INPUT pInputs, int cbSize);
+        [DllImport("user32.dll", EntryPoint = "SendInput")]
+        private static extern uint SendInputRefNative(uint nInputs, ref INPUT pInputs, int cbSize);
 
-        [DllImport("user32.dll")]
-        public static extern uint SendInput(uint nInputs, [MarshalAs(UnmanagedType.LPArray), In] INPUT[] pInputs, int cbSize);
+        [DllImport("user32.dll", EntryPoint = "SendInput")]
+        private static extern uint SendInputArrayNative(uint nInputs, [MarshalAs(UnmanagedType.LPArray), In] INPUT[] pInputs, int cbSize);
+
+        public static uint SendInput(uint nInputs, ref INPUT pInputs, int cbSize)
+        {
+            if (ShareX.AvaloniaUI.Integration.SimHarnessGuard.IsActive)
+            {
+                ShareX.AvaloniaUI.Integration.SimHarnessGuard.RecordSendInputBlocked();
+                return nInputs;
+            }
+            return SendInputRefNative(nInputs, ref pInputs, cbSize);
+        }
+
+        public static uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize)
+        {
+            if (ShareX.AvaloniaUI.Integration.SimHarnessGuard.IsActive)
+            {
+                ShareX.AvaloniaUI.Integration.SimHarnessGuard.RecordSendInputBlocked();
+                return nInputs;
+            }
+            return SendInputArrayNative(nInputs, pInputs, cbSize);
+        }
 
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         public static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
@@ -268,15 +318,45 @@ namespace ShareX.HelpersLib
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         public static extern IntPtr SendMessageTimeout(IntPtr hWnd, int Msg, int wParam, int lParam, SendMessageTimeoutFlags fuFlags, uint uTimeout, out IntPtr lpdwResult);
 
-        [DllImport("user32.dll")]
-        public static extern IntPtr SetActiveWindow(IntPtr hWnd);
+        [DllImport("user32.dll", EntryPoint = "SetActiveWindow")]
+        private static extern IntPtr SetActiveWindowNative(IntPtr hWnd);
 
-        [DllImport("user32.dll")]
-        public static extern bool SetCursorPos(int x, int y);
+        public static IntPtr SetActiveWindow(IntPtr hWnd)
+        {
+            if (ShareX.AvaloniaUI.Integration.SimHarnessGuard.IsActive)
+            {
+                ShareX.AvaloniaUI.Integration.SimHarnessGuard.RecordFocusCallBlocked();
+                return IntPtr.Zero;
+            }
+            return SetActiveWindowNative(hWnd);
+        }
 
-        [DllImport("user32.dll")]
+        [DllImport("user32.dll", EntryPoint = "SetCursorPos")]
+        private static extern bool SetCursorPosNative(int x, int y);
+
+        public static bool SetCursorPos(int x, int y)
+        {
+            if (ShareX.AvaloniaUI.Integration.SimHarnessGuard.IsActive)
+            {
+                ShareX.AvaloniaUI.Integration.SimHarnessGuard.RecordSetCursorPosBlocked();
+                return true;
+            }
+            return SetCursorPosNative(x, y);
+        }
+
+        [DllImport("user32.dll", EntryPoint = "SetForegroundWindow")]
         [return: MarshalAs(UnmanagedType.Bool)]
-        public static extern bool SetForegroundWindow(IntPtr hWnd);
+        private static extern bool SetForegroundWindowNative(IntPtr hWnd);
+
+        public static bool SetForegroundWindow(IntPtr hWnd)
+        {
+            if (ShareX.AvaloniaUI.Integration.SimHarnessGuard.IsActive)
+            {
+                ShareX.AvaloniaUI.Integration.SimHarnessGuard.RecordFocusCallBlocked();
+                return true;
+            }
+            return SetForegroundWindowNative(hWnd);
+        }
 
         [DllImport("user32.dll")]
         public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, SetWindowPosFlags uFlags);
@@ -327,20 +407,60 @@ namespace ShareX.HelpersLib
         [DllImport("user32.dll")]
         public static extern IntPtr GetClipboardOwner();
 
-        [DllImport("user32.dll", SetLastError = true)]
+        [DllImport("user32.dll", EntryPoint = "OpenClipboard", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
-        public static extern bool OpenClipboard(IntPtr hWndNewOwner);
+        private static extern bool OpenClipboardNative(IntPtr hWndNewOwner);
 
-        [DllImport("user32.dll", SetLastError = true)]
+        [DllImport("user32.dll", EntryPoint = "CloseClipboard", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
-        public static extern bool CloseClipboard();
+        private static extern bool CloseClipboardNative();
 
-        [DllImport("user32.dll", SetLastError = true)]
+        [DllImport("user32.dll", EntryPoint = "EmptyClipboard", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
-        public static extern bool EmptyClipboard();
+        private static extern bool EmptyClipboardNative();
 
-        [DllImport("user32.dll", SetLastError = true)]
-        public static extern IntPtr SetClipboardData(uint uFormat, IntPtr hMem);
+        [DllImport("user32.dll", EntryPoint = "SetClipboardData", SetLastError = true)]
+        private static extern IntPtr SetClipboardDataNative(uint uFormat, IntPtr hMem);
+
+        public static bool OpenClipboard(IntPtr hWndNewOwner)
+        {
+            if (ShareX.AvaloniaUI.Integration.SimHarnessGuard.IsActive)
+            {
+                ShareX.AvaloniaUI.Integration.SimHarnessGuard.RecordNativeClipboardBlocked();
+                return false;
+            }
+            return OpenClipboardNative(hWndNewOwner);
+        }
+
+        public static bool CloseClipboard()
+        {
+            if (ShareX.AvaloniaUI.Integration.SimHarnessGuard.IsActive)
+            {
+                ShareX.AvaloniaUI.Integration.SimHarnessGuard.RecordNativeClipboardBlocked();
+                return true;
+            }
+            return CloseClipboardNative();
+        }
+
+        public static bool EmptyClipboard()
+        {
+            if (ShareX.AvaloniaUI.Integration.SimHarnessGuard.IsActive)
+            {
+                ShareX.AvaloniaUI.Integration.SimHarnessGuard.RecordNativeClipboardBlocked();
+                return false;
+            }
+            return EmptyClipboardNative();
+        }
+
+        public static IntPtr SetClipboardData(uint uFormat, IntPtr hMem)
+        {
+            if (ShareX.AvaloniaUI.Integration.SimHarnessGuard.IsActive)
+            {
+                ShareX.AvaloniaUI.Integration.SimHarnessGuard.RecordNativeClipboardBlocked();
+                return IntPtr.Zero;
+            }
+            return SetClipboardDataNative(uFormat, hMem);
+        }
 
         [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         public static extern uint RegisterClipboardFormat(string lpszFormat);
@@ -377,6 +497,9 @@ namespace ShareX.HelpersLib
 
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern IntPtr GlobalAlloc(uint uFlags, UIntPtr dwBytes);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern UIntPtr GlobalSize(IntPtr hMem);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern IntPtr GlobalLock(IntPtr hMem);

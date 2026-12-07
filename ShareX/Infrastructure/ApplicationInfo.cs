@@ -34,8 +34,14 @@ namespace ShareX;
 internal static class ApplicationInfo
 {
     internal const string Name = "ShareX";
-    internal const string MutexName = "82E6AC09-0FEF-4390-AD9F-0DD3F5561EFC";
-    internal static readonly string PipeName = $"{Environment.MachineName}-{Environment.UserName}-{Name}";
+    private static readonly string? InstanceSuffix =
+        !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("SHAREX_TEST_INSTANCE"))
+            ? "-test-" + Environment.GetEnvironmentVariable("SHAREX_TEST_INSTANCE")
+            : ShareX.AvaloniaUI.Integration.SimHarnessGuard.IsActive
+                ? "-sim-" + Environment.ProcessId
+                : null;
+    internal static readonly string MutexName = "82E6AC09-0FEF-4390-AD9F-0DD3F5561EFC" + (InstanceSuffix ?? "");
+    internal static readonly string PipeName = $"{Environment.MachineName}-{Environment.UserName}-{Name}" + (InstanceSuffix ?? "");
 
     internal const ShareXBuild Build =
 #if RELEASE
