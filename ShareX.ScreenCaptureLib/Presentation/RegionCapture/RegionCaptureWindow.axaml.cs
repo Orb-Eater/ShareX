@@ -513,12 +513,18 @@ public partial class RegionCaptureWindow : Window
 
         if (SimHarnessGuard.IsActive)
         {
-            SimHarnessGuard.ApplyCloakedWindowGuards(this);
             IntPtr preShowHandle = TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
-            if (preShowHandle != IntPtr.Zero && !SimHarnessGuard.EnsureHandleCloaked(preShowHandle))
+            if (preShowHandle == IntPtr.Zero || !SimHarnessGuard.ApplyCloakedWindowGuards(this))
             {
+                _startupException = new InvalidOperationException("SimHarnessGuard failed to cloak RegionCaptureWindow prior to Show().");
                 AllowReuse = false;
-                throw new InvalidOperationException("SimHarnessGuard failed to cloak RegionCaptureWindow prior to Show().");
+                _allowNativeClose = true;
+                try { Close(); }
+                finally
+                {
+                    if (!_disposed) CleanupOwnedResourcesOnClose();
+                }
+                return _completionSource.Task;
             }
         }
 
@@ -4265,16 +4271,23 @@ public partial class RegionCaptureWindow : Window
             // If Windows refuses, the window stays marked cloaked and the throw below retires it instead of parking it.
             if (_cloakedForRehearsal)
             {
-                IntPtr rehearsedHandle = TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
-                if (!TrySetCloaked(rehearsedHandle, false, out _))
+                if (!SimHarnessGuard.IsActive)
                 {
-                    throw new InvalidOperationException("The rehearsed region capture window could not be uncloaked.");
-                }
+                    IntPtr rehearsedHandle = TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+                    if (!TrySetCloaked(rehearsedHandle, false, out _))
+                    {
+                        throw new InvalidOperationException("The rehearsed region capture window could not be uncloaked.");
+                    }
 
-                _cloakedForRehearsal = false;
-                if (!RemoveRehearsalInputGuards(rehearsedHandle))
+                    _cloakedForRehearsal = false;
+                    if (!RemoveRehearsalInputGuards(rehearsedHandle))
+                    {
+                        throw new InvalidOperationException("The rehearsed region capture window could not be made activatable again.");
+                    }
+                }
+                else
                 {
-                    throw new InvalidOperationException("The rehearsed region capture window could not be made activatable again.");
+                    _cloakedForRehearsal = false;
                 }
             }
             ReleaseCursorClip();
@@ -4583,8 +4596,7 @@ public partial class RegionCaptureWindow : Window
 
         if (SimHarnessGuard.IsActive)
         {
-            SimHarnessGuard.ApplyCloakedWindowGuards(this);
-            if (!SimHarnessGuard.EnsureHandleCloaked(handle))
+            if (handle == IntPtr.Zero || !SimHarnessGuard.ApplyCloakedWindowGuards(this))
             {
                 AllowReuse = false;
                 throw new InvalidOperationException("SimHarnessGuard failed to cloak RegionCaptureWindow before show.");
@@ -4592,7 +4604,7 @@ public partial class RegionCaptureWindow : Window
         }
 
         // A rehearsal opens at the real bounds, so it may only go ahead once Windows confirms the window is cloaked.
-        if (_request.Prewarm && _request.Rehearsal)
+        if (!SimHarnessGuard.IsActive && _request.Prewarm && _request.Rehearsal)
         {
             _cloakedForRehearsal = TrySetCloaked(handle, true, out bool cloakSet);
             if (!_cloakedForRehearsal && cloakSet)

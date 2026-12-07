@@ -28,6 +28,7 @@ using Avalonia.Input;
 using Avalonia.Input.Platform;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
+using ShareX.AvaloniaUI.Integration;
 using ShareX.ImageEditor.Core.Annotations;
 using ShareX.ImageEditor.Integration;
 using ShareX.ImageEditor.Presentation.ViewModels;
@@ -63,11 +64,18 @@ namespace ShareX.ImageEditor.Presentation.Views
                 // Clear system clipboard to avoid ambiguity when pasting back
                 try
                 {
-                    var topLevel = TopLevel.GetTopLevel(this);
-                    if (topLevel?.Clipboard != null)
+                    if (SimHarnessGuard.IsActive)
                     {
-                        await topLevel.Clipboard.ClearAsync();
-                        EditorServices.ReportInformation(nameof(EditorView), "Shape cut inside the editor: the system clipboard was emptied.");
+                        SimHarnessGuard.VirtualClipboardClear();
+                    }
+                    else
+                    {
+                        var topLevel = TopLevel.GetTopLevel(this);
+                        if (topLevel?.Clipboard != null)
+                        {
+                            await topLevel.Clipboard.ClearAsync();
+                            EditorServices.ReportInformation(nameof(EditorView), "Shape cut inside the editor: the system clipboard was emptied.");
+                        }
                     }
                 }
                 catch (Exception ex)
@@ -100,11 +108,18 @@ namespace ShareX.ImageEditor.Presentation.Views
                 // unless they subsequently copy something externally
                 try
                 {
-                    var topLevel = TopLevel.GetTopLevel(this);
-                    if (topLevel?.Clipboard != null)
+                    if (SimHarnessGuard.IsActive)
                     {
-                        await topLevel.Clipboard.ClearAsync();
-                        EditorServices.ReportInformation(nameof(EditorView), "Shape copied inside the editor: the system clipboard was emptied.");
+                        SimHarnessGuard.VirtualClipboardClear();
+                    }
+                    else
+                    {
+                        var topLevel = TopLevel.GetTopLevel(this);
+                        if (topLevel?.Clipboard != null)
+                        {
+                            await topLevel.Clipboard.ClearAsync();
+                            EditorServices.ReportInformation(nameof(EditorView), "Shape copied inside the editor: the system clipboard was emptied.");
+                        }
                     }
                 }
                 catch (Exception ex)
@@ -116,6 +131,14 @@ namespace ShareX.ImageEditor.Presentation.Views
 
         private async void OnPasteRequested(object? sender, EventArgs e)
         {
+            if (SimHarnessGuard.IsActive)
+            {
+                if (_clipboardAnnotation != null)
+                {
+                    PasteInternalShape();
+                }
+                return;
+            }
             var topLevel = TopLevel.GetTopLevel(this);
             if (topLevel == null) return;
             var clipboard = topLevel.Clipboard;
@@ -206,6 +229,7 @@ namespace ShareX.ImageEditor.Presentation.Views
         /// </summary>
         private async Task PasteImageFromClipboard()
         {
+            if (SimHarnessGuard.IsActive) return;
             var topLevel = TopLevel.GetTopLevel(this);
             var clipboard = topLevel?.Clipboard;
             if (clipboard == null) return;
@@ -292,6 +316,10 @@ namespace ShareX.ImageEditor.Presentation.Views
                 canPaste = true;
             }
             // 2. Check system clipboard
+            else if (SimHarnessGuard.IsActive)
+            {
+                canPaste = SimHarnessGuard.VirtualClipboardHasFiles() || SimHarnessGuard.VirtualClipboardHasImage();
+            }
             else
             {
                 var topLevel = TopLevel.GetTopLevel(this);

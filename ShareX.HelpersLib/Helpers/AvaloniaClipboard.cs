@@ -52,7 +52,7 @@ internal static class AvaloniaClipboard
     }
     public static bool SetText(string text)
     {
-        if (SimHarnessGuard.IsActive) { SimHarnessGuard.VirtualClipboardSetText(text); return true; }
+        if (SimHarnessGuard.IsActive) return SimHarnessGuard.VirtualClipboardSetText(text);
         return DesktopServices.Run(async () =>
         {
             await Clipboard.SetTextAsync(text);
@@ -70,7 +70,11 @@ internal static class AvaloniaClipboard
 
     public static bool SetFiles(string[] paths)
     {
-        if (SimHarnessGuard.IsActive) { SimHarnessGuard.VirtualClipboardSetFiles(paths, paths?.Sum(p => (p?.Length ?? 0) * 2L) ?? 0L); return paths is { Length: > 0 }; }
+        if (SimHarnessGuard.IsActive)
+        {
+            if (paths == null || paths.Length == 0) return false;
+            return SimHarnessGuard.VirtualClipboardSetFiles(paths, paths.Sum(p => (p?.Length ?? 0) * 2L));
+        }
         return DesktopServices.Run(async () =>
         {
             IStorageProvider storage = DesktopServices.GetWindow().StorageProvider;
@@ -90,7 +94,11 @@ internal static class AvaloniaClipboard
 
     public static bool SetImage(byte[] png, string html)
     {
-        if (SimHarnessGuard.IsActive) { SimHarnessGuard.VirtualClipboardSetImage(png, "PNG" + (html != null ? "+HTML" : ""), png?.Length ?? 0); return png is { Length: > 0 }; }
+        if (SimHarnessGuard.IsActive)
+        {
+            if (png == null || png.Length == 0) return false;
+            return SimHarnessGuard.VirtualClipboardSetImage(png, "PNG" + (html != null ? "+HTML" : ""), png.Length);
+        }
         return DesktopServices.Run(async () =>
         {
             OwnedImageTransfer owned = CreateImageTransfer(png, html);

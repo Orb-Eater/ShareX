@@ -87,17 +87,16 @@ internal static class WindowsClipboard
         if (image.DibHandle == IntPtr.Zero || image.PngHandle == IntPtr.Zero) return false;
         if (ShareX.AvaloniaUI.Integration.SimHarnessGuard.IsActive)
         {
-            if (Volatile.Read(ref requestVersion) != intent.Version ||
-                ShareX.AvaloniaUI.Integration.SimHarnessGuard.ClipboardVirtualSequence != intent.Sequence)
+            if (Volatile.Read(ref requestVersion) != intent.Version)
             {
                 return false;
             }
             long totalBytes = (long)NativeMethods.GlobalSize(image.DibHandle) + (long)NativeMethods.GlobalSize(image.PngHandle) +
                 (image.HtmlHandle != IntPtr.Zero ? (long)NativeMethods.GlobalSize(image.HtmlHandle) : 0L);
             byte[] pngCopy = image.Png.Array != null && image.Png.Count > 0 ? image.Png.ToArray() : null;
-            ShareX.AvaloniaUI.Integration.SimHarnessGuard.VirtualClipboardSetImage(pngCopy, image.Formats ?? "DIB+PNG", totalBytes);
-            // Caller's using(PreparedClipboardImage) frees the HGLOBALs cleanly since OS did not take ownership.
-            return true;
+            // Atomic sequence check + virtual commit under ClipboardLock; caller frees HGLOBALs cleanly.
+            return ShareX.AvaloniaUI.Integration.SimHarnessGuard.TryCommitVirtualClipboardImage(
+                intent.Sequence, pngCopy, image.Formats ?? "DIB+PNG", totalBytes);
         }
         if (window == IntPtr.Zero) return false;
         uint png = RegisterFormat(ClipboardHelpers.FORMAT_PNG);
