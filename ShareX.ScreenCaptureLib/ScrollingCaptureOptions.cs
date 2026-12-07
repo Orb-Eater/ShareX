@@ -25,6 +25,8 @@
 
 namespace ShareX.ScreenCaptureLib
 {
+    public readonly record struct ScrollingCaptureTiffSaveResult(string FilePath, bool CopiedToClipboard);
+
     public class ScrollingCaptureOptions
     {
         public int StartDelay { get; set; } = 300;

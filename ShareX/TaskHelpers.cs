@@ -967,15 +967,15 @@ namespace ShareX
                 img => RunScrollingCaptureTask(img, taskSettings, scrollingOptions, null),
                 () => PlayNotificationSoundAsync(NotificationSound.ActionCompleted, taskSettings),
                 taskSettings.CaptureSettingsReference.RegionCaptureOptions,
-                (img, onSavedPath) => RunScrollingCaptureTask(img, taskSettings, scrollingOptions, onSavedPath),
-                img => SaveTallScrollingCaptureAsTiffAsync(img, taskSettings));
+                (img, onSaved) => RunScrollingCaptureTask(img, taskSettings, scrollingOptions, onSaved),
+                (img, isCurrent) => SaveTallScrollingCaptureAsTiffAsync(img, taskSettings, isCurrent));
         }
 
-        internal static void RunScrollingCaptureTask(Bitmap img, TaskSettings sourceTaskSettings, ScrollingCaptureOptions scrollingOptions, Action<string> onSavedPath)
+        internal static void RunScrollingCaptureTask(Bitmap img, TaskSettings sourceTaskSettings, ScrollingCaptureOptions scrollingOptions, Action<ScrollingCaptureTiffSaveResult> onSaved)
         {
             if (img == null)
             {
-                onSavedPath?.Invoke(null);
+                onSaved?.Invoke(default);
                 return;
             }
 
@@ -985,7 +985,9 @@ namespace ShareX
             if (scrollingOptions != null && scrollingOptions.ShouldAutoSaveAsTiff(img.Width, img.Height))
             {
                 metadata.ForceTiffAndCopyFile = true;
-                metadata.FileSavedCallback = onSavedPath;
+                metadata.FileSavedCallback = onSaved != null
+                    ? (path, copied) => onSaved(new ScrollingCaptureTiffSaveResult(path, copied))
+                    : null;
                 runSettings.AfterCaptureJob &= ~(AfterCaptureTasks.CopyImageToClipboard | AfterCaptureTasks.DeleteFile);
                 runSettings.AfterCaptureJob |= AfterCaptureTasks.CopyFileToClipboard;
 
@@ -996,17 +998,17 @@ namespace ShareX
             }
             else
             {
-                onSavedPath?.Invoke(null);
+                onSaved?.Invoke(default);
             }
 
             UploadManager.RunImageTask(metadata, runSettings);
         }
 
-        internal static Task<string> SaveTallScrollingCaptureAsTiffAsync(Bitmap img, TaskSettings sourceTaskSettings)
+        internal static Task<ScrollingCaptureTiffSaveResult> SaveTallScrollingCaptureAsTiffAsync(Bitmap img, TaskSettings sourceTaskSettings, Func<bool> isCurrent = null)
         {
             if (img == null)
             {
-                return Task.FromResult<string>(null);
+                return Task.FromResult<ScrollingCaptureTiffSaveResult>(default);
             }
 
             TaskSettings runSettings = TaskSettings.GetSafeTaskSettings(sourceTaskSettings ?? TaskSettings.GetDefaultTaskSettings());
@@ -1023,12 +1025,16 @@ namespace ShareX
 
                     if (string.IsNullOrEmpty(filePath) || !imageData.Write(filePath))
                     {
-                        return null;
+                        return default;
                     }
 
                     DebugHelper.WriteLine("Image saved to file: " + filePath);
-                    ClipboardHelpers.CopyFile(filePath);
-                    return filePath;
+                    bool copied = false;
+                    if (isCurrent == null || isCurrent())
+                    {
+                        copied = ClipboardHelpers.CopyFile(filePath);
+                    }
+                    return new ScrollingCaptureTiffSaveResult(filePath, copied);
                 }
             });
         }

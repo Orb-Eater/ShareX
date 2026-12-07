@@ -837,6 +837,8 @@ public static partial class SkiaImageHelpers
                     }
                 }
             }
+
+            GC.KeepAlive(bitmap);
         }
         finally
         {
@@ -908,15 +910,22 @@ public static partial class SkiaImageHelpers
             int height = gdiBitmap.Height;
             if (width <= 0 || height <= 0) return null;
 
-            SKBitmap result = new(new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Premul));
             System.Drawing.Imaging.BitmapData locked = gdiBitmap.LockBits(
                 new Rectangle(0, 0, width, height),
                 System.Drawing.Imaging.ImageLockMode.ReadOnly,
                 System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+            SKBitmap result = null;
             try
             {
+                result = new SKBitmap(new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Premul));
+                IntPtr dstPixels = result.GetPixels();
+                if (dstPixels == IntPtr.Zero)
+                {
+                    throw new OutOfMemoryException($"Unable to allocate {width}x{height} bitmap for TIFF decode.");
+                }
+
                 byte* srcBase = (byte*)locked.Scan0;
-                byte* dstBase = (byte*)result.GetPixels();
+                byte* dstBase = (byte*)dstPixels;
                 long srcStride = locked.Stride;
                 long dstStride = result.RowBytes;
                 long copyBytes = (long)width * 4;
@@ -927,7 +936,7 @@ public static partial class SkiaImageHelpers
             }
             catch
             {
-                result.Dispose();
+                result?.Dispose();
                 throw;
             }
             finally

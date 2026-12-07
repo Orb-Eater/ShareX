@@ -314,7 +314,7 @@ namespace ShareX
             switch (Status)
             {
                 case TaskStatus.InQueue:
-                    Info?.Metadata?.NotifyFileSaved(null);
+                    Info?.Metadata?.NotifyFileSaved(null, false);
                     OnTaskCompleted();
                     break;
                 case TaskStatus.Preparing:
@@ -393,7 +393,7 @@ namespace ShareX
                     File.Delete(Info.FilePath);
                 }
 
-                Info?.Metadata?.NotifyFileSaved(null);
+                Info?.Metadata?.NotifyFileSaved(null, false);
             }
 
             if (!StopRequested && Info.Result != null && Info.Result.IsURLExpected && !Info.Result.IsError)
@@ -744,8 +744,16 @@ namespace ShareX
                         ? TaskHelpers.PrepareTiffImage(Image)
                         : TaskHelpers.PrepareImage(Image, Info.TaskSettings, clipboardPng);
                 }
-                catch
+                catch (Exception ex)
                 {
+                    if (forceTiff)
+                    {
+                        DebugHelper.WriteException(ex, "TIFF encoding failed.");
+                        AddErrorMessage(ex.Message);
+                        ex.ShowError();
+                        return false;
+                    }
+
                     if (overlapClipboardWithSave && Image != null)
                     {
                         if (ClipboardHelpers.CopyImage(Image, Info.FileName))
@@ -791,7 +799,6 @@ namespace ShareX
                             if (imageData.Write(Info.FilePath, capturePreview, out var snapshot))
                             {
                                 SavedPreview = snapshot;
-                                Info.Metadata?.NotifyFileSaved(Info.FilePath);
                                 DebugHelper.WriteLine("Image saved to file: " + Info.FilePath);
                             }
                         }
@@ -844,9 +851,21 @@ namespace ShareX
                             }
                             else if (selectedIsTiff && !isTiffStream)
                             {
+                                ImageData tiffData;
+                                try
+                                {
+                                    tiffData = TaskHelpers.PrepareTiffImage(Image);
+                                }
+                                catch (Exception ex)
+                                {
+                                    DebugHelper.WriteException(ex, "TIFF encoding failed.");
+                                    ex.ShowError();
+                                    imageSaved = false;
+                                    continue;
+                                }
+
                                 imageData.HasLosslessPreview = false;
                                 imageData.ImageStream.Dispose();
-                                ImageData tiffData = TaskHelpers.PrepareTiffImage(Image);
                                 imageData.ImageStream = tiffData.ImageStream;
                                 imageData.FileExtensionOverride = tiffData.FileExtensionOverride;
                                 Data = imageData.ImageStream;
@@ -858,7 +877,6 @@ namespace ShareX
                             SavedPreview = snapshot;
                             if (imageSaved)
                             {
-                                Info.Metadata?.NotifyFileSaved(Info.FilePath);
                                 DebugHelper.WriteLine("Image saved to file with dialog: " + Info.FilePath);
                             }
                         } while (!imageSaved);
@@ -965,7 +983,8 @@ namespace ShareX
                 if (Info.TaskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.CopyFileToClipboard) ||
                     Info.Metadata?.ForceTiffAndCopyFile == true)
                 {
-                    ClipboardHelpers.CopyFile(Info.FilePath);
+                    bool copied = ClipboardHelpers.CopyFile(Info.FilePath);
+                    Info.Metadata?.NotifyFileSaved(Info.FilePath, copied);
                 }
                 else if (Info.TaskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.CopyFilePathToClipboard))
                 {

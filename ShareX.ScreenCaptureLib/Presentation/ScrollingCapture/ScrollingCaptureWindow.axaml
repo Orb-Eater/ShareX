@@ -154,7 +154,7 @@
                             </Grid>
 
                             <Grid Grid.Row="1"
-                                  ColumnDefinitions="170,*,Auto"
+                                  ColumnDefinitions="170,*,38"
                                   RowDefinitions="Auto,Auto,Auto,Auto"
                                   RowSpacing="9"
                                   ColumnSpacing="8">

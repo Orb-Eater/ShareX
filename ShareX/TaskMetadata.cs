@@ -66,16 +66,16 @@ namespace ShareX
 
         internal bool ForceTiffAndCopyFile { get; set; }
 
-        private Action<string> fileSavedCallback;
+        private Action<string, bool> fileSavedCallback;
 
-        internal Action<string> FileSavedCallback
+        internal Action<string, bool> FileSavedCallback
         {
             set => fileSavedCallback = value;
         }
 
-        internal void NotifyFileSaved(string filePath)
+        internal void NotifyFileSaved(string filePath, bool copiedToClipboard)
         {
-            Interlocked.Exchange(ref fileSavedCallback, null)?.Invoke(filePath);
+            Interlocked.Exchange(ref fileSavedCallback, null)?.Invoke(filePath, copiedToClipboard);
         }
 
         public TaskMetadata()

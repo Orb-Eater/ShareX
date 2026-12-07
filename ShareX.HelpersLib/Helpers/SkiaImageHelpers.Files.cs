@@ -63,9 +63,9 @@ public static partial class SkiaImageHelpers
         {
             if (ext.Equals(".tif", StringComparison.OrdinalIgnoreCase) || ext.Equals(".tiff", StringComparison.OrdinalIgnoreCase))
             {
-                using FileStream stream = new(filePath, FileMode.Create, FileAccess.Write, FileShare.Read);
-                SaveTIFF(img, stream);
-                return true;
+                using MemoryStream encoded = new();
+                SaveTIFF(img, encoded);
+                return encoded.WriteToFile(filePath);
             }
 
             ImageFileFormat imageFormat = GetImageFormat(filePath);
@@ -110,9 +110,14 @@ public static partial class SkiaImageHelpers
     {
         string initialDirectory = useLastDirectory && Directory.Exists(HelpersOptions.LastSaveDirectory)
             ? HelpersOptions.LastSaveDirectory : Path.GetDirectoryName(filePath);
-        int filterIndex = TryGetImageFormat(filePath, out EImageFormat imageFormat) ? GetSaveImageFilterIndex(imageFormat) : 1;
-        string selectedPath = FileDialogHelpers.SaveFile(filter: SaveImageFilter,
-            fileName: Path.GetFileName(filePath), initialDirectory: initialDirectory, defaultExtension: "png", filterIndex: filterIndex);
+        string ext = Path.GetExtension(filePath);
+        bool isTiff = !string.IsNullOrEmpty(ext) &&
+            (ext.Equals(".tif", StringComparison.OrdinalIgnoreCase) || ext.Equals(".tiff", StringComparison.OrdinalIgnoreCase));
+        string filter = isTiff ? "TIFF (*.tif)|*.tif|" + SaveImageFilter : SaveImageFilter;
+        int filterIndex = isTiff ? 1 : (TryGetImageFormat(filePath, out EImageFormat imageFormat) ? GetSaveImageFilterIndex(imageFormat) : 1);
+        string defaultExt = isTiff ? "tif" : "png";
+        string selectedPath = FileDialogHelpers.SaveFile(filter: filter,
+            fileName: Path.GetFileName(filePath), initialDirectory: initialDirectory, defaultExtension: defaultExt, filterIndex: filterIndex);
         if (!string.IsNullOrEmpty(selectedPath) && SaveImage(img, selectedPath))
         {
             HelpersOptions.LastSaveDirectory = Path.GetDirectoryName(selectedPath);

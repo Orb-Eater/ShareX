@@ -361,7 +361,7 @@ namespace ShareX
                         }
                         else
                         {
-                            metadata.NotifyFileSaved(null);
+                            metadata.NotifyFileSaved(null, false);
                         }
                     };
 
@@ -369,7 +369,7 @@ namespace ShareX
                     {
                         if (!taskSelected)
                         {
-                            metadata.NotifyFileSaved(null);
+                            metadata.NotifyFileSaved(null, false);
                         }
                     };
 
@@ -394,7 +394,7 @@ namespace ShareX
                         }
                         else
                         {
-                            metadata.NotifyFileSaved(null);
+                            metadata.NotifyFileSaved(null, false);
                         }
                     }, metadata);
 
@@ -405,7 +405,7 @@ namespace ShareX
             }
             else
             {
-                metadata?.NotifyFileSaved(null);
+                metadata?.NotifyFileSaved(null, false);
             }
         }
 
