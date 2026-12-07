@@ -549,7 +549,7 @@ public static unsafe partial class DxgiDesktopCapturer
 
                 _linkWanted = true;
 
-                if (generation != Volatile.Read(ref _generation) || _factory == null || !_factory.IsCurrent)
+                if (generation != Volatile.Read(ref _generation) || _factory == null || !_factory.IsCurrent || HasRemovedAdapterDeviceLocked())
                 {
                     LastRefusal = "screens changed during the capture";
                     cancelRequest = !FrozenLayoutMatchesLocked(rect, intersecting, generation, allowStaleFactoryGdiFallback: true);
@@ -677,7 +677,7 @@ public static unsafe partial class DxgiDesktopCapturer
                 }
 
                 _linkWanted = true;
-                if (generation != Volatile.Read(ref _generation) || _factory == null || !_factory.IsCurrent)
+                if (generation != Volatile.Read(ref _generation) || _factory == null || !_factory.IsCurrent || HasRemovedAdapterDeviceLocked())
                 {
                     LastRefusal = "screens changed during the capture";
                     cancelRequest = !FrozenLayoutMatchesLocked(rect, intersecting, generation, allowStaleFactoryGdiFallback: true);
@@ -1608,9 +1608,35 @@ public static unsafe partial class DxgiDesktopCapturer
     }
 
     // A screen change Windows announced, or a graphics adapter change that comes without one (a remote session, seen as a
-    // factory that is no longer current), since the screens were last read. Caller holds SyncLock.
+    // factory that is no longer current, or a removed D3D11 device whose factory stayed current), since the screens were
+    // last read. Caller holds SyncLock.
     private static bool ScreensChangedSinceReadLocked() =>
-        !_topologyInitialized || Volatile.Read(ref _generation) != _topologyGeneration || _factory?.IsCurrent == false;
+        !_topologyInitialized || Volatile.Read(ref _generation) != _topologyGeneration ||
+        _factory?.IsCurrent == false || HasRemovedAdapterDeviceLocked();
+
+    private static bool HasRemovedAdapterDeviceLocked()
+    {
+        for (int i = 0; i < _adapters.Count; i++)
+        {
+            AdapterSession session = _adapters[i];
+            if (session.IsReleased) continue;
+            ID3D11Device? device = session.Device;
+            if (device == null) continue;
+            try
+            {
+                if (device.DeviceRemovedReason.Failure)
+                {
+                    return true;
+                }
+            }
+            catch (Exception ex) when (ex is SharpGen.Runtime.SharpGenException or ObjectDisposedException or NullReferenceException)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     // The keeper's pass over the screens: opens a missing link (when a retry is allowed) and takes each link's new frame.
     // A screen whose adapter has no device yet is skipped, and its adapter is marked, kept alive and added to
@@ -1949,7 +1975,8 @@ public static unsafe partial class DxgiDesktopCapturer
             _listening = true;
         }
         int generation = Volatile.Read(ref _generation);
-        if (generation == _topologyGeneration && _topologyInitialized && _factory != null && _factory.IsCurrent)
+        if (generation == _topologyGeneration && _topologyInitialized &&
+            _factory != null && _factory.IsCurrent && !HasRemovedAdapterDeviceLocked())
         {
             return true;
         }
@@ -2047,7 +2074,7 @@ public static unsafe partial class DxgiDesktopCapturer
 
     private static bool LiveLayoutMatchesLocked(Rectangle rect, List<OutputSlot> contributing)
     {
-        if (_factory == null || !_factory.IsCurrent) return false;
+        if (_factory == null || !_factory.IsCurrent || HasRemovedAdapterDeviceLocked()) return false;
 
         // Walk the current indices too: equal-sized outputs can move or swap before a display notification arrives.
         int index = 0;
@@ -2109,10 +2136,10 @@ public static unsafe partial class DxgiDesktopCapturer
                 return generation == Volatile.Read(ref _generation);
             }
 
-            // A GPU TDR or fullscreen exclusive transition can flip IDXGIFactory1.IsCurrent to false without
-            // moving or unplugging monitors. On failure recovery, verify unchanged monitor geometry via GDI
-            // so callers cleanly fall back to GDI instead of dropping the capture.
-            if (allowStaleFactoryGdiFallback && _factory != null && !_factory.IsCurrent)
+            // A GPU TDR, silent D3D11 device removal, or fullscreen exclusive transition can invalidate the DXGI
+            // factory or adapter D3D11 device without moving or unplugging monitors. On failure recovery, verify
+            // unchanged monitor geometry via GDI so callers cleanly fall back to GDI instead of dropping the capture.
+            if (allowStaleFactoryGdiFallback && _factory != null && (!_factory.IsCurrent || HasRemovedAdapterDeviceLocked()))
             {
                 return GdiMonitorInventoryMatches(rect, slots) && generation == Volatile.Read(ref _generation);
             }
@@ -2849,6 +2876,7 @@ public static unsafe partial class DxgiDesktopCapturer
         public IDXGIAdapter1 Adapter { get; } = adapter;
         public ID3D11Device? Device { get; private set; }
         public ID3D11DeviceContext? Context { get; private set; }
+        public bool IsReleased => _released;
         public void Retain() => Interlocked.Increment(ref _references);
 
         /// <summary>Takes a free texture pair of exactly this size. Caller holds <see cref="SyncLock"/>.</summary>
@@ -2958,8 +2986,12 @@ public static unsafe partial class DxgiDesktopCapturer
             _patchH = 0;
             _eventQuery?.Dispose();
             _eventQuery = null;
-            Context?.Dispose();
-            Device?.Dispose();
+            ID3D11DeviceContext? context = Context;
+            Context = null;
+            context?.Dispose();
+            ID3D11Device? device = Device;
+            Device = null;
+            device?.Dispose();
             Adapter.Dispose();
         }
 

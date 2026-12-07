@@ -1385,25 +1385,33 @@ namespace ShareX.ImageEditor.Presentation.Views
 
         private void ReleaseAnnotationDisplayBitmaps()
         {
-            foreach (string canvasName in new[] { "AnnotationCanvas", "OverlayCanvas" })
-            {
-                if (this.FindControl<Canvas>(canvasName) is not { } canvas) continue;
+            ReleaseCanvasDisplayBitmaps(this.FindControl<Canvas>("AnnotationCanvas"));
+            ReleaseCanvasDisplayBitmaps(this.FindControl<Canvas>("OverlayCanvas"));
+        }
 
-                foreach (Control control in canvas.Children)
-                {
-                    if (control is Image { Tag: ImageAnnotation } image)
-                    {
-                        var source = image.Source;
-                        image.Source = null;
-                        (source as IDisposable)?.Dispose();
-                    }
-                    else if (control is global::Avalonia.Controls.Shapes.Rectangle { Tag: SmartEraserAnnotation } rectangle
-                        && rectangle.Fill is ImageBrush brush)
-                    {
-                        rectangle.Fill = null;
-                        (brush.Source as IDisposable)?.Dispose();
-                    }
-                }
+        internal static void ReleaseCanvasDisplayBitmaps(Panel? canvas)
+        {
+            if (canvas == null) return;
+
+            foreach (Control control in canvas.Children)
+            {
+                ReleaseControlDisplayBitmap(control);
+            }
+        }
+
+        internal static void ReleaseControlDisplayBitmap(Control? control)
+        {
+            if (control is Image { Tag: ImageAnnotation } image)
+            {
+                var source = image.Source;
+                image.Source = null;
+                (source as IDisposable)?.Dispose();
+            }
+            else if (control is global::Avalonia.Controls.Shapes.Shape { Tag: SmartEraserAnnotation or BaseEffectAnnotation } effectShape
+                && effectShape.Fill is ImageBrush brush)
+            {
+                effectShape.Fill = null;
+                (brush.Source as IDisposable)?.Dispose();
             }
         }
 
@@ -1927,6 +1935,7 @@ namespace ShareX.ImageEditor.Presentation.Views
                     }
 
                     // Dispose annotation resources before removing from view
+                    ReleaseControlDisplayBitmap(selected);
                     (selected.Tag as IDisposable)?.Dispose();
 
                     canvas.Children.Remove(selected);
@@ -1945,6 +1954,7 @@ namespace ShareX.ImageEditor.Presentation.Views
             var canvas = this.FindControl<Canvas>("AnnotationCanvas");
             if (canvas != null)
             {
+                ReleaseCanvasDisplayBitmaps(canvas);
                 canvas.Children.Clear();
                 RefreshSpotlightOverlay();
                 _selectionController.ClearSelection();
@@ -2164,6 +2174,7 @@ namespace ShareX.ImageEditor.Presentation.Views
 
                     // Clear annotation visuals
                     var annotationCanvas = this.FindControl<Canvas>("AnnotationCanvas");
+                    ReleaseCanvasDisplayBitmaps(annotationCanvas);
                     annotationCanvas?.Children.Clear();
                     RefreshSpotlightOverlay();
                     _selectionController.ClearSelection();
@@ -2563,6 +2574,7 @@ namespace ShareX.ImageEditor.Presentation.Views
         {
             // Clear annotation visuals
             var annotationCanvas = this.FindControl<Canvas>("AnnotationCanvas");
+            ReleaseCanvasDisplayBitmaps(annotationCanvas);
             annotationCanvas?.Children.Clear();
             RefreshSpotlightOverlay();
             _selectionController.ClearSelection();
@@ -2759,6 +2771,7 @@ namespace ShareX.ImageEditor.Presentation.Views
                 var canvas = this.FindControl<Canvas>("AnnotationCanvas");
                 if (canvas != null)
                 {
+                    ReleaseCanvasDisplayBitmaps(canvas);
                     canvas.Children.Clear();
                     _selectionController.ClearSelection();
                 }

@@ -31,6 +31,7 @@ using Avalonia.Media.Imaging;
 using Avalonia.OpenGL;
 using Avalonia.OpenGL.Egl;
 using Avalonia.Platform;
+using Avalonia.Rendering.Composition;
 using Avalonia.Skia;
 using Avalonia.Threading;
 using ShareX.HelpersLib;
@@ -39,6 +40,8 @@ using SkiaSharp;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -65,6 +68,7 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
     // hung while holding the EGL lock, so the render thread and then the UI thread waited behind it forever.
     private const int GpuFenceTimeoutMs = 500;
     private const int TeardownWaitTimeoutMs = 1000;
+    private const int ServerCompositorLockTimeoutMs = 400;
 
     // OpenGL ES 3.0 sync objects (core in ES 3.0, which Avalonia's ANGLE contexts use).
     private const uint GL_SYNC_GPU_COMMANDS_COMPLETE = 0x9117;
@@ -75,6 +79,15 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
 
     // Scoped strictly to each live Avalonia EglDisplay object lifetime so recreated displays never inherit stale symbols/configs.
     private static readonly ConditionalWeakTable<EglDisplay, DisplayInteropCache> DisplayCaches = new();
+    private static readonly object DeferredCleanupSync = new();
+    private static readonly List<DeferredEglEntry> DeferredEglCleanups = [];
+    private static int _pendingDeferredEglCleanupCount;
+
+    private static readonly object CompositorReflectionSync = new();
+    private static int _compositorReflectionInitialized;
+    private static FieldInfo? _compositorServerField;
+    private static FieldInfo? _serverCompositorLockField;
+    private static MethodInfo? _compositorInvokeServerJobMethod;
 
     private static int _activeBindingCount;
     private static int _gpuImportSuccessCount;
@@ -85,6 +98,7 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
     private static int _lostContextAbandonmentCount;
     private static int _offUiThreadTeardownCount;
 
+    public static int PendingDeferredCleanupCount => Volatile.Read(ref _pendingDeferredEglCleanupCount);
     internal static int ActiveBindingCount => Volatile.Read(ref _activeBindingCount);
     internal static int GpuImportSuccessCount => Volatile.Read(ref _gpuImportSuccessCount);
     internal static int CpuFallbackRenderCount => Volatile.Read(ref _cpuFallbackRenderCount);
@@ -545,8 +559,12 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
                     IsAntialias = edgeMode != EdgeMode.Aliased
                 };
 
-                if (lease.GrContext != null && !lease.GrContext.IsAbandoned && OperatingSystem.IsWindows())
+                if (IsGrContextAlive(lease.GrContext) && OperatingSystem.IsWindows())
                 {
+                    if (Volatile.Read(ref _pendingDeferredEglCleanupCount) > 0)
+                    {
+                        TryDrainDeferredCleanupsOnLease(lease);
+                    }
                     if (_bindings != null && !IsCurrentLeaseCompatibleWithOwnerLocked(lease))
                     {
                         deferredCrossContextTeardown = StartAsyncContextReplacementLocked(lease);
@@ -687,14 +705,14 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
 
     private bool IsCurrentLeaseCompatibleWithOwnerLocked(ISkiaSharpApiLease lease)
     {
-        if (lease.GrContext == null || lease.GrContext.IsAbandoned || !ReferenceEquals(lease.GrContext, _boundGrContext))
+        if (!IsGrContextAlive(lease.GrContext) || !ReferenceEquals(lease.GrContext, _boundGrContext))
         {
             return false;
         }
 
         try
         {
-            using ISkiaSharpPlatformGraphicsApiLease? api = lease.TryLeasePlatformGraphicsApi();
+            using ISkiaSharpPlatformGraphicsApiLease? api = TryLeasePlatformApiIfAlive(lease);
             if (api?.Context is not EglContext egl || egl.IsLost || egl.Display.IsLost)
             {
                 return false;
@@ -719,12 +737,11 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         OwnerContextTeardown? deferred = null;
         if (DetachActiveBindingsLocked() is { } old)
         {
-            bool ownerLost = old.OwnerGrContext == null || old.OwnerGrContext.IsAbandoned ||
-                old.OwnerDisplay == null || old.OwnerDisplay.IsLost ||
+            bool eglLost = old.OwnerDisplay == null || old.OwnerDisplay.IsLost ||
                 old.OwnerContext == null || old.OwnerContext.IsLost ||
                 old.DisplayCache == null;
 
-            if (ownerLost)
+            if (eglLost)
             {
                 AbandonBindingsLocked(old.Bindings);
                 ReleaseNativeOwners(old.Bindings, old.ReplacementResources);
@@ -811,7 +828,7 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         bool sameExactContext = false;
         try
         {
-            using ISkiaSharpPlatformGraphicsApiLease? probe = lease.TryLeasePlatformGraphicsApi();
+            using ISkiaSharpPlatformGraphicsApiLease? probe = TryLeasePlatformApiIfAlive(lease);
             if (probe?.Context is EglContext egl && !egl.IsLost && !egl.Display.IsLost &&
                 ReferenceEquals(egl.Display, old.OwnerDisplay) &&
                 egl.Context != IntPtr.Zero && egl.Context == old.OwnerContextHandle)
@@ -829,14 +846,22 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
             return false;
         }
 
+        bool grLockTaken = false;
+        bool ownerFlushed = false;
         try
         {
-            if (old.OwnerGrContext != null && !old.OwnerGrContext.IsAbandoned)
+            if (old.OwnerGrContext != null && !ReferenceEquals(old.OwnerGrContext, lease.GrContext))
+            {
+                Monitor.Enter(old.OwnerGrContext, ref grLockTaken);
+            }
+
+            if (IsGrContextAlive(old.OwnerGrContext))
             {
                 try
                 {
                     old.OwnerGrContext.ResetContext();
                     old.OwnerGrContext.Flush(submit: true, synchronous: true);
+                    ownerFlushed = true;
                 }
                 catch { }
             }
@@ -852,7 +877,7 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
             bool destroyed = false;
             try
             {
-                using ISkiaSharpPlatformGraphicsApiLease? api = lease.TryLeasePlatformGraphicsApi();
+                using ISkiaSharpPlatformGraphicsApiLease? api = TryLeasePlatformApiIfAlive(lease);
                 if (api?.Context is EglContext egl && !egl.IsLost && !egl.Display.IsLost &&
                     ReferenceEquals(egl.Display, old.OwnerDisplay) &&
                     egl.Context == old.OwnerContextHandle &&
@@ -869,17 +894,22 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
 
             if (!destroyed)
             {
-                AbandonBindingsLocked(old.Bindings);
+                EnqueueOrAbandonEglOnlyBindings(old.OwnerContext, old.OwnerDisplay, old.DisplayCache, old.Bindings, ownerFlushed: ownerFlushed);
             }
         }
         finally
         {
-            if (old.OwnerGrContext != null && !old.OwnerGrContext.IsAbandoned)
+            if (IsGrContextAlive(old.OwnerGrContext))
             {
-                try { old.OwnerGrContext.ResetContext(GRGlBackendState.TextureBinding); } catch { }
+                try { old.OwnerGrContext.ResetContext(GRGlBackendState.All); } catch { }
             }
 
-            if (lease.GrContext != null && !lease.GrContext.IsAbandoned &&
+            if (grLockTaken)
+            {
+                Monitor.Exit(old.OwnerGrContext!);
+            }
+
+            if (IsGrContextAlive(lease.GrContext) &&
                 !ReferenceEquals(lease.GrContext, old.OwnerGrContext))
             {
                 // Flushing old.OwnerGrContext on the shared EGL context may have modified arbitrary GL state.
@@ -994,7 +1024,7 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         DxgiGpuDesktopSnapshot snapshot,
         List<DxgiPreviewResource>? replacementResources)
     {
-        if (!OperatingSystem.IsWindows() || lease.GrContext == null || lease.GrContext.IsAbandoned)
+        if (!OperatingSystem.IsWindows() || !IsGrContextAlive(lease.GrContext))
         {
             return null;
         }
@@ -1008,7 +1038,7 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
 
         try
         {
-            using (ISkiaSharpPlatformGraphicsApiLease? api = lease.TryLeasePlatformGraphicsApi())
+            using (ISkiaSharpPlatformGraphicsApiLease? api = TryLeasePlatformApiIfAlive(lease))
             {
                 if (api?.Context is not EglContext egl || egl.IsLost || egl.Display.IsLost)
                 {
@@ -1145,13 +1175,23 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
             }
 
             // Platform API lease is now closed: sync Skia's GL state before wrapping or drawing.
-            if (touchedGlTextureBinding)
+            if (touchedGlTextureBinding && IsGrContextAlive(lease.GrContext))
             {
-                lease.GrContext.ResetContext(GRGlBackendState.TextureBinding);
+                try { lease.GrContext.ResetContext(GRGlBackendState.TextureBinding); } catch { }
+            }
+
+            if (!IsGrContextAlive(lease.GrContext))
+            {
+                throw new InvalidOperationException("Skia GRContext became unavailable during ANGLE tile import.");
             }
 
             foreach (TileBinding binding in bindings)
             {
+                if (!IsGrContextAlive(lease.GrContext))
+                {
+                    throw new InvalidOperationException("Skia GRContext became unavailable during ANGLE tile import.");
+                }
+
                 GRGlTextureInfo glInfo = new((uint)GlConsts.GL_TEXTURE_2D, binding.GlTextureId, GL_BGRA8_EXT);
                 GRBackendTexture backendTexture = new(binding.TexWidth, binding.TexHeight, false, glInfo);
                 SKImage? image = SKImage.FromTexture(
@@ -1182,7 +1222,7 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
             {
                 TeardownPartialBindingsAfterImportFailure(lease, bindings, ownerDisplay, ownerContext, displayCache);
             }
-            else if (touchedGlTextureBinding)
+            else if (touchedGlTextureBinding && IsGrContextAlive(lease.GrContext))
             {
                 try { lease.GrContext.ResetContext(GRGlBackendState.TextureBinding); } catch { }
             }
@@ -1208,7 +1248,7 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         bool destroyedOnCurrentLease = false;
         try
         {
-            using ISkiaSharpPlatformGraphicsApiLease? api = lease.TryLeasePlatformGraphicsApi();
+            using ISkiaSharpPlatformGraphicsApiLease? api = TryLeasePlatformApiIfAlive(lease);
             if (api?.Context is EglContext egl && ownerDisplay != null && displayCache != null &&
                 ReferenceEquals(egl.Display, ownerDisplay) && !egl.IsLost && !egl.Display.IsLost)
             {
@@ -1221,13 +1261,16 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         }
 
         // Never call ownerContext.EnsureCurrent() while holding _sync and an active ISkiaSharpApiLease;
-        // if the current lease could not destroy the partial bindings, abandon them safely.
+        // if the current lease could not destroy the partial bindings, queue them for owner-context cleanup.
         if (!destroyedOnCurrentLease)
         {
-            AbandonBindingsLocked(bindings);
+            EnqueueOrAbandonEglOnlyBindings(ownerContext, ownerDisplay, displayCache, bindings, ownerFlushed: false);
         }
 
-        try { lease.GrContext?.ResetContext(GRGlBackendState.TextureBinding); } catch { }
+        if (IsGrContextAlive(lease.GrContext))
+        {
+            try { lease.GrContext.ResetContext(GRGlBackendState.TextureBinding); } catch { }
+        }
 
         foreach (TileBinding b in bindings)
         {
@@ -1246,7 +1289,7 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         DisplayInteropCache? displayCache,
         List<DxgiPreviewResource>? replacementResources)
     {
-        if (lease.GrContext == null || lease.GrContext.IsAbandoned || !ReferenceEquals(lease.GrContext, ownerGrContext))
+        if (!IsGrContextAlive(lease.GrContext) || !ReferenceEquals(lease.GrContext, ownerGrContext))
         {
             return false;
         }
@@ -1254,7 +1297,7 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         bool compatible = false;
         try
         {
-            using ISkiaSharpPlatformGraphicsApiLease? probe = lease.TryLeasePlatformGraphicsApi();
+            using ISkiaSharpPlatformGraphicsApiLease? probe = TryLeasePlatformApiIfAlive(lease);
             if (probe?.Context is EglContext egl && ReferenceEquals(egl.Display, ownerDisplay) &&
                 !egl.IsLost && !egl.Display.IsLost &&
                 (egl.Context == ownerContextHandle || (ownerContext != null && egl.IsSharedWith(ownerContext))))
@@ -1273,12 +1316,17 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         }
 
         // Wait for all submitted Skia GPU draws referencing these textures to finish before tearing down GL/EGL/D3D objects.
-        try
+        bool ownerFlushed = false;
+        if (IsGrContextAlive(lease.GrContext))
         {
-            lease.GrContext.Flush(submit: true, synchronous: true);
-        }
-        catch
-        {
+            try
+            {
+                lease.GrContext.Flush(submit: true, synchronous: true);
+                ownerFlushed = true;
+            }
+            catch
+            {
+            }
         }
 
         foreach (TileBinding b in bindings)
@@ -1289,24 +1337,38 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
             b.BackendTexture = null;
         }
 
+        bool destroyedEglObjects = false;
         try
         {
-            using ISkiaSharpPlatformGraphicsApiLease? api = lease.TryLeasePlatformGraphicsApi();
+            using ISkiaSharpPlatformGraphicsApiLease? api = TryLeasePlatformApiIfAlive(lease);
             if (api?.Context is EglContext egl && displayCache != null && !egl.IsLost && !egl.Display.IsLost)
             {
                 DestroyEglAndGlObjects(egl, displayCache, bindings);
+                if (Volatile.Read(ref _pendingDeferredEglCleanupCount) > 0)
+                {
+                    DrainDeferredCleanupsForCurrentContext(egl);
+                }
+                destroyedEglObjects = true;
             }
         }
         catch
         {
         }
 
-        try
+        if (!destroyedEglObjects)
         {
-            lease.GrContext.ResetContext(GRGlBackendState.TextureBinding);
+            EnqueueOrAbandonEglOnlyBindings(ownerContext, ownerDisplay, displayCache, bindings, ownerFlushed: ownerFlushed);
         }
-        catch
+
+        if (IsGrContextAlive(lease.GrContext))
         {
+            try
+            {
+                lease.GrContext.ResetContext(GRGlBackendState.TextureBinding);
+            }
+            catch
+            {
+            }
         }
 
         ReleaseNativeOwners(bindings, replacementResources);
@@ -1322,12 +1384,11 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         DisplayInteropCache? displayCache,
         List<DxgiPreviewResource>? replacementResources)
     {
-        bool contextLost = ownerGrContext == null || ownerGrContext.IsAbandoned ||
-            ownerDisplay == null || ownerDisplay.IsLost ||
+        bool eglLost = ownerDisplay == null || ownerDisplay.IsLost ||
             ownerContext == null || ownerContext.IsLost;
 
         bool gpuWorkFinished = false;
-        if (contextLost || displayCache == null)
+        if (eglLost || displayCache == null)
         {
             // Explicit lost-context contract: never delete GL/EGL objects through an unrelated context.
             foreach (TileBinding b in bindings)
@@ -1352,9 +1413,9 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
 
     /// <summary>
     /// Tears the bindings down on their owner context (not the render thread) and returns true only when ANGLE's GPU
-    /// work on them was seen to finish. The owner context, and with it the EGL lock the render thread needs, is held
-    /// only for short steps: never across a GPU wait, and every GPU wait has a deadline. A synchronous Skia flush or
-    /// glFinish() has none, and once never returned while holding that lock.
+    /// work on them was seen to finish. Any direct Skia <see cref="GRContext"/> access is serialized with Avalonia's
+    /// compositor render lock before entering <see cref="EglContext.EnsureCurrent"/> (matching the render thread's own
+    /// lock order) so off-render-thread teardowns cannot corrupt Skia's GL state cache while a window renders.
     /// </summary>
     private static bool DestroyOrAbandonOnOwnerContext(
         GRContext? ownerGrContext,
@@ -1369,74 +1430,209 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         }
 
         // Step 1: submit Skia's queued draws without waiting, free Skia's wrappers, and fence the submitted work.
+        object? serverLock = TryGetServerCompositorLock();
+        bool step1ServerLockTaken = false;
+        bool step1Flushed = false;
+        int skiaDisposedCount = 0;
         GlFenceApi? fenceApi = null;
         IntPtr fence = IntPtr.Zero;
         try
         {
-            using (ownerContext.EnsureCurrent())
+            if (serverLock == null)
             {
-                if (ownerGrContext != null && !ownerGrContext.IsAbandoned)
-                {
-                    try { ownerGrContext.Flush(submit: true, synchronous: false); } catch { }
-                }
-
-                foreach (TileBinding b in bindings)
-                {
-                    b.Image?.Dispose();
-                    b.Image = null;
-                    b.BackendTexture?.Dispose();
-                    b.BackendTexture = null;
-                }
-
-                fenceApi = GlFenceApi.TryGet(ownerContext);
-                if (fenceApi != null)
-                {
-                    fence = fenceApi.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-                }
+                DeferFullTeardownToCompositor(ownerGrContext, ownerContext, displayCache, bindings);
+                return false;
             }
-        }
-        catch
-        {
-            AbandonBindingsLocked(bindings);
-            return false;
-        }
 
-        // Step 2: wait for the fence, up to a deadline, without holding the context between checks.
-        bool gpuWorkFinished = fence != IntPtr.Zero && WaitForFence(ownerContext, fenceApi!, fence);
-
-        // Step 3: destroy. GL and EGL defer freeing objects the GPU still uses, so this is safe even when the wait
-        // ran out; the caller then keeps the textures out of the pool.
-        try
-        {
-            using (ownerContext.EnsureCurrent())
+            Monitor.TryEnter(serverLock, ServerCompositorLockTimeoutMs, ref step1ServerLockTaken);
+            if (!step1ServerLockTaken)
             {
-                if (fence != IntPtr.Zero)
-                {
-                    try { fenceApi!.DeleteSync(fence); } catch { }
-                }
+                // Render thread held ServerCompositor._lock past deadline: hand off Skia wrapper disposal and
+                // subsequent EGL/GL teardown to the compositor thread so GrDirectContext is never touched off-lock
+                // and GL textures are never deleted while Skia still wraps them.
+                DeferFullTeardownToCompositor(ownerGrContext, ownerContext, displayCache, bindings);
+                return false;
+            }
 
-                if (ownerContext.IsLost || ownerContext.Display.IsLost)
+            try
+            {
+                using (ownerContext.EnsureCurrent())
                 {
-                    AbandonBindingsLocked(bindings);
-                    return false;
-                }
-
-                try
-                {
-                    DestroyEglAndGlObjects(ownerContext, displayCache, bindings);
-                }
-                finally
-                {
-                    if (ownerGrContext != null && !ownerGrContext.IsAbandoned)
+                    bool grLockTaken = false;
+                    try
                     {
-                        try { ownerGrContext.ResetContext(GRGlBackendState.TextureBinding); } catch { }
+                        if (ownerGrContext != null)
+                        {
+                            Monitor.Enter(ownerGrContext, ref grLockTaken);
+                        }
+
+                        if (IsGrContextAlive(ownerGrContext))
+                        {
+                            try
+                            {
+                                ownerGrContext.Flush(submit: true, synchronous: false);
+                                step1Flushed = true;
+                            }
+                            catch
+                            {
+                            }
+                        }
+
+                        for (int i = 0; i < bindings.Count; i++)
+                        {
+                            TileBinding b = bindings[i];
+                            b.Image?.Dispose();
+                            b.Image = null;
+                            b.BackendTexture?.Dispose();
+                            b.BackendTexture = null;
+                            skiaDisposedCount = i + 1;
+                        }
+                    }
+                    finally
+                    {
+                        if (IsGrContextAlive(ownerGrContext))
+                        {
+                            try { ownerGrContext.ResetContext(GRGlBackendState.All); } catch { }
+                        }
+
+                        if (grLockTaken)
+                        {
+                            Monitor.Exit(ownerGrContext!);
+                        }
+                    }
+
+                    fenceApi = GlFenceApi.TryGet(ownerContext);
+                    if (fenceApi != null)
+                    {
+                        fence = fenceApi.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
                     }
                 }
             }
+            finally
+            {
+                if (step1ServerLockTaken)
+                {
+                    Monitor.Exit(serverLock);
+                }
+            }
         }
         catch
         {
-            AbandonBindingsLocked(bindings);
+            if (skiaDisposedCount > 0)
+            {
+                EnqueueOrAbandonEglOnlyBindings(
+                    ownerContext,
+                    ownerContext.Display,
+                    displayCache,
+                    bindings.GetRange(0, skiaDisposedCount),
+                    ownerFlushed: step1Flushed,
+                    fenceApi,
+                    fence);
+            }
+
+            if (skiaDisposedCount < bindings.Count)
+            {
+                DeferFullTeardownToCompositor(
+                    ownerGrContext,
+                    ownerContext,
+                    displayCache,
+                    bindings.GetRange(skiaDisposedCount, bindings.Count - skiaDisposedCount));
+            }
+
+            return false;
+        }
+
+        // Step 2: wait for the fence, up to a deadline, without holding the context or compositor lock between checks.
+        bool gpuWorkFinished = fence != IntPtr.Zero && WaitForFence(ownerContext, fenceApi!, fence);
+
+        // Step 3: destroy. GL and EGL defer freeing objects the GPU still uses, so this is safe even when the wait
+        // ran out; the caller then keeps the textures out of the pool. Never delete GL textures without holding
+        // ServerCompositor._lock when ownerGrContext is alive, so Skia's GL state cache cannot desync.
+        bool step3ServerLockTaken = false;
+        try
+        {
+            Monitor.TryEnter(serverLock, 150, ref step3ServerLockTaken);
+            if (!step3ServerLockTaken)
+            {
+                EnqueueOrAbandonEglOnlyBindings(
+                    ownerContext,
+                    ownerContext.Display,
+                    displayCache,
+                    bindings,
+                    ownerFlushed: step1Flushed,
+                    fenceApi,
+                    fence);
+                return false;
+            }
+
+            try
+            {
+                using (ownerContext.EnsureCurrent())
+                {
+                    if (fence != IntPtr.Zero)
+                    {
+                        try { fenceApi!.DeleteSync(fence); } catch { }
+                        fence = IntPtr.Zero;
+                    }
+
+                    if (ownerContext.IsLost || ownerContext.Display.IsLost)
+                    {
+                        AbandonBindingsLocked(bindings);
+                        return false;
+                    }
+
+                    bool grLockTaken = false;
+                    try
+                    {
+                        if (ownerGrContext != null)
+                        {
+                            Monitor.Enter(ownerGrContext, ref grLockTaken);
+                        }
+
+                        DestroyEglAndGlObjects(ownerContext, displayCache, bindings);
+                        if (Volatile.Read(ref _pendingDeferredEglCleanupCount) > 0)
+                        {
+                            DrainDeferredCleanupsForCurrentContext(ownerContext);
+                        }
+                    }
+                    finally
+                    {
+                        try
+                        {
+                            if (IsGrContextAlive(ownerGrContext))
+                            {
+                                ownerGrContext.ResetContext(GRGlBackendState.All);
+                            }
+                        }
+                        catch
+                        {
+                        }
+
+                        if (grLockTaken)
+                        {
+                            Monitor.Exit(ownerGrContext!);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                if (step3ServerLockTaken)
+                {
+                    Monitor.Exit(serverLock!);
+                }
+            }
+        }
+        catch
+        {
+            EnqueueOrAbandonEglOnlyBindings(
+                ownerContext,
+                ownerContext.Display,
+                displayCache,
+                bindings,
+                ownerFlushed: step1Flushed,
+                fenceApi,
+                fence);
             return false;
         }
 
@@ -1496,26 +1692,414 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         foreach (TileBinding b in bindings)
         {
             if (b.EglDisplayHandle != display) continue;
+            DestroySingleEglAndGlObject(eglApi, glApi, displayCache, display, b.Pbuffer, b.GlTextureId);
+            b.GlTextureId = 0;
+            b.Pbuffer = IntPtr.Zero;
+        }
+    }
 
-            // EGL 1.5 spec order: release bound pbuffer texture before deleting GL texture and destroying pbuffer.
-            if (b.Pbuffer != IntPtr.Zero)
+    private static void DestroySingleEglAndGlObject(
+        EglInterface eglApi,
+        GlInterface glApi,
+        DisplayInteropCache displayCache,
+        IntPtr display,
+        IntPtr pbuffer,
+        uint glTextureId)
+    {
+        // EGL 1.5 spec order: release bound pbuffer texture before deleting GL texture and destroying pbuffer.
+        if (pbuffer != IntPtr.Zero)
+        {
+            try { displayCache.EglReleaseTexImage!(display, pbuffer, EglConsts.EGL_BACK_BUFFER); } catch { }
+        }
+
+        if (glTextureId != 0)
+        {
+            try { glApi.DeleteTexture((int)glTextureId); } catch { }
+        }
+
+        if (pbuffer != IntPtr.Zero)
+        {
+            try { eglApi.DestroySurface(display, pbuffer); } catch { }
+        }
+    }
+
+    private static ISkiaSharpPlatformGraphicsApiLease? TryLeasePlatformApiIfAlive(ISkiaSharpApiLease lease) =>
+        IsGrContextAlive(lease.GrContext) ? lease.TryLeasePlatformGraphicsApi() : null;
+
+    private static bool IsGrContextAlive([NotNullWhen(true)] GRContext? gr)
+    {
+        if (gr == null) return false;
+        try
+        {
+            return gr.Handle != IntPtr.Zero && !gr.IsAbandoned;
+        }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
+    }
+
+    private static void EnsureCompositorReflectionInitialized()
+    {
+        if (Volatile.Read(ref _compositorReflectionInitialized) != 0) return;
+
+        lock (CompositorReflectionSync)
+        {
+            if (Volatile.Read(ref _compositorReflectionInitialized) != 0) return;
+
+            try
             {
-                displayCache.EglReleaseTexImage!(display, b.Pbuffer, EglConsts.EGL_BACK_BUFFER);
+                _compositorServerField = typeof(Compositor).GetField("_server", BindingFlags.Instance | BindingFlags.NonPublic);
+                Type? serverType = _compositorServerField?.FieldType;
+                _serverCompositorLockField = serverType?.GetField("_lock", BindingFlags.Instance | BindingFlags.NonPublic);
+                _compositorInvokeServerJobMethod = ResolveCompositorInvokeServerJobMethod();
             }
-
-            if (b.GlTextureId != 0)
+            catch
             {
-                glApi.DeleteTexture((int)b.GlTextureId);
-                b.GlTextureId = 0;
             }
-
-            if (b.Pbuffer != IntPtr.Zero)
+            finally
             {
-                eglApi.DestroySurface(display, b.Pbuffer);
-                b.Pbuffer = IntPtr.Zero;
+                Volatile.Write(ref _compositorReflectionInitialized, 1);
             }
         }
     }
+
+    private static MethodInfo? ResolveCompositorInvokeServerJobMethod()
+    {
+        foreach (MethodInfo method in typeof(Compositor).GetMethods(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public))
+        {
+            if (method.IsGenericMethodDefinition || !string.Equals(method.Name, "InvokeServerJobAsync", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            ParameterInfo[] parameters = method.GetParameters();
+            if (parameters.Length == 2 &&
+                parameters[0].ParameterType == typeof(Action) &&
+                parameters[1].ParameterType == typeof(bool))
+            {
+                return method;
+            }
+        }
+
+        return null;
+    }
+
+    private static object? TryGetServerCompositorLock()
+    {
+        EnsureCompositorReflectionInitialized();
+        try
+        {
+            Compositor? comp = Compositor.TryGetDefaultCompositor();
+            if (comp == null || _compositorServerField == null || _serverCompositorLockField == null) return null;
+            object? server = _compositorServerField.GetValue(comp);
+            return server != null ? _serverCompositorLockField.GetValue(server) : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static void DeferFullTeardownToCompositor(
+        GRContext? ownerGrContext,
+        EglContext ownerContext,
+        DisplayInteropCache displayCache,
+        IReadOnlyList<TileBinding> bindings)
+    {
+        Interlocked.Increment(ref _lostContextAbandonmentCount);
+
+        List<IDisposable> skiaObjects = new(bindings.Count * 2);
+        List<(IntPtr DisplayHandle, IntPtr Pbuffer, uint GlTex)> eglObjects = new(bindings.Count);
+        for (int i = 0; i < bindings.Count; i++)
+        {
+            TileBinding b = bindings[i];
+            if (b.Image != null)
+            {
+                skiaObjects.Add(b.Image);
+                b.Image = null;
+            }
+            if (b.BackendTexture != null)
+            {
+                skiaObjects.Add(b.BackendTexture);
+                b.BackendTexture = null;
+            }
+            if (b.Pbuffer != IntPtr.Zero || b.GlTextureId != 0)
+            {
+                eglObjects.Add((b.EglDisplayHandle, b.Pbuffer, b.GlTextureId));
+                b.Pbuffer = IntPtr.Zero;
+                b.GlTextureId = 0;
+            }
+        }
+
+        EnsureCompositorReflectionInitialized();
+        MethodInfo? invokeMethod = _compositorInvokeServerJobMethod;
+        if (invokeMethod == null)
+        {
+            // Never queue raw GL texture deletion while Skia wrappers remain undisposed.
+            return;
+        }
+
+        WeakReference<EglContext> weakCtx = new(ownerContext);
+        Action serverJob = () =>
+        {
+            if (!weakCtx.TryGetTarget(out EglContext? ctx) || ctx.IsLost || ctx.Display.IsLost)
+            {
+                foreach (IDisposable item in skiaObjects)
+                {
+                    try { item.Dispose(); } catch { }
+                }
+                return;
+            }
+
+            try
+            {
+                using (ctx.EnsureCurrent())
+                {
+                    bool grLockTaken = false;
+                    try
+                    {
+                        if (ownerGrContext != null)
+                        {
+                            Monitor.Enter(ownerGrContext, ref grLockTaken);
+                        }
+
+                        if (IsGrContextAlive(ownerGrContext))
+                        {
+                            try { ownerGrContext.Flush(submit: true, synchronous: false); } catch { }
+                        }
+
+                        foreach (IDisposable item in skiaObjects)
+                        {
+                            try { item.Dispose(); } catch { }
+                        }
+
+                        if (!ctx.IsLost && !ctx.Display.IsLost)
+                        {
+                            IntPtr display = ctx.Display.Handle;
+                            EglInterface eglApi = ctx.Display.EglInterface;
+                            GlInterface glApi = ctx.GlInterface;
+                            foreach ((IntPtr dpy, IntPtr pbuf, uint tex) in eglObjects)
+                            {
+                                if (dpy == display)
+                                {
+                                    DestroySingleEglAndGlObject(eglApi, glApi, displayCache, display, pbuf, tex);
+                                }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        try
+                        {
+                            if (IsGrContextAlive(ownerGrContext))
+                            {
+                                ownerGrContext.ResetContext(GRGlBackendState.All);
+                            }
+                        }
+                        catch
+                        {
+                        }
+
+                        if (grLockTaken)
+                        {
+                            Monitor.Exit(ownerGrContext!);
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // If EnsureCurrent threw on a non-lost context, leave both Skia wrappers and GL textures abandoned
+                // rather than queueing GL texture ID deletion while Skia wrappers may still reference them.
+            }
+        };
+
+        void ScheduleOnUiThread()
+        {
+            try
+            {
+                Compositor? comp = Compositor.TryGetDefaultCompositor();
+                if (comp == null) return;
+                if (invokeMethod.Invoke(comp, [serverJob, false]) is Task serverTask)
+                {
+                    _ = serverTask.ContinueWith(
+                        static t => _ = t.Exception,
+                        TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            ScheduleOnUiThread();
+        }
+        else
+        {
+            try
+            {
+                Dispatcher.UIThread.Post(ScheduleOnUiThread, DispatcherPriority.Send);
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    /// <summary>
+    /// Enqueues or abandons EGL/GL objects whose Skia wrappers have already been disposed on their owning context.
+    /// Never disposes Skia <see cref="SKImage"/> or <see cref="GRBackendTexture"/> off-lock or off-context.
+    /// </summary>
+    private static void EnqueueOrAbandonEglOnlyBindings(
+        EglContext? ownerContext,
+        EglDisplay? ownerDisplay,
+        DisplayInteropCache? displayCache,
+        IReadOnlyList<TileBinding> bindings,
+        bool ownerFlushed,
+        GlFenceApi? fenceApi = null,
+        IntPtr fence = default)
+    {
+        Interlocked.Increment(ref _lostContextAbandonmentCount);
+
+        bool canDefer = ownerContext != null && ownerDisplay != null && displayCache is { IsSupported: true } &&
+            !ownerContext.IsLost && !ownerDisplay.IsLost;
+
+        if (!canDefer)
+        {
+            for (int i = 0; i < bindings.Count; i++)
+            {
+                TileBinding b = bindings[i];
+                b.Pbuffer = IntPtr.Zero;
+                b.GlTextureId = 0;
+            }
+            return;
+        }
+
+        lock (DeferredCleanupSync)
+        {
+            PruneLostDeferredCleanupsLocked();
+            WeakReference<EglContext> weakCtx = new(ownerContext!);
+            GlFenceApi? pendingFenceApi = fence != IntPtr.Zero ? fenceApi : null;
+            IntPtr pendingFence = fence;
+            for (int i = 0; i < bindings.Count; i++)
+            {
+                TileBinding b = bindings[i];
+                if (b.Pbuffer != IntPtr.Zero || b.GlTextureId != 0 || pendingFence != IntPtr.Zero)
+                {
+                    DeferredEglCleanups.Add(new DeferredEglEntry(
+                        weakCtx,
+                        displayCache!,
+                        b.EglDisplayHandle != IntPtr.Zero ? b.EglDisplayHandle : ownerDisplay!.Handle,
+                        b.Pbuffer,
+                        b.GlTextureId,
+                        ownerFlushed,
+                        pendingFenceApi,
+                        pendingFence));
+                    pendingFenceApi = null;
+                    pendingFence = IntPtr.Zero;
+                }
+                b.Pbuffer = IntPtr.Zero;
+                b.GlTextureId = 0;
+            }
+
+            if (pendingFence != IntPtr.Zero)
+            {
+                DeferredEglCleanups.Add(new DeferredEglEntry(
+                    weakCtx,
+                    displayCache!,
+                    ownerDisplay!.Handle,
+                    IntPtr.Zero,
+                    0,
+                    ownerFlushed,
+                    pendingFenceApi,
+                    pendingFence));
+            }
+
+            Volatile.Write(ref _pendingDeferredEglCleanupCount, DeferredEglCleanups.Count);
+        }
+    }
+
+    private static void PruneLostDeferredCleanupsLocked()
+    {
+        for (int i = DeferredEglCleanups.Count - 1; i >= 0; i--)
+        {
+            DeferredEglEntry entry = DeferredEglCleanups[i];
+            if (!entry.OwnerContextRef.TryGetTarget(out EglContext? ctx) || ctx.IsLost || ctx.Display.IsLost)
+            {
+                DeferredEglCleanups.RemoveAt(i);
+            }
+        }
+    }
+
+    private static void TryDrainDeferredCleanupsOnLease(ISkiaSharpApiLease lease)
+    {
+        try
+        {
+            using ISkiaSharpPlatformGraphicsApiLease? api = TryLeasePlatformApiIfAlive(lease);
+            if (api?.Context is EglContext egl && !egl.IsLost && !egl.Display.IsLost)
+            {
+                DrainDeferredCleanupsForCurrentContext(egl);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    public static void DrainDeferredCleanupsForCurrentContext(EglContext currentEgl)
+    {
+        if (Volatile.Read(ref _pendingDeferredEglCleanupCount) == 0 ||
+            currentEgl.IsLost || currentEgl.Display.IsLost)
+        {
+            return;
+        }
+
+        List<DeferredEglEntry>? matched = null;
+        lock (DeferredCleanupSync)
+        {
+            PruneLostDeferredCleanupsLocked();
+            for (int i = DeferredEglCleanups.Count - 1; i >= 0; i--)
+            {
+                DeferredEglEntry entry = DeferredEglCleanups[i];
+                if (entry.OwnerContextRef.TryGetTarget(out EglContext? owner) &&
+                    entry.EglDisplayHandle == currentEgl.Display.Handle &&
+                    (ReferenceEquals(owner, currentEgl) ||
+                     (entry.OwnerFlushed && ReferenceEquals(owner.Display, currentEgl.Display) && currentEgl.IsSharedWith(owner))))
+                {
+                    (matched ??= []).Add(entry);
+                    DeferredEglCleanups.RemoveAt(i);
+                }
+            }
+            Volatile.Write(ref _pendingDeferredEglCleanupCount, DeferredEglCleanups.Count);
+        }
+
+        if (matched == null) return;
+
+        EglInterface eglApi = currentEgl.Display.EglInterface;
+        GlInterface glApi = currentEgl.GlInterface;
+        IntPtr display = currentEgl.Display.Handle;
+        foreach (DeferredEglEntry entry in matched)
+        {
+            if (entry.Fence != IntPtr.Zero && entry.FenceApi != null)
+            {
+                try { entry.FenceApi.DeleteSync(entry.Fence); } catch { }
+            }
+            DestroySingleEglAndGlObject(eglApi, glApi, entry.DisplayCache, display, entry.Pbuffer, entry.GlTextureId);
+        }
+    }
+
+    private readonly record struct DeferredEglEntry(
+        WeakReference<EglContext> OwnerContextRef,
+        DisplayInteropCache DisplayCache,
+        IntPtr EglDisplayHandle,
+        IntPtr Pbuffer,
+        uint GlTextureId,
+        bool OwnerFlushed,
+        GlFenceApi? FenceApi = null,
+        IntPtr Fence = default);
 
     private static void ReleaseNativeOwners(List<TileBinding> bindings, List<DxgiPreviewResource>? replacementResources)
     {

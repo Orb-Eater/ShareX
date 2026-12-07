@@ -41,6 +41,8 @@ using ShareX.ScreenCaptureLib.Presentation.RegionCapture;
 using SkiaSharp;
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -162,6 +164,23 @@ internal static class IdleMemoryCoordinator
     // only take the count and skip its tidy, because start-up itself runs full collections.
     private static long _allocatedAtLastFullGc = GC.GetTotalAllocatedBytes(precise: false);
     private static int _fullGcCountSeen = GC.CollectionCount(GC.MaxGeneration);
+    private static int _quietMaintenanceCompletedCount;
+    private static int _pendingContextLossFinalizerSweeps;
+    private static int _pendingImageWindowGpuTrim;
+    private static WeakReference<object>? _hookedRenderInterfaceManager;
+    private static readonly List<WeakReference<Window>> LiveWindows = [];
+    private static int _compositionReflectionInitialized;
+    private static PropertyInfo? _compVisualRootProp;
+    private static PropertyInfo? _compTargetServerProp;
+    private static FieldInfo? _serverTargetRenderTargetField;
+    private static FieldInfo? _serverTargetLayerField;
+    private static MethodInfo? _serverTargetResetMethod;
+    private static MethodInfo? _compositorInvokeJobMethod;
+    private static FieldInfo? _compositorServerField;
+    private static PropertyInfo? _serverRenderInterfaceProp;
+    private static EventInfo? _renderInterfaceContextDisposedEvent;
+    private static PropertyInfo? _renderTargetStateProp;
+    private static PropertyInfo? _renderTargetStateIsCorruptedProp;
 
     internal static int QuietDelayMilliseconds { get; set; } = DefaultQuietMilliseconds;
     internal static int TidyRetryDelayMilliseconds { get; set; } = DefaultTidyRetryDelayMilliseconds;
@@ -181,6 +200,7 @@ internal static class IdleMemoryCoordinator
 
     internal static int ReleaseCompletedCount => Volatile.Read(ref _releaseCompletedCount);
     internal static int ReleaseSkippedCount => Volatile.Read(ref _releaseSkippedCount);
+    internal static int QuietMaintenanceCompletedCount => Volatile.Read(ref _quietMaintenanceCompletedCount);
 
     internal static void Initialize()
     {
@@ -194,6 +214,8 @@ internal static class IdleMemoryCoordinator
 
         Window.WindowOpenedEvent.AddClassHandler<Window>((window, _) => OnWindowOpened(window));
         Window.WindowClosedEvent.AddClassHandler<Window>((window, _) => OnWindowClosed(window));
+        SeedExistingWindows();
+        EnsureCompositorContextLossHooked(null);
         RegionCaptureIntegration.CaptureStarted += NotifyCaptureActivity;
         RegionCaptureIntegration.CaptureEnded += Schedule;
         LowLevelMouseHooks.AllRemoved += OnMouseHooksCleared;
@@ -492,6 +514,15 @@ internal static class IdleMemoryCoordinator
         Volatile.Write(ref _tidyDeferredCount, 0);
         Volatile.Write(ref _tidyRetryAttemptCount, 0);
         NoteFullCollection(GC.CollectionCount(GC.MaxGeneration));
+        Volatile.Write(ref _quietMaintenanceCompletedCount, 0);
+        Volatile.Write(ref _pendingContextLossFinalizerSweeps, 0);
+        Volatile.Write(ref _pendingImageWindowGpuTrim, 0);
+        lock (LiveWindows)
+        {
+            LiveWindows.Clear();
+        }
+        SeedExistingWindows();
+        EnsureCompositorContextLossHooked(null);
         QuietDelayMilliseconds = DefaultQuietMilliseconds;
         TidyRetryDelayMilliseconds = DefaultTidyRetryDelayMilliseconds;
         MaxTidyRetryAttempts = DefaultMaxTidyRetryAttempts;
@@ -525,6 +556,8 @@ internal static class IdleMemoryCoordinator
     private static void OnWindowOpened(Window window)
     {
         if (ReferenceEquals(window, _activeJanitorWindow)) return;
+        TrackLiveWindow(window);
+        EnsureCompositorContextLossHooked(ElementComposition.GetElementVisual(window)?.Compositor);
         // The overlay, scrolling capture and the task-completed toast are part of a capture; any other window (editor,
         // settings, main window) is not, and its pages are not learned as the captures' own.
         bool partOfCapture = IsPartOfCapture(window);
@@ -546,6 +579,7 @@ internal static class IdleMemoryCoordinator
     private static void OnWindowClosed(Window window)
     {
         if (ReferenceEquals(window, _activeJanitorWindow)) return;
+        UntrackLiveWindow(window);
         if (HoldsImage(window))
         {
             Schedule();
@@ -589,12 +623,40 @@ internal static class IdleMemoryCoordinator
         }
         finally
         {
+            bool schedulePostReleaseLossRetry = false;
             lock (Sync)
             {
                 if (ReferenceEquals(_delayCts, cts))
                 {
                     _delayCts = null;
+                    schedulePostReleaseLossRetry =
+                        _initialized &&
+                        Volatile.Read(ref _shutdown) == 0 &&
+                        !ApplicationLifecycle.IsClosing &&
+                        !cts.IsCancellationRequested &&
+                        ticket == Volatile.Read(ref _ticket) &&
+                        !Volatile.Read(ref _tidyDeferred) &&
+                        Volatile.Read(ref _startupReleasePending) == 0 &&
+                        Volatile.Read(ref _pendingContextLossFinalizerSweeps) > 0;
                 }
+            }
+
+            if (schedulePostReleaseLossRetry)
+            {
+                _ = Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    if (CanReleaseOnUi(ticket, CancellationToken.None) &&
+                        !Volatile.Read(ref _tidyDeferred) &&
+                        Volatile.Read(ref _pendingContextLossFinalizerSweeps) > 0)
+                    {
+                        ScheduleDeferredTidyRetry(
+                            ticket,
+                            nextAttempt: 1,
+                            Math.Max(0, TidyRetryDelayMilliseconds),
+                            "context loss during idle release",
+                            deferredByMouseHook: false);
+                    }
+                });
             }
 
             cts.Dispose();
@@ -617,6 +679,17 @@ internal static class IdleMemoryCoordinator
 
             if (!CanReleaseOnUi(ticket, token))
             {
+                if (CanRunQuietGpuMaintenanceOnUi(ticket, token))
+                {
+                    bool didQuietWork = await ExecuteImageWindowQuietMaintenanceOnUiAsync(ticket, token, periodicRecheck: false);
+                    if (didQuietWork)
+                    {
+                        releaseWorked = true;
+                        Interlocked.Increment(ref _quietMaintenanceCompletedCount);
+                        return;
+                    }
+                }
+
                 Interlocked.Increment(ref _releaseSkippedCount);
                 return;
             }
@@ -659,8 +732,45 @@ internal static class IdleMemoryCoordinator
                 return;
             }
 
+            await ResetHiddenWindowsRenderTargetsAsync(token);
+            if (!CanReleaseOnUi(ticket, token))
+            {
+                Interlocked.Increment(ref _releaseSkippedCount);
+                return;
+            }
+
+            bool deferTidy = false;
+            string? deferReason = null;
+            bool deferredByMouseHook = false;
+            if (Volatile.Read(ref _pendingContextLossFinalizerSweeps) > 0)
+            {
+                if (TryGetTidyWaitReason(out string? lossWaitReason, out bool lossByMouseHook))
+                {
+                    deferTidy = true;
+                    deferReason = lossWaitReason;
+                    deferredByMouseHook = lossByMouseHook;
+                }
+                else
+                {
+                    int seenLossCount = Interlocked.Exchange(ref _pendingContextLossFinalizerSweeps, 0);
+                    if (!await Task.Run(CollectFinalizableGpuWrappers))
+                    {
+                        Interlocked.Add(ref _pendingContextLossFinalizerSweeps, seenLossCount);
+                        deferTidy = true;
+                        deferReason = "mouse hook installed";
+                        deferredByMouseHook = true;
+                    }
+                    if (!CanReleaseOnUi(ticket, token))
+                    {
+                        Interlocked.Increment(ref _releaseSkippedCount);
+                        return;
+                    }
+                }
+            }
+
             // Flush Skia and trim ANGLE's D3D11 device via a nonactivating offscreen 1x1 janitor frame when
             // placement strictly outside all displays is verified.
+            Volatile.Write(ref _pendingImageWindowGpuTrim, 0);
             await RenderJanitorTrimFrameAsync(ticket, token, purgeAllGpuResources: startupRelease);
             if (!CanReleaseOnUi(ticket, token))
             {
@@ -689,9 +799,6 @@ internal static class IdleMemoryCoordinator
             // several 0.1-16 MB arrays), and the GC frees those only in a full collection. When the runtime stops
             // running those on its own they pile up (a copy running 17 h held 580 MB of them plus 280 MB of gaps).
             // Then one full collection here frees them, closes the gaps and gives the freed memory back to Windows.
-            bool deferTidy = false;
-            string? deferReason = null;
-            bool deferredByMouseHook = false;
             if (!EnableAggressiveGc && ShouldTidyHeap())
             {
                 if (TryGetTidyWaitReason(out string? waitReason, out bool byMouseHook))
@@ -744,6 +851,12 @@ internal static class IdleMemoryCoordinator
 
                 await Task.Run(() =>
                     GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true));
+            }
+
+            if (!startupRelease && !deferTidy && Volatile.Read(ref _pendingContextLossFinalizerSweeps) > 0)
+            {
+                deferTidy = true;
+                deferReason = "context loss during idle release";
             }
 
             // Unlock resident non-shareable private pages into Windows standby/compressed RAM while leaving
@@ -799,13 +912,13 @@ internal static class IdleMemoryCoordinator
                     Schedule();
                 }
             }
-            else if (deferTidy && !token.IsCancellationRequested)
+            else if ((deferTidy || Volatile.Read(ref _pendingContextLossFinalizerSweeps) > 0) && !token.IsCancellationRequested)
             {
                 ScheduleDeferredTidyRetry(
                     ticket,
                     nextAttempt: 1,
                     Math.Max(0, TidyRetryDelayMilliseconds),
-                    deferReason,
+                    deferReason ?? "context loss during idle release",
                     deferredByMouseHook);
             }
         }
@@ -1083,7 +1196,9 @@ internal static class IdleMemoryCoordinator
 
             Interlocked.Increment(ref _tidyRetryAttemptCount);
 
-            if (EnableAggressiveGc || !ShouldTidyHeap())
+            bool needsHeapTidy = !EnableAggressiveGc && ShouldTidyHeap();
+            bool needsLossSweep = Volatile.Read(ref _pendingContextLossFinalizerSweeps) > 0;
+            if (!needsHeapTidy && !needsLossSweep)
             {
                 ClearDeferredTidyOnComplete(ticket, cts);
                 return;
@@ -1110,9 +1225,48 @@ internal static class IdleMemoryCoordinator
             Volatile.Write(ref _tidyDeferredByMouseHook, false);
             // A full collection touches the whole live heap: those pages must not be learned as the next capture's.
             Volatile.Write(ref _otherSinceRelease, 1);
-            if (await Task.Run(TidyHeap))
+
+            bool completedWork;
+            int seenLossCount = needsLossSweep ? Interlocked.Exchange(ref _pendingContextLossFinalizerSweeps, 0) : 0;
+            if (needsHeapTidy)
             {
-                ClearDeferredTidyOnComplete(ticket, cts);
+                (bool tidied, bool finalizersCompleted) = await Task.Run(TidyHeapCore);
+                if (seenLossCount > 0 && !finalizersCompleted)
+                {
+                    Interlocked.Add(ref _pendingContextLossFinalizerSweeps, seenLossCount);
+                }
+                completedWork = tidied && (seenLossCount == 0 || finalizersCompleted);
+            }
+            else
+            {
+                completedWork = await Task.Run(CollectFinalizableGpuWrappers);
+                if (!completedWork && seenLossCount > 0)
+                {
+                    Interlocked.Add(ref _pendingContextLossFinalizerSweeps, seenLossCount);
+                }
+            }
+
+            if (completedWork)
+            {
+                if (needsLossSweep && CanReleaseOnUi(ticket, token) && !IsForegroundFullscreen())
+                {
+                    Volatile.Write(ref _pendingImageWindowGpuTrim, 0);
+                    await RenderJanitorTrimFrameAsync(ticket, token, purgeAllGpuResources: false);
+                }
+                if (!token.IsCancellationRequested && Volatile.Read(ref _pendingContextLossFinalizerSweeps) > 0)
+                {
+                    ScheduleDeferredTidyRetry(
+                        ticket,
+                        attempt + 1,
+                        Math.Max(0, TidyRetryDelayMilliseconds),
+                        "context loss during deferred GPU trim",
+                        deferredByMouseHook: false,
+                        cts);
+                }
+                else
+                {
+                    ClearDeferredTidyOnComplete(ticket, cts);
+                }
             }
             else if (!token.IsCancellationRequested)
             {
@@ -1336,11 +1490,14 @@ internal static class IdleMemoryCoordinator
         return false;
     }
 
-    private static bool TidyHeap()
+    private static bool TidyHeap() => TidyHeapCore().Tidied;
+
+    private static (bool Tidied, bool FinalizersCompleted) TidyHeapCore()
     {
         // Re-checked on this thread just before the pause (narrows, cannot completely close, the hook-install race).
-        if (LowLevelMouseHooks.AnyInstalled) return false;
+        if (LowLevelMouseHooks.AnyInstalled) return (false, false);
 
+        bool finalizersCompleted = false;
         long before = GC.GetTotalMemory(forceFullCollection: false);
         // Aggressive compacts every generation, the large-object heap included, and decommits the freed room. A forced
         // compacting collection freed the heap but kept the room committed (probe: heap 1049 -> 363 MB, committed
@@ -1352,6 +1509,7 @@ internal static class IdleMemoryCoordinator
             if (!LowLevelMouseHooks.AnyInstalled)
             {
                 GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                finalizersCompleted = true;
             }
         }
         NoteFullCollection(GC.CollectionCount(GC.MaxGeneration));
@@ -1361,10 +1519,34 @@ internal static class IdleMemoryCoordinator
         double pauseMs = info.PauseDurations.Length > 0 ? info.PauseDurations[0].TotalMilliseconds : -1;
         DebugHelper.WriteLine($"Idle heap tidy: pause {pauseMs:F1} ms, heap {before / 1048576.0:F1} -> " +
             $"{GC.GetTotalMemory(forceFullCollection: false) / 1048576.0:F1} MB, GC committed {info.TotalCommittedBytes / 1048576.0:F1} MB.");
-        return true;
+        return (true, finalizersCompleted);
     }
 
     internal static bool CanReleaseOnUi(long ticket, CancellationToken token)
+    {
+        if (!CanRunQuietGpuMaintenanceOnUi(ticket, token))
+        {
+            return false;
+        }
+
+        if (Application.Current?.ApplicationLifetime is not IClassicDesktopStyleApplicationLifetime desktop)
+        {
+            return false;
+        }
+
+        foreach (Window window in desktop.Windows)
+        {
+            if (ReferenceEquals(window, _activeJanitorWindow)) continue;
+            if (window.IsVisible && HoldsImage(window))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool CanRunQuietGpuMaintenanceOnUi(long ticket, CancellationToken token)
     {
         Dispatcher.UIThread.VerifyAccess();
 
@@ -1388,13 +1570,209 @@ internal static class IdleMemoryCoordinator
         foreach (Window window in desktop.Windows)
         {
             if (ReferenceEquals(window, _activeJanitorWindow)) continue;
-            if (window.IsVisible && HoldsImage(window))
+            if (window.IsVisible &&
+                !RegionCaptureIntegration.IsParkedOrMaintenanceWindow(window) &&
+                window.GetType().Name is "RegionCaptureWindow" or "ScrollingCaptureRegionWindow")
             {
                 return false;
             }
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// Non-disruptive quiet maintenance while a passive image window (such as <c>EditorWindow</c> or
+    /// <c>ScrollingCaptureWindow</c>) stays open: trims any hidden full-size parked overlay down to 1x1 when not in
+    /// fullscreen, resets stale render targets on hidden windows, finalizes orphaned unmanaged GPU wrappers only when a
+    /// compositor context loss actually occurred, and trims ANGLE/Skia caches when not in fullscreen, without paging out
+    /// resident working-set memory.
+    /// </summary>
+    private static async Task<bool> ExecuteImageWindowQuietMaintenanceOnUiAsync(
+        long ticket,
+        CancellationToken token,
+        bool periodicRecheck)
+    {
+        EnsureCompositorContextLossHooked(null);
+
+        bool trimmedOverlay = false;
+        if (RegionCaptureIntegration.HasUntrimmedParkedWindow && !IsForegroundFullscreen())
+        {
+            Volatile.Write(ref _otherSinceRelease, 1);
+            await RegionCaptureIntegration.TrimParkedWindowForIdleAsync();
+            trimmedOverlay = !RegionCaptureIntegration.HasUntrimmedParkedWindow;
+        }
+        if (!CanRunQuietGpuMaintenanceOnUi(ticket, token)) return trimmedOverlay;
+
+        int resetHidden = await ResetHiddenWindowsRenderTargetsAsync(token);
+        if (!CanRunQuietGpuMaintenanceOnUi(ticket, token)) return trimmedOverlay || resetHidden > 0;
+
+        bool ranFinalizerSweep = false;
+        if (Volatile.Read(ref _pendingContextLossFinalizerSweeps) > 0 &&
+            !TryGetTidyWaitReason(out _, out _))
+        {
+            Volatile.Write(ref _otherSinceRelease, 1);
+            int seenLossCount = Interlocked.Exchange(ref _pendingContextLossFinalizerSweeps, 0);
+            if (await Task.Run(CollectFinalizableGpuWrappers))
+            {
+                ranFinalizerSweep = true;
+            }
+            else
+            {
+                Interlocked.Add(ref _pendingContextLossFinalizerSweeps, seenLossCount);
+            }
+
+            if (!CanRunQuietGpuMaintenanceOnUi(ticket, token))
+            {
+                return trimmedOverlay || resetHidden > 0 || ranFinalizerSweep;
+            }
+        }
+
+        bool needsGpuTrim = !periodicRecheck ||
+            Volatile.Read(ref _pendingImageWindowGpuTrim) != 0 ||
+            trimmedOverlay ||
+            resetHidden > 0 ||
+            ranFinalizerSweep ||
+            DxgiAngleSurfaceSource.PendingDeferredCleanupCount > 0;
+
+        bool ranGpuTrim = false;
+        if (needsGpuTrim)
+        {
+            if (!IsForegroundFullscreen())
+            {
+                Volatile.Write(ref _pendingImageWindowGpuTrim, 0);
+                Volatile.Write(ref _otherSinceRelease, 1);
+                await RenderJanitorTrimFrameAsync(ticket, token, purgeAllGpuResources: false, allowImageWindows: true);
+                ranGpuTrim = true;
+                if (!CanRunQuietGpuMaintenanceOnUi(ticket, token))
+                {
+                    return true;
+                }
+            }
+            else
+            {
+                Volatile.Write(ref _pendingImageWindowGpuTrim, 1);
+            }
+        }
+
+        bool didWork = trimmedOverlay || resetHidden > 0 || ranFinalizerSweep || ranGpuTrim;
+        if (didWork)
+        {
+            SKGraphics.PurgeResourceCache();
+            FastPngWriter.ReleaseBuffers();
+            if (OperatingSystem.IsWindows())
+            {
+                bool keepLink = KeepScreenLinkOpen && DxgiDesktopCapturer.IsLinkWanted && !IsForegroundFullscreen();
+                DxgiDesktopCapturer.TrimIdle(keepLink);
+                if (KeepScreenLinkOpen && DxgiDesktopCapturer.IsLinkWanted)
+                {
+                    StartScreenLinkKeeper();
+                }
+            }
+        }
+
+        if (!periodicRecheck)
+        {
+            StartImageWindowQuietRecheck(ticket);
+        }
+
+        return didWork;
+    }
+
+    private static bool CollectFinalizableGpuWrappers()
+    {
+        if (LowLevelMouseHooks.AnyInstalled) return false;
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: false);
+        if (LowLevelMouseHooks.AnyInstalled) return false;
+        GC.WaitForPendingFinalizers();
+        if (LowLevelMouseHooks.AnyInstalled) return false;
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: false);
+        NoteFullCollection(GC.CollectionCount(GC.MaxGeneration));
+        return true;
+    }
+
+    private static void StartImageWindowQuietRecheck(long ticket)
+    {
+        CancellationTokenSource recheckCts = new();
+        CancellationTokenSource? previous;
+        lock (Sync)
+        {
+            if (Volatile.Read(ref _shutdown) != 0 || ApplicationLifecycle.IsClosing || ticket != Volatile.Read(ref _ticket))
+            {
+                recheckCts.Dispose();
+                return;
+            }
+            previous = _driftCts;
+            _driftCts = recheckCts;
+        }
+
+        CancelQuietly(previous);
+        _ = MonitorImageWindowQuietRecheckAsync(ticket, recheckCts);
+    }
+
+    private static async Task MonitorImageWindowQuietRecheckAsync(long ticket, CancellationTokenSource cts)
+    {
+        CancellationToken token = cts.Token;
+        try
+        {
+            while (!token.IsCancellationRequested &&
+                   Volatile.Read(ref _shutdown) == 0 &&
+                   !ApplicationLifecycle.IsClosing &&
+                   ticket == Volatile.Read(ref _ticket))
+            {
+                await Task.Delay(IdleRecheckMilliseconds, token).ConfigureAwait(false);
+                if (token.IsCancellationRequested ||
+                    Volatile.Read(ref _shutdown) != 0 ||
+                    ApplicationLifecycle.IsClosing ||
+                    ticket != Volatile.Read(ref _ticket))
+                {
+                    return;
+                }
+
+                await Dispatcher.UIThread.InvokeAsync(async () =>
+                {
+                    if (!CanRunQuietGpuMaintenanceOnUi(ticket, token)) return;
+                    if (!ReleaseGate.Wait(0)) return;
+                    try
+                    {
+                        if (CanRunQuietGpuMaintenanceOnUi(ticket, token) && !CanReleaseOnUi(ticket, token))
+                        {
+                            bool didWork = await ExecuteImageWindowQuietMaintenanceOnUiAsync(
+                                ticket,
+                                token,
+                                periodicRecheck: true);
+                            if (didWork)
+                            {
+                                Volatile.Write(ref _otherSinceRelease, 1);
+                                Interlocked.Increment(ref _quietMaintenanceCompletedCount);
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        ReleaseGate.Release();
+                    }
+                });
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            DebugHelper.WriteException(ex, "Image-window idle GPU recheck failed.");
+        }
+        finally
+        {
+            lock (Sync)
+            {
+                if (ReferenceEquals(_driftCts, cts))
+                {
+                    _driftCts = null;
+                }
+            }
+            cts.Dispose();
+        }
     }
 
     internal static bool HoldsImage(Window window)
@@ -1561,7 +1939,11 @@ internal static class IdleMemoryCoordinator
         }
     }
 
-    private static async Task RenderJanitorTrimFrameAsync(long ticket, CancellationToken token, bool purgeAllGpuResources = false)
+    private static async Task RenderJanitorTrimFrameAsync(
+        long ticket,
+        CancellationToken token,
+        bool purgeAllGpuResources = false,
+        bool allowImageWindows = false)
     {
         if (!OperatingSystem.IsWindows()) return;
 
@@ -1583,7 +1965,8 @@ internal static class IdleMemoryCoordinator
         {
             window.Show();
             Compositor? compositor = ElementComposition.GetElementVisual(window)?.Compositor;
-            for (int i = 0; i < 2 && compositor != null && CanReleaseOnUi(ticket, token); i++)
+            for (int i = 0; i < 2 && compositor != null &&
+                (allowImageWindows ? CanRunQuietGpuMaintenanceOnUi(ticket, token) : CanReleaseOnUi(ticket, token)); i++)
             {
                 (window.Content as Control)?.InvalidateVisual();
                 using CancellationTokenSource frameTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -1648,7 +2031,7 @@ internal static class IdleMemoryCoordinator
 
             using ISkiaSharpApiLease lease = feature.Lease();
             GRContext? gr = lease.GrContext;
-            if (gr == null || gr.IsAbandoned) return;
+            if (!IsGrContextAlive(gr)) return;
 
             gr.Flush(submit: true);
             if (purgeAllGpuResources)
@@ -1671,10 +2054,14 @@ internal static class IdleMemoryCoordinator
 
         private static void TrimAngleD3D11Device(ISkiaSharpApiLease lease)
         {
+            if (!IsGrContextAlive(lease.GrContext)) return;
+
             try
             {
                 using ISkiaSharpPlatformGraphicsApiLease? api = lease.TryLeasePlatformGraphicsApi();
                 if (api?.Context is not EglContext egl || egl.IsLost || egl.Display.IsLost) return;
+
+                DxgiAngleSurfaceSource.DrainDeferredCleanupsForCurrentContext(egl);
 
                 IntPtr eglDisplay = egl.Display.Handle;
                 if (eglDisplay == IntPtr.Zero) return;
@@ -1709,6 +2096,19 @@ internal static class IdleMemoryCoordinator
             catch (Exception ex)
             {
                 DebugHelper.WriteException(ex, "ANGLE Direct3D trim failed.");
+            }
+        }
+
+        private static bool IsGrContextAlive([System.Diagnostics.CodeAnalysis.NotNullWhen(true)] GRContext? gr)
+        {
+            if (gr == null) return false;
+            try
+            {
+                return gr.Handle != IntPtr.Zero && !gr.IsAbandoned;
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
             }
         }
 
@@ -2252,6 +2652,401 @@ internal static class IdleMemoryCoordinator
 
     [DllImport("user32.dll")]
     private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+    private static void SeedExistingWindows()
+    {
+        if (Application.Current?.ApplicationLifetime is not IClassicDesktopStyleApplicationLifetime desktop) return;
+        foreach (Window w in desktop.Windows)
+        {
+            if (!ReferenceEquals(w, _activeJanitorWindow))
+            {
+                TrackLiveWindow(w);
+            }
+        }
+    }
+
+    private static void TrackLiveWindow(Window window)
+    {
+        lock (LiveWindows)
+        {
+            for (int i = LiveWindows.Count - 1; i >= 0; i--)
+            {
+                if (!LiveWindows[i].TryGetTarget(out Window? existing))
+                {
+                    LiveWindows.RemoveAt(i);
+                }
+                else if (ReferenceEquals(existing, window))
+                {
+                    return;
+                }
+            }
+            LiveWindows.Add(new WeakReference<Window>(window));
+        }
+    }
+
+    private static void UntrackLiveWindow(Window window)
+    {
+        lock (LiveWindows)
+        {
+            for (int i = LiveWindows.Count - 1; i >= 0; i--)
+            {
+                if (!LiveWindows[i].TryGetTarget(out Window? existing) || ReferenceEquals(existing, window))
+                {
+                    LiveWindows.RemoveAt(i);
+                }
+            }
+        }
+    }
+
+    private static void EnsureCompositionReflectionInitialized()
+    {
+        if (Volatile.Read(ref _compositionReflectionInitialized) != 0) return;
+
+        try
+        {
+            _compVisualRootProp = typeof(CompositionVisual).GetProperty(
+                "Root", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+            Type? compTargetType = _compVisualRootProp?.PropertyType;
+            _compTargetServerProp = compTargetType?.GetProperty(
+                "Server", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.DeclaredOnly);
+            Type? serverTargetType = _compTargetServerProp?.PropertyType;
+            _serverTargetRenderTargetField = serverTargetType?.GetField(
+                "_renderTarget", BindingFlags.Instance | BindingFlags.NonPublic);
+            _serverTargetLayerField = serverTargetType?.GetField(
+                "_layer", BindingFlags.Instance | BindingFlags.NonPublic);
+            _serverTargetResetMethod = serverTargetType?.GetMethod(
+                "ResetRenderTarget", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, null, Type.EmptyTypes, null);
+            _compositorInvokeJobMethod = ResolveCompositorInvokeServerJobMethod();
+            _compositorServerField = typeof(Compositor).GetField(
+                "_server", BindingFlags.Instance | BindingFlags.NonPublic);
+            _serverRenderInterfaceProp = _compositorServerField?.FieldType.GetProperty(
+                "RenderInterface", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+            _renderInterfaceContextDisposedEvent = _serverRenderInterfaceProp?.PropertyType.GetEvent(
+                "ContextDisposed", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+            _renderTargetStateProp = typeof(IRenderTarget).GetProperty(
+                "PlatformRenderTargetState", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+            _renderTargetStateIsCorruptedProp = _renderTargetStateProp?.PropertyType.GetProperty(
+                "IsCorrupted", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        }
+        catch
+        {
+        }
+        finally
+        {
+            Volatile.Write(ref _compositionReflectionInitialized, 1);
+        }
+    }
+
+    private static MethodInfo? ResolveCompositorInvokeServerJobMethod()
+    {
+        foreach (MethodInfo method in typeof(Compositor).GetMethods(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public))
+        {
+            if (method.IsGenericMethodDefinition || !string.Equals(method.Name, "InvokeServerJobAsync", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            ParameterInfo[] parameters = method.GetParameters();
+            if (parameters.Length == 2 &&
+                parameters[0].ParameterType == typeof(Action) &&
+                parameters[1].ParameterType == typeof(bool))
+            {
+                return method;
+            }
+        }
+
+        return null;
+    }
+
+    private static void OnCompositorContextDisposed()
+    {
+        Interlocked.Increment(ref _pendingContextLossFinalizerSweeps);
+        bool shouldSchedule;
+        lock (Sync)
+        {
+            shouldSchedule = _initialized && Volatile.Read(ref _shutdown) == 0 && _delayCts == null;
+        }
+
+        if (shouldSchedule)
+        {
+            Schedule();
+        }
+    }
+
+    private static void EnsureCompositorContextLossHooked(Compositor? compositor)
+    {
+        EnsureCompositionReflectionInitialized();
+        if (_compositorServerField == null || _serverRenderInterfaceProp == null || _renderInterfaceContextDisposedEvent == null)
+        {
+            return;
+        }
+
+        try
+        {
+            compositor ??= Compositor.TryGetDefaultCompositor();
+            if (compositor == null) return;
+
+            object? server = _compositorServerField.GetValue(compositor);
+            object? manager = server != null ? _serverRenderInterfaceProp.GetValue(server) : null;
+            if (manager == null) return;
+
+            lock (Sync)
+            {
+                if (_hookedRenderInterfaceManager != null &&
+                    _hookedRenderInterfaceManager.TryGetTarget(out object? existing) &&
+                    ReferenceEquals(existing, manager))
+                {
+                    return;
+                }
+
+                _renderInterfaceContextDisposedEvent.AddEventHandler(manager, (Action)OnCompositorContextDisposed);
+                _hookedRenderInterfaceManager = new WeakReference<object>(manager);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private sealed class HiddenWindowResetCandidate(Window window, object serverTarget, bool isParkedOverlay)
+    {
+        public Window Window { get; } = window;
+        public object ServerTarget { get; } = serverTarget;
+        public bool IsParkedOverlay { get; } = isParkedOverlay;
+        public int BecameVisible;
+        public int WasReset;
+    }
+
+    private static async Task<int> ResetHiddenWindowsRenderTargetsAsync(CancellationToken token)
+    {
+        Dispatcher.UIThread.VerifyAccess();
+        EnsureCompositionReflectionInitialized();
+        if (_compVisualRootProp == null || _compTargetServerProp == null ||
+            _serverTargetRenderTargetField == null || _serverTargetLayerField == null ||
+            _serverTargetResetMethod == null || _compositorInvokeJobMethod == null)
+        {
+            return 0;
+        }
+
+        List<Window> windows = [];
+        lock (LiveWindows)
+        {
+            for (int i = LiveWindows.Count - 1; i >= 0; i--)
+            {
+                if (!LiveWindows[i].TryGetTarget(out Window? w))
+                {
+                    LiveWindows.RemoveAt(i);
+                }
+                else
+                {
+                    windows.Add(w);
+                }
+            }
+        }
+
+        if (Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
+        {
+            foreach (Window w in desktop.Windows)
+            {
+                if (!windows.Contains(w))
+                {
+                    windows.Add(w);
+                }
+            }
+        }
+
+        Compositor? compositor = Compositor.TryGetDefaultCompositor();
+        List<HiddenWindowResetCandidate>? candidates = null;
+        foreach (Window window in windows)
+        {
+            if (ReferenceEquals(window, _activeJanitorWindow) || window.IsVisible) continue;
+
+            try
+            {
+                CompositionVisual? visual = ElementComposition.GetElementVisual(window);
+                if (visual == null) continue;
+                compositor ??= visual.Compositor;
+
+                object? compTarget = _compVisualRootProp.GetValue(visual);
+                object? serverTarget = compTarget != null ? _compTargetServerProp.GetValue(compTarget) : null;
+                if (serverTarget == null) continue;
+
+                bool isParkedOverlay = RegionCaptureIntegration.IsParkedOrMaintenanceWindow(window);
+                (candidates ??= []).Add(new HiddenWindowResetCandidate(window, serverTarget, isParkedOverlay));
+            }
+            catch
+            {
+            }
+        }
+
+        if (candidates == null || candidates.Count == 0 || compositor == null)
+        {
+            return 0;
+        }
+
+        EnsureCompositorContextLossHooked(compositor);
+
+        List<(Window Window, EventHandler<AvaloniaPropertyChangedEventArgs> Handler)> subscriptions = new(candidates.Count);
+        foreach (HiddenWindowResetCandidate candidate in candidates)
+        {
+            HiddenWindowResetCandidate captured = candidate;
+            EventHandler<AvaloniaPropertyChangedEventArgs> handler = (_, e) =>
+            {
+                if (e.Property == Visual.IsVisibleProperty && captured.Window.IsVisible)
+                {
+                    Volatile.Write(ref captured.BecameVisible, 1);
+                }
+            };
+            captured.Window.PropertyChanged += handler;
+            subscriptions.Add((captured.Window, handler));
+            if (captured.Window.IsVisible)
+            {
+                Volatile.Write(ref captured.BecameVisible, 1);
+            }
+        }
+
+        int actualResetCount = 0;
+        int jobAbandoned = 0;
+        int cleanedUp = 0;
+        Task? pendingServerTask = null;
+
+        void CleanupSubscriptionsOnUi()
+        {
+            if (Interlocked.Exchange(ref cleanedUp, 1) != 0) return;
+
+            foreach ((Window win, EventHandler<AvaloniaPropertyChangedEventArgs> handler) in subscriptions)
+            {
+                win.PropertyChanged -= handler;
+            }
+
+            foreach (HiddenWindowResetCandidate candidate in candidates)
+            {
+                if (Volatile.Read(ref candidate.WasReset) != 0 && candidate.Window.IsVisible)
+                {
+                    try { candidate.Window.InvalidateVisual(); } catch { }
+                }
+            }
+        }
+
+        try
+        {
+            FieldInfo renderTargetField = _serverTargetRenderTargetField;
+            FieldInfo layerField = _serverTargetLayerField;
+            MethodInfo resetMethod = _serverTargetResetMethod;
+            Action job = () =>
+            {
+                if (Volatile.Read(ref jobAbandoned) != 0) return;
+
+                int count = 0;
+                foreach (HiddenWindowResetCandidate candidate in candidates)
+                {
+                    if (Volatile.Read(ref jobAbandoned) != 0 || Volatile.Read(ref candidate.BecameVisible) != 0)
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        object? renderTarget = renderTargetField.GetValue(candidate.ServerTarget);
+                        object? layer = layerField.GetValue(candidate.ServerTarget);
+                        if (renderTarget == null && layer == null) continue;
+
+                        bool corrupted = IsRenderTargetCorrupted(renderTarget);
+                        if (candidate.IsParkedOverlay && !corrupted)
+                        {
+                            continue;
+                        }
+
+                        Volatile.Write(ref _otherSinceRelease, 1);
+                        Volatile.Write(ref candidate.WasReset, 1);
+                        resetMethod.Invoke(candidate.ServerTarget, null);
+                        count++;
+                        if (corrupted)
+                        {
+                            Interlocked.Increment(ref _pendingContextLossFinalizerSweeps);
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                Volatile.Write(ref actualResetCount, count);
+            };
+
+            if (_compositorInvokeJobMethod.Invoke(compositor, [job, false]) is Task serverTask)
+            {
+                pendingServerTask = serverTask;
+                using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                timeoutCts.CancelAfter(500);
+                Task completed = await Task.WhenAny(serverTask, Task.Delay(Timeout.InfiniteTimeSpan, timeoutCts.Token));
+                timeoutCts.Cancel();
+                if (ReferenceEquals(completed, serverTask))
+                {
+                    await serverTask;
+                    return Volatile.Read(ref actualResetCount);
+                }
+
+                Volatile.Write(ref jobAbandoned, 1);
+                _ = serverTask.ContinueWith(
+                    static t => _ = t.Exception,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
+                token.ThrowIfCancellationRequested();
+                return 0;
+            }
+
+            return 0;
+        }
+        catch (OperationCanceledException)
+        {
+            Volatile.Write(ref jobAbandoned, 1);
+            throw;
+        }
+        catch
+        {
+            Volatile.Write(ref jobAbandoned, 1);
+            return 0;
+        }
+        finally
+        {
+            if (pendingServerTask == null || pendingServerTask.IsCompleted)
+            {
+                CleanupSubscriptionsOnUi();
+            }
+            else
+            {
+                Volatile.Write(ref jobAbandoned, 1);
+                _ = pendingServerTask.ContinueWith(_ =>
+                {
+                    try
+                    {
+                        Dispatcher.UIThread.Post(CleanupSubscriptionsOnUi, DispatcherPriority.Send);
+                    }
+                    catch
+                    {
+                    }
+                }, TaskScheduler.Default);
+            }
+        }
+    }
+
+    private static bool IsRenderTargetCorrupted(object? renderTarget)
+    {
+        if (renderTarget == null || _renderTargetStateProp == null || _renderTargetStateIsCorruptedProp == null)
+        {
+            return false;
+        }
+
+        try
+        {
+            object? state = _renderTargetStateProp.GetValue(renderTarget);
+            return state != null && _renderTargetStateIsCorruptedProp.GetValue(state) is true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

@@ -61,6 +61,7 @@ public static class AnnotationEffectVisualUpdater
             return;
         }
 
+        IDisposable? previousBitmap = (shapeControl.Fill as ImageBrush)?.Source as IDisposable;
         var brush = new ImageBrush(BitmapConversionHelpers.ToAvaloniBitmap(annotation.EffectBitmap))
         {
             Stretch = Stretch.Fill,
@@ -81,6 +82,10 @@ public static class AnnotationEffectVisualUpdater
         }
 
         shapeControl.Fill = brush;
+        if (!ReferenceEquals(previousBitmap, brush.Source))
+        {
+            previousBitmap?.Dispose();
+        }
     }
 
     private static Rect GetBounds(Control shape, BaseEffectAnnotation annotation)
