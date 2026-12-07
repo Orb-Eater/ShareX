@@ -65,6 +65,7 @@ namespace ShareX
         }
 
         internal bool ForceTiffAndCopyFile { get; set; }
+        internal Func<bool> IsCurrentTiffCapture { get; set; }
 
         private Action<string, bool> fileSavedCallback;
 

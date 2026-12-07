@@ -793,14 +793,11 @@ namespace ShareX
                         string screenshotsFolder = TaskHelpers.GetScreenshotsFolder(Info.TaskSettings, Info.Metadata);
                         string filePath = TaskHelpers.HandleExistsFile(screenshotsFolder, Info.FileName, Info.TaskSettings);
 
-                        if (!string.IsNullOrEmpty(filePath))
+                        if (!string.IsNullOrEmpty(filePath) && imageData.Write(filePath, capturePreview, out var snapshot))
                         {
                             Info.FilePath = filePath;
-                            if (imageData.Write(Info.FilePath, capturePreview, out var snapshot))
-                            {
-                                SavedPreview = snapshot;
-                                DebugHelper.WriteLine("Image saved to file: " + Info.FilePath);
-                            }
+                            SavedPreview = snapshot;
+                            DebugHelper.WriteLine("Image saved to file: " + Info.FilePath);
                         }
                     }
 
@@ -871,12 +868,12 @@ namespace ShareX
                                 Data = imageData.ImageStream;
                             }
 
-                            Info.FilePath = selectedPath;
-                            HelpersOptions.LastSaveDirectory = Path.GetDirectoryName(Info.FilePath);
-                            imageSaved = imageData.Write(Info.FilePath, capturePreview, out var snapshot);
-                            SavedPreview = snapshot;
+                            imageSaved = imageData.Write(selectedPath, capturePreview, out var snapshot);
                             if (imageSaved)
                             {
+                                Info.FilePath = selectedPath;
+                                HelpersOptions.LastSaveDirectory = Path.GetDirectoryName(Info.FilePath);
+                                SavedPreview = snapshot;
                                 DebugHelper.WriteLine("Image saved to file with dialog: " + Info.FilePath);
                             }
                         } while (!imageSaved);
@@ -983,7 +980,8 @@ namespace ShareX
                 if (Info.TaskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.CopyFileToClipboard) ||
                     Info.Metadata?.ForceTiffAndCopyFile == true)
                 {
-                    bool copied = ClipboardHelpers.CopyFile(Info.FilePath);
+                    bool isCurrent = Info.Metadata?.IsCurrentTiffCapture == null || Info.Metadata.IsCurrentTiffCapture();
+                    bool copied = isCurrent && ClipboardHelpers.CopyFile(Info.FilePath);
                     Info.Metadata?.NotifyFileSaved(Info.FilePath, copied);
                 }
                 else if (Info.TaskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.CopyFilePathToClipboard))

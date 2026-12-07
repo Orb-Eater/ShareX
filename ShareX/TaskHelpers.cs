@@ -964,14 +964,14 @@ namespace ShareX
 
             await ScrollingCaptureWindowIntegration.StartStopAsync(
                 scrollingOptions,
-                img => RunScrollingCaptureTask(img, taskSettings, scrollingOptions, null),
+                img => RunScrollingCaptureTask(img, taskSettings, scrollingOptions, null, null),
                 () => PlayNotificationSoundAsync(NotificationSound.ActionCompleted, taskSettings),
                 taskSettings.CaptureSettingsReference.RegionCaptureOptions,
-                (img, onSaved) => RunScrollingCaptureTask(img, taskSettings, scrollingOptions, onSaved),
+                (img, isCurrent, onSaved) => RunScrollingCaptureTask(img, taskSettings, scrollingOptions, isCurrent, onSaved),
                 (img, isCurrent) => SaveTallScrollingCaptureAsTiffAsync(img, taskSettings, isCurrent));
         }
 
-        internal static void RunScrollingCaptureTask(Bitmap img, TaskSettings sourceTaskSettings, ScrollingCaptureOptions scrollingOptions, Action<ScrollingCaptureTiffSaveResult> onSaved)
+        internal static void RunScrollingCaptureTask(Bitmap img, TaskSettings sourceTaskSettings, ScrollingCaptureOptions scrollingOptions, Func<bool> isCurrent, Action<ScrollingCaptureTiffSaveResult> onSaved)
         {
             if (img == null)
             {
@@ -985,6 +985,7 @@ namespace ShareX
             if (scrollingOptions != null && scrollingOptions.ShouldAutoSaveAsTiff(img.Width, img.Height))
             {
                 metadata.ForceTiffAndCopyFile = true;
+                metadata.IsCurrentTiffCapture = isCurrent;
                 metadata.FileSavedCallback = onSaved != null
                     ? (path, copied) => onSaved(new ScrollingCaptureTiffSaveResult(path, copied))
                     : null;

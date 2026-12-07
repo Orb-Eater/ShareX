@@ -46,19 +46,21 @@ public partial class ScrollingCaptureWindow : Window
 {
     private static readonly Cursor PanCursor = new(StandardCursorType.SizeAll);
 
+    private static long _globalCaptureGeneration;
+
     private readonly ScrollingCaptureService _service;
     private readonly Action<DrawingBitmap>? _uploadRequested;
-    private readonly Action<DrawingBitmap, Action<ScrollingCaptureTiffSaveResult>?>? _uploadWithSavedPathRequested;
+    private readonly Action<DrawingBitmap, Func<bool>, Action<ScrollingCaptureTiffSaveResult>?>? _uploadWithSavedPathRequested;
     private readonly Func<DrawingBitmap, Func<bool>, Task<ScrollingCaptureTiffSaveResult>>? _saveTallTiffRequested;
     private readonly Action? _playNotificationSound;
     private AvaloniaBitmap? _previewBitmap;
     private bool _captureOperation;
     private bool _closeRequested;
     private bool _isClosed;
-    private int _captureGeneration;
+    private long _captureGeneration = Interlocked.Increment(ref _globalCaptureGeneration);
     private string? _savedTiffPath;
     private Task<ScrollingCaptureTiffSaveResult>? _pendingTiffSaveTask;
-    private int _savingTiffGeneration = -1;
+    private long _savingTiffGeneration = -1;
     private bool _isPanning;
     private Point _panStart;
     private Vector _panStartOffset;
@@ -82,7 +84,7 @@ public partial class ScrollingCaptureWindow : Window
         Action<DrawingBitmap>? uploadRequested,
         Action? playNotificationSound,
         RegionCaptureOptions? regionCaptureOptions,
-        Action<DrawingBitmap, Action<ScrollingCaptureTiffSaveResult>?>? uploadWithSavedPathRequested,
+        Action<DrawingBitmap, Func<bool>, Action<ScrollingCaptureTiffSaveResult>?>? uploadWithSavedPathRequested,
         Func<DrawingBitmap, Func<bool>, Task<ScrollingCaptureTiffSaveResult>>? saveTallTiffRequested)
     {
         _service = new ScrollingCaptureService(options, regionCaptureOptions);
@@ -296,7 +298,7 @@ public partial class ScrollingCaptureWindow : Window
 
     private void ResetPreview()
     {
-        Interlocked.Increment(ref _captureGeneration);
+        Volatile.Write(ref _captureGeneration, Interlocked.Increment(ref _globalCaptureGeneration));
         _savedTiffPath = null;
         _pendingTiffSaveTask = null;
         PreviewImage.Source = null;
@@ -329,7 +331,7 @@ public partial class ScrollingCaptureWindow : Window
         DrawingBitmap copy = (DrawingBitmap)_service.Result.Copy();
         if (_uploadWithSavedPathRequested != null)
         {
-            int generation = Volatile.Read(ref _captureGeneration);
+            long generation = Volatile.Read(ref _captureGeneration);
             bool expectTiff = _service.Options.ShouldAutoSaveAsTiff(copy.Width, copy.Height);
             TaskCompletionSource<ScrollingCaptureTiffSaveResult>? tcs = expectTiff
                 ? new TaskCompletionSource<ScrollingCaptureTiffSaveResult>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -341,7 +343,7 @@ public partial class ScrollingCaptureWindow : Window
 
             try
             {
-                _uploadWithSavedPathRequested.Invoke(copy, saveResult =>
+                _uploadWithSavedPathRequested.Invoke(copy, () => Volatile.Read(ref _globalCaptureGeneration) == generation, saveResult =>
                 {
                     string? tiffPath = !string.IsNullOrEmpty(saveResult.FilePath) &&
                         (saveResult.FilePath.EndsWith(".tif", StringComparison.OrdinalIgnoreCase) || saveResult.FilePath.EndsWith(".tiff", StringComparison.OrdinalIgnoreCase))
@@ -380,7 +382,7 @@ public partial class ScrollingCaptureWindow : Window
 
     private async Task CopyResultAsync()
     {
-        int generation = Volatile.Read(ref _captureGeneration);
+        long generation = Volatile.Read(ref _captureGeneration);
         if (_service.Result == null || _savingTiffGeneration == generation)
         {
             return;
@@ -458,7 +460,7 @@ public partial class ScrollingCaptureWindow : Window
 
     private async Task SaveAndCopyTallTiffAsync()
     {
-        int generation = Volatile.Read(ref _captureGeneration);
+        long generation = Volatile.Read(ref _captureGeneration);
         if (_service.Result == null || _saveTallTiffRequested == null || _savingTiffGeneration == generation)
         {
             return;
@@ -473,9 +475,9 @@ public partial class ScrollingCaptureWindow : Window
         Task<ScrollingCaptureTiffSaveResult> saveTask;
         try
         {
-            // Remains true if the window closes mid-save (OnClosed does not bump _captureGeneration),
-            // and turns false only if a newer capture starts via ResetPreview().
-            saveTask = _saveTallTiffRequested(copy, () => Volatile.Read(ref _captureGeneration) == generation);
+            // Uses the process-wide generation counter so closing this window mid-save still completes the copy,
+            // while starting a new capture in this or a reopened window marks the older save stale.
+            saveTask = _saveTallTiffRequested(copy, () => Volatile.Read(ref _globalCaptureGeneration) == generation);
         }
         catch (Exception ex)
         {
