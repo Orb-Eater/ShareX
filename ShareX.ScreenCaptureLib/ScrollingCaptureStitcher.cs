@@ -1905,9 +1905,13 @@ namespace ShareX.ScreenCaptureLib
 
                     if (IsGoodRow(rowSamples, rowMatched) && rowTexMatched == rowTex)
                     {
-                        if (rowTex >= 8 && HasHighContrastMatchedEdges(pRow, cRow, xLeft, xRight, xStep))
+                        if (rowTex >= 8)
                         {
-                            topMaxAlpha = 1.0;
+                            double floor = ImpliedFadeAlphaFloor(pRow, cRow, xLeft, xRight, xStep);
+                            if (floor > topMaxAlpha)
+                            {
+                                topMaxAlpha = floor;
+                            }
                         }
                     }
                     else if (TryScoreFadeRow(pRow, cRow, xLeft, xRight, xStep, segments, k, topMaxAlpha,
@@ -1959,9 +1963,13 @@ namespace ShareX.ScreenCaptureLib
 
                     if (IsGoodRow(rowSamples, rowMatched) && rowTexMatched == rowTex)
                     {
-                        if (rowTex >= 8 && HasHighContrastMatchedEdges(pRow, cRow, xLeft, xRight, xStep))
+                        if (rowTex >= 8)
                         {
-                            botMaxAlpha = 1.0;
+                            double floor = ImpliedFadeAlphaFloor(pRow, cRow, xLeft, xRight, xStep);
+                            if (floor > botMaxAlpha)
+                            {
+                                botMaxAlpha = floor;
+                            }
                         }
                     }
                     else if (TryScoreFadeRow(cRow, pRow, xLeft, xRight, xStep, segments, edgeDist, botMaxAlpha,
@@ -2016,29 +2024,41 @@ namespace ShareX.ScreenCaptureLib
             return true;
         }
 
-        // Distinguishes truly unfaded matching text (contrast > 32, proving alpha >= ~0.75) from faint
-        // antialiased cap-top/baseline scanlines (contrast 9..12) that happen to fall within MatchDiffTol even when faded.
-        private static unsafe bool HasHighContrastMatchedEdges(byte* pRow, byte* cRow, int xLeft, int xRight, int xStep)
+        // Drift-immune lower bound on row fade alpha from adjacent-pixel step amplitudes: smooth background drift
+        // cancels out in |p[x]-p[x-1]| vs |c[x]-c[x-1]|, so matching high-contrast steps prove alpha >= 0.85 (>64) or 0.75 (>32).
+        private static unsafe double ImpliedFadeAlphaFloor(byte* pRow, byte* cRow, int xLeft, int xRight, int xStep)
         {
-            int count = 0;
+            int strong64 = 0;
+            int strong32 = 0;
             int prevOff = xLeft * 4;
             for (int x = xLeft; x < xRight; x += xStep)
             {
                 int off = x * 4;
-                if (x > xLeft
-                    && MaxRgbDiff(pRow + off, cRow + off) <= MatchDiffTol
-                    && (MaxRgbDiff(pRow + off, pRow + prevOff) > 32 || MaxRgbDiff(cRow + off, cRow + prevOff) > 32))
+                if (x > xLeft)
                 {
-                    if (++count >= 8)
+                    int pStep = MaxRgbDiff(pRow + off, pRow + prevOff);
+                    int cStep = MaxRgbDiff(cRow + off, cRow + prevOff);
+                    int maxStep = pStep >= cStep ? pStep : cStep;
+                    int stepDiff = pStep >= cStep ? pStep - cStep : cStep - pStep;
+                    if (maxStep > 32 && stepDiff <= MatchDiffTol)
                     {
-                        return true;
+                        strong32++;
+                        if (maxStep > 64)
+                        {
+                            strong64++;
+                        }
                     }
                 }
 
                 prevOff = off;
             }
 
-            return false;
+            if (strong64 >= 8)
+            {
+                return 0.85;
+            }
+
+            return strong32 >= 8 ? 0.75 : 0.0;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -2371,17 +2391,9 @@ namespace ShareX.ScreenCaptureLib
                 cosine = unionNum / Math.Sqrt(unionDenFull * unionDenFade);
             }
 
-            if (alpha < 0.15)
+            // Any row with alpha >= 0.15 or bright visible contrast in fadeRow must correlate across the union of strokes.
+            if ((alpha >= 0.15 || fadeBrightCount >= 3) && cosine < 0.80)
             {
-                // A row faded down to near-invisible cannot contain bright unmatched pixels in fadeRow.
-                if (fadeBrightCount >= 3)
-                {
-                    return false;
-                }
-            }
-            else if (cosine < 0.80)
-            {
-                // Partial-fade rows must correlate across the union of full and faded contrast strokes.
                 return false;
             }
 
@@ -2566,12 +2578,19 @@ namespace ShareX.ScreenCaptureLib
             int checkW = checkRight - xLeft;
             int xStep = Math.Max(1, checkW / 256);
             int searchFloor = Math.Max(minCutY, maxCutY - Math.Min(120, maxCutY - minCutY));
+            int topFadeGuard = Math.Min(MaxFadeEdgeHeight, (maxCutY - minCutY) / 3);
             int driftLen = DriftSegmentCount(xLeft, checkRight, xStep) * 3;
             Span<int> drift = driftLen <= 96 ? stackalloc int[driftLen] : new int[driftLen];
 
             // Scan the bottom overlap zone [searchFloor, maxCutY) to detect any floating bottom overlay (e.g. a "scroll to bottom" button hovering above the composer).
+            // Once scanning upward clears a clean interior band (>= 16 consecutive clean rows) and enters curr's top-fade
+            // guard band near minCutY, stop raising highestOverlayRow so tight overlaps do not jump into curr's top fade.
             int highestDriftOverlayRow = -1;
             int highestRawOverlayRow = -1;
+            int driftCleanStreak = 0;
+            int rawCleanStreak = 0;
+            bool stopDriftOverlay = false;
+            bool stopRawOverlay = false;
             bool anyRawCleanRow = false;
             int cleanestCutY = maxCutY;
             double cleanestScore = double.NegativeInfinity;
@@ -2644,19 +2663,43 @@ namespace ShareX.ScreenCaptureLib
                 bool hasLocalizedOverlay = ratio < 0.985 || (maxMismatchRun >= 3 && maxMismatchRun * xStep >= 16);
                 double rawRatio = (double)rawMatched / total;
                 bool hasRawOverlay = rawRatio < 0.985 || (maxRawMismatchRun >= 3 && maxRawMismatchRun * xStep >= 16);
+                bool inTopFadeBand = y < minCutY + topFadeGuard;
 
                 if (hasLocalizedOverlay)
                 {
-                    highestDriftOverlayRow = y;
+                    if (inTopFadeBand && driftCleanStreak >= 16)
+                    {
+                        stopDriftOverlay = true;
+                    }
+
+                    if (!stopDriftOverlay)
+                    {
+                        highestDriftOverlayRow = y;
+                        driftCleanStreak = 0;
+                    }
+                }
+                else
+                {
+                    driftCleanStreak++;
                 }
 
                 if (hasRawOverlay)
                 {
-                    highestRawOverlayRow = y;
+                    if (inTopFadeBand && rawCleanStreak >= 16)
+                    {
+                        stopRawOverlay = true;
+                    }
+
+                    if (!stopRawOverlay)
+                    {
+                        highestRawOverlayRow = y;
+                        rawCleanStreak = 0;
+                    }
                 }
                 else
                 {
                     anyRawCleanRow = true;
+                    rawCleanStreak++;
                 }
 
                 double score = ratio - meanDiff / 255.0;
@@ -2670,9 +2713,9 @@ namespace ShareX.ScreenCaptureLib
             // On a plain-background page (where blank lines match raw), if a tall bottom fade or overlay reaches the top
             // of the 120px seam window, keep scanning upward (up to 240px) until a clean gap clears it. Fixed-background
             // pages have no raw-clean rows in the window and stay on the drift result so seams never climb into top chrome.
-            if (anyRawCleanRow && highestRawOverlayRow >= 0 && highestRawOverlayRow <= searchFloor + 24 && searchFloor > minCutY)
+            if (anyRawCleanRow && !stopRawOverlay && highestRawOverlayRow >= 0 && highestRawOverlayRow <= searchFloor + 24 && searchFloor > minCutY)
             {
-                int extFloor = Math.Max(minCutY, maxCutY - Math.Min(240, maxCutY - minCutY));
+                int extFloor = Math.Max(minCutY + topFadeGuard, maxCutY - Math.Min(240, maxCutY - minCutY));
                 int cleanStreak = 0;
 
                 for (int y = searchFloor - 1; y >= extFloor; y--)
