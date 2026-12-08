@@ -1450,19 +1450,19 @@ namespace ShareX.ImageEditor.Presentation.Views
             {
                 _isSyncingFromVM = true;
 
-                using var skBitmap = !vm.IsEffectPreviewActive
+                SKBitmap? skBitmap = !vm.IsEffectPreviewActive
                     ? vm.CreateSourceImageCopyForCore() ?? BitmapConversionHelpers.ToSKBitmap(vm.PreviewImage)
                     : BitmapConversionHelpers.ToSKBitmap(vm.PreviewImage);
                 if (skBitmap != null)
                 {
-                    // We must copy because ToSKBitmap might return a disposable wrapper or we need ownership
-                    // ISSUE-FIX: Use UpdateSourceImage to preserve existing history/annotations
-                    // This allows VM-driven updates (Effects, Undo) to not wipe Core state.
-                    // New file loads should be preceded by Clear() from the VM/Host.
+                    int w = skBitmap.Width;
+                    int h = skBitmap.Height;
+                    // CreateSourceImageCopyForCore and ToSKBitmap both return a fresh owned SKBitmap instance;
+                    // transfer ownership directly to EditorCore without an extra full-resolution clone.
                     _skipNextCoreImageChanged = true;
-                    _editorCore.UpdateSourceImage(skBitmap.Copy());
+                    _editorCore.UpdateSourceImage(skBitmap);
 
-                    _canvasControl.Initialize(skBitmap.Width, skBitmap.Height);
+                    _canvasControl.Initialize(w, h);
                     RenderCore();
                     QueueZoomToFitOnOpenIfNeeded(vm);
                 }
@@ -1481,14 +1481,16 @@ namespace ShareX.ImageEditor.Presentation.Views
         {
             if (vm.PreviewImage == null || _canvasControl == null) return;
 
-            using var skBitmap = !vm.IsEffectPreviewActive
+            SKBitmap? skBitmap = !vm.IsEffectPreviewActive
                 ? vm.CreateSourceImageCopyForCore() ?? BitmapConversionHelpers.ToSKBitmap(vm.PreviewImage)
                 : BitmapConversionHelpers.ToSKBitmap(vm.PreviewImage);
             if (skBitmap != null)
             {
+                int w = skBitmap.Width;
+                int h = skBitmap.Height;
                 _skipNextCoreImageChanged = true;
-                _editorCore.UpdateSourceImage(skBitmap.Copy());
-                _canvasControl.Initialize(skBitmap.Width, skBitmap.Height);
+                _editorCore.UpdateSourceImage(skBitmap);
+                _canvasControl.Initialize(w, h);
                 RenderCore();
             }
         }

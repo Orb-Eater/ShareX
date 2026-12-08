@@ -65,7 +65,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
             Cancel
         }
 
-        private readonly ImageEditorOptions _options;
+        private ImageEditorOptions _options;
         private readonly ObservableCollection<string> _recentImageFiles;
         public ImageEditorOptions Options => _options;
         public IAnnotationToolbarAdapter ToolbarAdapter { get; }
@@ -706,7 +706,11 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
             // Toggle background effects visibility
             OnPropertyChanged(nameof(AreBackgroundEffectsActive));
             OnPropertyChanged(nameof(EffectiveCanvasBackground));
-            RefreshSmartPaddingState(ensureCache: value && _originalSourceImage != null, forceCacheRefresh: value);
+            if (value)
+            {
+                EnsureOriginalSourceImage();
+            }
+            RefreshSmartPaddingState(ensureCache: value && (_originalSourceImage != null || IsBitmapAlive(_currentSourceImage)), forceCacheRefresh: value);
             RefreshToolbarItemActiveStates();
         }
 
@@ -888,6 +892,17 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
         [ObservableProperty]
         private IBrush _canvasBackground;
 
+        [ThreadStatic]
+        private static ObservableCollection<GradientPreset>? t_sharedGradientPresets;
+
+        private static readonly string s_cachedAppVersion = ResolveAppVersion();
+
+        private static string ResolveAppVersion()
+        {
+            var version = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
+            return version != null ? $"v{version.Major}.{version.Minor}.{version.Build}" : "v1.0.0";
+        }
+
         public ObservableCollection<GradientPreset> GradientPresets { get; }
 
         [ObservableProperty]
@@ -913,7 +928,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
 
             InitializeToolbarCustomization();
             ToolbarAdapter = new EditorToolbarAdapter(this);
-            GradientPresets = BuildGradientPresets();
+            GradientPresets = t_sharedGradientPresets ??= BuildGradientPresets();
             BackgroundModeOptions = BuildBackgroundModeOptions();
             InitializeBackgroundSettingsFromOptions();
             _canvasBackground = Brushes.Transparent;
@@ -938,9 +953,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
             _textBold = _options.TextBold;
             _textItalic = _options.TextItalic;
 
-            // Get version from assembly
-            var version = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
-            _appVersion = version != null ? $"v{version.Major}.{version.Minor}.{version.Build}" : "v1.0.0";
+            _appVersion = s_cachedAppVersion;
 
             _isLoadingOptions = true;
             try
@@ -956,6 +969,135 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
 
             ApplySelectedBackgroundMode();
             UpdateCanvasProperties();
+        }
+
+        public void RebindOptions(ImageEditorOptions? options, bool hostOwnsToolbarItems = false)
+        {
+            ImageEditorOptions next = options ?? new ImageEditorOptions();
+            if (ReferenceEquals(_options, next))
+            {
+                return;
+            }
+
+            ImageEditorOptions prev = _options;
+            _options = next;
+            if (prev.RecentImageFiles.Count > 0 || next.RecentImageFiles.Count > 0)
+            {
+                SyncRecentImageFiles();
+            }
+
+            if (!hostOwnsToolbarItems)
+            {
+                ApplyToolbarCustomizationItems(
+                    ToolbarCustomizationItemViewModel.CreateFromOptions(_options.ToolbarItems),
+                    persist: _options.ToolbarItems.Count == 0);
+            }
+
+            bool sameToolDefaults =
+                string.Equals(prev.TextTextColorHex, next.TextTextColorHex, StringComparison.Ordinal) &&
+                string.Equals(prev.FillColorHex, next.FillColorHex, StringComparison.Ordinal) &&
+                string.Equals(prev.BorderColorHex, next.BorderColorHex, StringComparison.Ordinal) &&
+                prev.Thickness == next.Thickness &&
+                prev.CornerRadius == next.CornerRadius &&
+                prev.TextFontSize == next.TextFontSize &&
+                string.Equals(prev.TextFontFamily, next.TextFontFamily, StringComparison.Ordinal) &&
+                prev.BorderStyle == next.BorderStyle &&
+                prev.ArrowStyle == next.ArrowStyle &&
+                prev.ArrowRoundedCorners == next.ArrowRoundedCorners &&
+                prev.FreehandArrow == next.FreehandArrow &&
+                prev.CursorType == next.CursorType &&
+                prev.Shadow == next.Shadow &&
+                string.Equals(prev.ShadowColorHex, next.ShadowColorHex, StringComparison.Ordinal) &&
+                prev.ShadowBlurRadius == next.ShadowBlurRadius &&
+                prev.ShadowOpacity == next.ShadowOpacity &&
+                prev.ShadowOffsetX == next.ShadowOffsetX &&
+                prev.ShadowOffsetY == next.ShadowOffsetY &&
+                prev.TextBold == next.TextBold &&
+                prev.TextItalic == next.TextItalic &&
+                prev.TextHorizontalAlignment == next.TextHorizontalAlignment &&
+                string.Equals(prev.TextBorderColorHex, next.TextBorderColorHex, StringComparison.Ordinal) &&
+                prev.TextThickness == next.TextThickness &&
+                string.Equals(prev.SpeechBalloonBorderColorHex, next.SpeechBalloonBorderColorHex, StringComparison.Ordinal) &&
+                string.Equals(prev.SpeechBalloonFillColorHex, next.SpeechBalloonFillColorHex, StringComparison.Ordinal) &&
+                string.Equals(prev.SpeechBalloonTextColorHex, next.SpeechBalloonTextColorHex, StringComparison.Ordinal) &&
+                prev.SpeechBalloonThickness == next.SpeechBalloonThickness &&
+                prev.SpeechBalloonFontSize == next.SpeechBalloonFontSize &&
+                string.Equals(prev.SpeechBalloonFontFamily, next.SpeechBalloonFontFamily, StringComparison.Ordinal) &&
+                prev.SpeechBalloonTextHorizontalAlignment == next.SpeechBalloonTextHorizontalAlignment &&
+                prev.SpeechBalloonTextBold == next.SpeechBalloonTextBold &&
+                prev.SpeechBalloonTextItalic == next.SpeechBalloonTextItalic &&
+                prev.SpeechBalloonTail == next.SpeechBalloonTail &&
+                prev.SpeechBalloonAutoSize == next.SpeechBalloonAutoSize &&
+                string.Equals(prev.StepBorderColorHex, next.StepBorderColorHex, StringComparison.Ordinal) &&
+                string.Equals(prev.StepFillColorHex, next.StepFillColorHex, StringComparison.Ordinal) &&
+                string.Equals(prev.StepTextColorHex, next.StepTextColorHex, StringComparison.Ordinal) &&
+                prev.StepThickness == next.StepThickness &&
+                prev.StepFontSize == next.StepFontSize &&
+                prev.StepTextBold == next.StepTextBold &&
+                prev.StepType == next.StepType &&
+                prev.StepTail == next.StepTail &&
+                string.Equals(prev.HighlightFillColorHex, next.HighlightFillColorHex, StringComparison.Ordinal) &&
+                prev.BlurStrength == next.BlurStrength &&
+                prev.PixelateStrength == next.PixelateStrength &&
+                prev.MagnifierStrength == next.MagnifierStrength &&
+                prev.MagnifierEllipse == next.MagnifierEllipse &&
+                string.Equals(prev.MagnifierBorderColorHex, next.MagnifierBorderColorHex, StringComparison.Ordinal) &&
+                prev.MagnifierThickness == next.MagnifierThickness &&
+                prev.MagnifierBorderStyle == next.MagnifierBorderStyle &&
+                prev.SpotlightStrength == next.SpotlightStrength &&
+                prev.SpotlightBlur == next.SpotlightBlur &&
+                prev.SpotlightEllipse == next.SpotlightEllipse;
+
+            if (!sameToolDefaults)
+            {
+                _isLoadingOptions = true;
+                try
+                {
+                    TextColor = $"#{_options.TextTextColor.A:X2}{_options.TextTextColor.R:X2}{_options.TextTextColor.G:X2}{_options.TextTextColor.B:X2}";
+                    FillColor = $"#{_options.FillColor.A:X2}{_options.FillColor.R:X2}{_options.FillColor.G:X2}{_options.FillColor.B:X2}";
+                    SelectedColor = $"#{_options.BorderColor.A:X2}{_options.BorderColor.R:X2}{_options.BorderColor.G:X2}{_options.BorderColor.B:X2}";
+                    StrokeWidth = _options.Thickness;
+                    CornerRadius = _options.CornerRadius;
+                    FontSize = _options.TextFontSize;
+                    SelectedFontFamily = NormalizeFontFamily(_options.TextFontFamily);
+                    SelectedBorderStyle = NormalizeBorderStyle(_options.BorderStyle);
+                    SelectedArrowStyle = NormalizeArrowStyle(_options.ArrowStyle);
+                    ShadowEnabled = _options.Shadow;
+                    ShadowColor = _options.ShadowColorHex;
+                    ShadowBlurRadius = _options.ShadowBlurRadius;
+                    ShadowOpacity = _options.ShadowOpacity;
+                    ShadowOffsetX = _options.ShadowOffsetX;
+                    ShadowOffsetY = _options.ShadowOffsetY;
+                    TextBold = _options.TextBold;
+                    TextItalic = _options.TextItalic;
+                    OnPropertyChanged(nameof(EffectStrengthMaximum));
+                    LoadOptionsForTool(ActiveTool);
+                    UpdateToolOptionsVisibility();
+                }
+                finally
+                {
+                    _isLoadingOptions = false;
+                }
+            }
+
+            bool sameBackground =
+                prev.BackgroundMargin == next.BackgroundMargin &&
+                prev.BackgroundPadding == next.BackgroundPadding &&
+                prev.BackgroundSmartPadding == next.BackgroundSmartPadding &&
+                prev.BackgroundRoundedCorner == next.BackgroundRoundedCorner &&
+                prev.BackgroundShadowRadius == next.BackgroundShadowRadius &&
+                string.Equals(prev.BackgroundGradientColor1Hex, next.BackgroundGradientColor1Hex, StringComparison.Ordinal) &&
+                string.Equals(prev.BackgroundGradientColor2Hex, next.BackgroundGradientColor2Hex, StringComparison.Ordinal) &&
+                string.Equals(prev.BackgroundColorHex, next.BackgroundColorHex, StringComparison.Ordinal) &&
+                string.Equals(prev.BackgroundImagePath, next.BackgroundImagePath, StringComparison.Ordinal) &&
+                string.Equals(prev.BackgroundType, next.BackgroundType, StringComparison.Ordinal);
+
+            if (!sameBackground)
+            {
+                InitializeBackgroundSettingsFromOptions();
+                ApplySelectedBackgroundMode();
+                UpdateCanvasProperties();
+            }
         }
 
         public void AddRecentImageFile(string filePath)

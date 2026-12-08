@@ -100,7 +100,8 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
                 return;
             }
 
-            if (_originalSourceImage == null || PreviewImage == null)
+            SkiaSharp.SKBitmap? skBitmap = EnsureOriginalSourceImage();
+            if (skBitmap == null || PreviewImage == null)
             {
                 InvalidateSmartPaddingCache();
                 return;
@@ -114,12 +115,6 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
             _isApplyingSmartPadding = true;
             try
             {
-                var skBitmap = _originalSourceImage;
-                if (skBitmap == null)
-                {
-                    InvalidateSmartPaddingCache();
-                    return;
-                }
 
                 var targetColor = skBitmap.GetPixel(0, 0);
                 const int tolerance = 30;
