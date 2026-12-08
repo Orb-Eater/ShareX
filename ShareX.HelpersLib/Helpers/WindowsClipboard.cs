@@ -27,6 +27,7 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 
@@ -48,6 +49,203 @@ internal static class WindowsClipboard
 
     internal readonly record struct Intent(long Version, uint Sequence);
     private static long requestVersion;
+
+    // 1-slot pre-faulted GMEM_MOVEABLE DIB buffer cache to eliminate serial Windows kernel demand-zero
+    // page faults on multi-monitor clipboard writes. Released automatically on idle alongside FastPngWriter.
+    private static readonly object dibCacheLock = new();
+    private static IntPtr cachedDibHandle;
+    private static int cachedDibByteLength;
+    private static int dibCacheEpoch;
+    private static int dibPrewarmInFlight;
+    private static int dibPrewarmTargetBytes;
+    private const int MinCachedDibBytes = 1024 * 1024;
+
+    internal static IntPtr TakeOrAllocDibHGlobal(int exactByteLength)
+    {
+        if (exactByteLength <= 0) return IntPtr.Zero;
+        if (exactByteLength >= MinCachedDibBytes)
+        {
+            IntPtr stale = IntPtr.Zero;
+            lock (dibCacheLock)
+            {
+                if (cachedDibHandle == IntPtr.Zero &&
+                    Volatile.Read(ref dibPrewarmInFlight) != 0 &&
+                    dibPrewarmTargetBytes == exactByteLength)
+                {
+                    // Coalesce burst captures with an already-running prewarm instead of doubling 38 MB page faults.
+                    Monitor.Wait(dibCacheLock, 15);
+                }
+
+                if (cachedDibHandle != IntPtr.Zero)
+                {
+                    if (cachedDibByteLength == exactByteLength)
+                    {
+                        IntPtr hit = cachedDibHandle;
+                        cachedDibHandle = IntPtr.Zero;
+                        cachedDibByteLength = 0;
+                        return hit;
+                    }
+
+                    stale = cachedDibHandle;
+                    cachedDibHandle = IntPtr.Zero;
+                    cachedDibByteLength = 0;
+                }
+            }
+
+            if (stale != IntPtr.Zero)
+            {
+                NativeMethods.GlobalFree(stale);
+            }
+        }
+
+        return NativeMethods.GlobalAlloc(GMEM_MOVEABLE, (UIntPtr)exactByteLength);
+    }
+
+    internal static void ReturnUnusedOrFreeDibHGlobal(IntPtr handle, int exactByteLength)
+    {
+        if (handle == IntPtr.Zero) return;
+        if (exactByteLength >= MinCachedDibBytes)
+        {
+            IntPtr displaced = IntPtr.Zero;
+            bool stored = false;
+            lock (dibCacheLock)
+            {
+                if (cachedDibHandle == IntPtr.Zero || cachedDibByteLength != exactByteLength)
+                {
+                    displaced = cachedDibHandle;
+                    cachedDibHandle = handle;
+                    cachedDibByteLength = exactByteLength;
+                    stored = true;
+                    Monitor.PulseAll(dibCacheLock);
+                }
+            }
+
+            if (stored)
+            {
+                if (displaced != IntPtr.Zero) NativeMethods.GlobalFree(displaced);
+                return;
+            }
+        }
+
+        NativeMethods.GlobalFree(handle);
+    }
+
+    internal static unsafe void SchedulePrewarmDibHGlobal(int exactByteLength)
+    {
+        if (exactByteLength < MinCachedDibBytes) return;
+        lock (dibCacheLock)
+        {
+            if (cachedDibHandle != IntPtr.Zero && cachedDibByteLength == exactByteLength)
+            {
+                return;
+            }
+        }
+
+        if (Interlocked.CompareExchange(ref dibPrewarmInFlight, 1, 0) != 0)
+        {
+            return;
+        }
+
+        int epochSnapshot;
+        lock (dibCacheLock)
+        {
+            epochSnapshot = dibCacheEpoch;
+            dibPrewarmTargetBytes = exactByteLength;
+        }
+
+        ThreadPool.UnsafeQueueUserWorkItem(static state =>
+        {
+            (int targetBytes, int expectedEpoch) = ((int, int))state;
+            IntPtr handle = IntPtr.Zero;
+            try
+            {
+                lock (dibCacheLock)
+                {
+                    if (expectedEpoch != dibCacheEpoch ||
+                        (cachedDibHandle != IntPtr.Zero && cachedDibByteLength == targetBytes))
+                    {
+                        return;
+                    }
+                }
+
+                handle = NativeMethods.GlobalAlloc(GMEM_MOVEABLE, (UIntPtr)targetBytes);
+                if (handle == IntPtr.Zero) return;
+
+                IntPtr ptr = NativeMethods.GlobalLock(handle);
+                if (ptr != IntPtr.Zero)
+                {
+                    try
+                    {
+                        byte* p = (byte*)ptr;
+                        for (int offset = 0; offset < targetBytes; offset += 4096)
+                        {
+                            p[offset] = 0;
+                        }
+                        p[targetBytes - 1] = 0;
+                    }
+                    finally
+                    {
+                        NativeMethods.GlobalUnlock(handle);
+                    }
+                }
+
+                IntPtr displaced = IntPtr.Zero;
+                bool installed = false;
+                lock (dibCacheLock)
+                {
+                    if (expectedEpoch == dibCacheEpoch)
+                    {
+                        displaced = cachedDibHandle;
+                        cachedDibHandle = handle;
+                        cachedDibByteLength = targetBytes;
+                        handle = IntPtr.Zero;
+                        installed = true;
+                    }
+                }
+
+                if (displaced != IntPtr.Zero)
+                {
+                    NativeMethods.GlobalFree(displaced);
+                }
+                if (!installed && handle != IntPtr.Zero)
+                {
+                    NativeMethods.GlobalFree(handle);
+                    handle = IntPtr.Zero;
+                }
+            }
+            catch
+            {
+                if (handle != IntPtr.Zero) NativeMethods.GlobalFree(handle);
+            }
+            finally
+            {
+                lock (dibCacheLock)
+                {
+                    dibPrewarmTargetBytes = 0;
+                    Volatile.Write(ref dibPrewarmInFlight, 0);
+                    Monitor.PulseAll(dibCacheLock);
+                }
+            }
+        }, (exactByteLength, epochSnapshot), preferLocal: false);
+    }
+
+    public static void ReleaseCachedHandles()
+    {
+        IntPtr dibToFree;
+        lock (dibCacheLock)
+        {
+            dibCacheEpoch++;
+            dibToFree = cachedDibHandle;
+            cachedDibHandle = IntPtr.Zero;
+            cachedDibByteLength = 0;
+            Monitor.PulseAll(dibCacheLock);
+        }
+
+        if (dibToFree != IntPtr.Zero)
+        {
+            NativeMethods.GlobalFree(dibToFree);
+        }
+    }
 
     // Both calls run on the clipboard window's dispatcher. Opening for the sample preserves the contents.
     internal static Intent Register(IntPtr window)
@@ -85,6 +283,7 @@ internal static class WindowsClipboard
     internal static bool Commit(IntPtr window, Intent intent, ClipboardHelpers.PreparedClipboardImage image)
     {
         if (image.DibHandle == IntPtr.Zero || image.PngHandle == IntPtr.Zero) return false;
+        int committedDibBytes = (int)Math.Min((ulong)int.MaxValue, (ulong)NativeMethods.GlobalSize(image.DibHandle));
         if (ShareX.AvaloniaUI.Integration.SimHarnessGuard.IsActive)
         {
             if (Volatile.Read(ref requestVersion) != intent.Version)
@@ -94,13 +293,14 @@ internal static class WindowsClipboard
             long totalBytes = (long)NativeMethods.GlobalSize(image.DibHandle) + (long)NativeMethods.GlobalSize(image.PngHandle) +
                 (image.HtmlHandle != IntPtr.Zero ? (long)NativeMethods.GlobalSize(image.HtmlHandle) : 0L);
             byte[] pngCopy = image.Png.Array != null && image.Png.Count > 0 ? image.Png.ToArray() : null;
-            // Atomic sequence check + virtual commit under ClipboardLock; caller frees HGLOBALs cleanly.
+            // Atomic sequence check + virtual commit under ClipboardLock; caller recycles unused DibHandle cleanly in Dispose.
             return ShareX.AvaloniaUI.Integration.SimHarnessGuard.TryCommitVirtualClipboardImage(
                 intent.Sequence, pngCopy, image.Formats ?? "DIB+PNG", totalBytes);
         }
         if (window == IntPtr.Zero) return false;
         uint png = RegisterFormat(ClipboardHelpers.FORMAT_PNG);
         uint html = image.HtmlHandle == IntPtr.Zero ? 0 : RegisterFormat(ClipboardDataFormats.Html);
+        bool committed = false;
         Open(window);
         try
         {
@@ -111,9 +311,17 @@ internal static class WindowsClipboard
             SetHandle(CF_DIB, ref image.DibHandle);
             SetHandle(png, ref image.PngHandle);
             if (html != 0) SetHandle(html, ref image.HtmlHandle);
+            committed = true;
             return true;
         }
-        finally { NativeMethods.CloseClipboard(); }
+        finally
+        {
+            NativeMethods.CloseClipboard();
+            if (committed && committedDibBytes >= MinCachedDibBytes)
+            {
+                SchedulePrewarmDibHGlobal(committedDibBytes);
+            }
+        }
     }
 
     // Places existing file/folder paths on the Win32 clipboard strictly as CF_HDROP (+ Preferred DropEffect = COPY)
@@ -208,6 +416,30 @@ internal static class WindowsClipboard
         }
 
         return buffer;
+    }
+
+    public static unsafe IntPtr AllocLockedHGlobal(int byteLength, out byte* lockedPointer)
+    {
+        lockedPointer = null;
+        if (byteLength <= 0) return IntPtr.Zero;
+        IntPtr handle = NativeMethods.GlobalAlloc(GMEM_MOVEABLE, (UIntPtr)byteLength);
+        if (handle == IntPtr.Zero) throw new Win32Exception();
+        IntPtr pointer = NativeMethods.GlobalLock(handle);
+        if (pointer == IntPtr.Zero)
+        {
+            NativeMethods.GlobalFree(handle);
+            throw new Win32Exception();
+        }
+        lockedPointer = (byte*)pointer;
+        return handle;
+    }
+
+    public static void UnlockHGlobal(IntPtr handle)
+    {
+        if (handle != IntPtr.Zero)
+        {
+            NativeMethods.GlobalUnlock(handle);
+        }
     }
 
     public static unsafe IntPtr AllocHGlobal(ReadOnlySpan<byte> data)

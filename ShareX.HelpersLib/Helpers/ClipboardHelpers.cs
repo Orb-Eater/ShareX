@@ -130,7 +130,7 @@ namespace ShareX.HelpersLib
             {
                 bool copied = Avalonia.Threading.Dispatcher.UIThread.CheckAccess()
                     ? CommitOnUiThread(intent, image)
-                    : Avalonia.Threading.Dispatcher.UIThread.Invoke(() => CommitOnUiThread(intent, image));
+                    : Avalonia.Threading.Dispatcher.UIThread.Invoke(() => CommitOnUiThread(intent, image), Avalonia.Threading.DispatcherPriority.Send);
                 LogImageCopy(image, copied);
                 return copied;
             }
@@ -220,6 +220,7 @@ namespace ShareX.HelpersLib
         {
             internal IntPtr PngHandle;
             internal IntPtr DibHandle;
+            internal int DibByteLength;
             internal IntPtr HtmlHandle;
             internal ArraySegment<byte> Png;
             internal bool ReusableForDefaultSave;
@@ -231,7 +232,12 @@ namespace ShareX.HelpersLib
             {
                 if (HtmlHandle != IntPtr.Zero) { WindowsClipboard.FreeHGlobal(HtmlHandle); HtmlHandle = IntPtr.Zero; }
                 if (PngHandle != IntPtr.Zero) { WindowsClipboard.FreeHGlobal(PngHandle); PngHandle = IntPtr.Zero; }
-                if (DibHandle != IntPtr.Zero) { WindowsClipboard.FreeHGlobal(DibHandle); DibHandle = IntPtr.Zero; }
+                if (DibHandle != IntPtr.Zero)
+                {
+                    WindowsClipboard.ReturnUnusedOrFreeDibHGlobal(DibHandle, DibByteLength);
+                    DibHandle = IntPtr.Zero;
+                    DibByteLength = 0;
+                }
             }
         }
 
@@ -249,6 +255,62 @@ namespace ShareX.HelpersLib
         internal static PreparedClipboardImage PrepareImageHandles(Image img, string fileName = null)
         {
             return PrepareImageHandlesWithSharedPng(img, default, fileName, knownOpaque: false);
+        }
+
+        internal static (PreparedClipboardImage Image, int DibBytes) PrepareDibAndHtmlHandlesOnly(
+            Image img, string fileName, bool knownOpaque)
+        {
+            PreparedClipboardImage image = new();
+            try
+            {
+                bool isOpaque = knownOpaque || img.AlphaType == SkiaSharp.SKAlphaType.Opaque || !SkiaImageHelpers.IsImageTransparent(img);
+                // Cap DIB workers to 4 while FastPngWriter runs concurrently so PNG encoding retains >= 87% of CPU cores.
+                image.DibHandle = CreateDibHGlobalCore(img, isOpaque, out int dibBytes, maxWorkersCap: 4);
+                image.DibByteLength = dibBytes;
+                string html = CreateImageHtml(fileName);
+                if (html != null) image.HtmlHandle = WindowsClipboard.AllocHGlobal(Encoding.UTF8.GetBytes(html + "\0"));
+                image.Size = $"{img.Width}x{img.Height}";
+                return (image, dibBytes);
+            }
+            catch
+            {
+                image.Dispose();
+                throw;
+            }
+        }
+
+        internal static PreparedClipboardImage CreateFromDirectDibAndPngHGlobals(
+            int width, int height, string fileName, IntPtr dibHandle, int dibBytes, IntPtr pngHandle, int pngBytes)
+        {
+            PreparedClipboardImage image = new()
+            {
+                DibHandle = dibHandle,
+                DibByteLength = dibBytes,
+                PngHandle = pngHandle,
+                ReusableForDefaultSave = true,
+                Size = $"{width}x{height}"
+            };
+            try
+            {
+                string html = CreateImageHtml(fileName);
+                if (html != null) image.HtmlHandle = WindowsClipboard.AllocHGlobal(Encoding.UTF8.GetBytes(html + "\0"));
+                image.Formats = $"DIB {(dibBytes + 1023) / 1024} KB + PNG {(pngBytes + 1023) / 1024} KB" +
+                    (image.HtmlHandle != IntPtr.Zero ? " + HTML" : "");
+                return image;
+            }
+            catch
+            {
+                image.Dispose();
+                throw;
+            }
+        }
+
+        internal static void AttachDirectPngHGlobal(PreparedClipboardImage image, IntPtr pngHandle, int pngBytes, int dibBytes)
+        {
+            image.PngHandle = pngHandle;
+            image.ReusableForDefaultSave = true;
+            image.Formats = $"DIB {(dibBytes + 1023) / 1024} KB + PNG {(pngBytes + 1023) / 1024} KB" +
+                (image.HtmlHandle != IntPtr.Zero ? " + HTML" : "");
         }
 
         internal static PreparedClipboardImage PrepareImageHandlesWithSharedPng(
@@ -278,6 +340,7 @@ namespace ShareX.HelpersLib
                 }
 
                 image.DibHandle = CreateDibHGlobalCore(img, isOpaque, out int dibBytes);
+                image.DibByteLength = dibBytes;
                 string html = CreateImageHtml(fileName);
                 if (html != null) image.HtmlHandle = WindowsClipboard.AllocHGlobal(Encoding.UTF8.GetBytes(html + "\0"));
                 image.Size = $"{img.Width}x{img.Height}";
@@ -293,7 +356,7 @@ namespace ShareX.HelpersLib
             return CreateDibHGlobalCore(img, knownOpaque: false, out byteCount);
         }
 
-        private static IntPtr CreateDibHGlobalCore(Image img, bool knownOpaque, out int byteCount)
+        private static IntPtr CreateDibHGlobalCore(Image img, bool knownOpaque, out int byteCount, int maxWorkersCap = 8)
         {
             if (HelpersOptions.UseAlternativeClipboardCopyImage && !HelpersOptions.DefaultCopyImageFillBackground)
             {
@@ -303,11 +366,11 @@ namespace ShareX.HelpersLib
             }
 
             // Fast path: write 24-bpp bottom-up DIB directly into GMEM_MOVEABLE without an intermediate LOH byte[].
-            IntPtr hDib = SkiaImageHelpers.TryCreateOpaqueDibHGlobal(img, knownOpaque, out byteCount);
+            IntPtr hDib = SkiaImageHelpers.TryCreateOpaqueDibHGlobal(img, knownOpaque, out byteCount, maxWorkersCap);
             if (hDib != IntPtr.Zero) return hDib;
 
             using Bitmap opaque = SkiaImageHelpers.FillBackground(img, Color.White);
-            hDib = SkiaImageHelpers.TryCreateOpaqueDibHGlobal(opaque, knownOpaque: true, out byteCount);
+            hDib = SkiaImageHelpers.TryCreateOpaqueDibHGlobal(opaque, knownOpaque: true, out byteCount, maxWorkersCap);
             if (hDib != IntPtr.Zero) return hDib;
 
             using MemoryStream bmp = new();
@@ -351,7 +414,7 @@ namespace ShareX.HelpersLib
                 AvaloniaBootstrapper.EnsureInitialized();
                 (bool copied, int writtenCount, string firstPath) = Avalonia.Threading.Dispatcher.UIThread.CheckAccess()
                     ? CommitFilesOnUiThread(paths)
-                    : Avalonia.Threading.Dispatcher.UIThread.Invoke(() => CommitFilesOnUiThread(paths));
+                    : Avalonia.Threading.Dispatcher.UIThread.Invoke(() => CommitFilesOnUiThread(paths), Avalonia.Threading.DispatcherPriority.Send);
                 if (copied)
                 {
                     DebugHelper.WriteLine($"Clipboard: {writtenCount} file(s) written as CF_HDROP ({(firstPath != null ? Path.GetFileName(firstPath) : "")}).");

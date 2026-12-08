@@ -44,6 +44,9 @@ namespace ShareX
         public static event Action<WorkerTask, Bitmap> TaskImageReady;
         public static event Action TaskCollectionChanged;
 
+        internal static bool HasImagePreviewListeners => TaskImageReady != null;
+        internal static WorkerTask.TaskImageEventHandler DefaultImageReadyHandler { get; } = Task_ImageReady;
+
         public static List<WorkerTask> Tasks { get; } = new List<WorkerTask>();
         public static RecentTaskManager RecentManager { get; } = new RecentTaskManager();
         public static bool IsBusy => Tasks.Count > 0 && Tasks.Any(task => task.IsBusy);
@@ -55,6 +58,8 @@ namespace ShareX
         private static void UpdateBusySnapshot() => _isBusySnapshot = IsBusy;
 
         private static int lastIconStatus = -1;
+        private static bool lastTasksWorking;
+        private static int lastProgressPercent = -1;
         private static readonly object lastCapturedImageLock = new object();
         private static string lastCapturedImageFilePath;
         private static long lastCapturedImageTimestamp;
@@ -142,7 +147,7 @@ namespace ShareX
                 if (task.Status != TaskStatus.History)
                 {
                     task.StatusChanged += Task_StatusChanged;
-                    task.ImageReady += Task_ImageReady;
+                    task.ImageReady += DefaultImageReadyHandler;
                     task.UploadStarted += Task_UploadStarted;
                     task.UploadProgressChanged += Task_UploadProgressChanged;
                     task.UploadCompleted += Task_UploadCompleted;
@@ -434,31 +439,41 @@ namespace ShareX
         public static void UpdateProgressUI()
         {
             bool isTasksWorking = false;
-            double averageProgress = 0;
+            double progressSum = 0;
+            int progressCount = 0;
 
-            IEnumerable<WorkerTask> workingTasks = Tasks.Where(x => x != null && x.Status == TaskStatus.Working && x.Info != null);
-
-            if (workingTasks.Count() > 0)
+            for (int i = 0; i < Tasks.Count; i++)
             {
-                isTasksWorking = true;
-
-                workingTasks = workingTasks.Where(x => x.Info.Progress != null);
-
-                if (workingTasks.Count() > 0)
+                WorkerTask task = Tasks[i];
+                if (task != null && task.Status == TaskStatus.Working && task.Info != null)
                 {
-                    averageProgress = workingTasks.Average(x => x.Info.Progress.Percentage);
+                    isTasksWorking = true;
+                    if (task.Info.Progress != null)
+                    {
+                        progressSum += task.Info.Progress.Percentage;
+                        progressCount++;
+                    }
                 }
             }
 
             if (isTasksWorking)
             {
+                double averageProgress = progressCount > 0 ? progressSum / progressCount : 0;
+                int progressInt = (int)averageProgress;
                 string title = string.Format("{0} - {1:0.0}%", ApplicationInfo.Title, averageProgress);
                 MainWindowIntegration.SetTitle(title);
-                UpdateTrayIcon((int)averageProgress);
-                TaskbarManager.SetProgressValue((int)averageProgress);
+                if (!lastTasksWorking || lastProgressPercent != progressInt)
+                {
+                    UpdateTrayIcon(progressInt);
+                    TaskbarManager.SetProgressValue(progressInt);
+                    lastProgressPercent = progressInt;
+                }
+                lastTasksWorking = true;
             }
-            else
+            else if (lastTasksWorking)
             {
+                lastTasksWorking = false;
+                lastProgressPercent = -1;
                 MainWindowIntegration.SetTitle(ApplicationInfo.Title);
                 UpdateTrayIcon();
                 TaskbarManager.SetProgressState(TaskbarProgressBarStatus.NoProgress);

@@ -74,5 +74,15 @@ namespace ShareX.ScreenCaptureLib
 
         // Desktop position of the toolbar's top centre, in physical pixels. Empty means centred on the active monitor.
         public Point ToolbarPosition = Point.Empty;
+
+        public RegionCaptureOptions CloneSafe()
+        {
+            RegionCaptureOptions clone = (RegionCaptureOptions)MemberwiseClone();
+            if (ToolbarItems != null)
+            {
+                clone.ToolbarItems = new List<ImageEditorToolbarItemOptions>(ToolbarItems);
+            }
+            return clone;
+        }
     }
 }

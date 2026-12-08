@@ -59,7 +59,7 @@ namespace ShareX.ScreenCaptureLib
         {
             Rectangle bounds = CaptureHelpers.GetScreenBounds();
 
-            return CaptureRectangle(bounds);
+            return CaptureRectangleNative(NativeMethods.GetDesktopWindow(), bounds, CaptureCursor, allowDxgi: true);
         }
 
         public Bitmap CaptureWindow(IntPtr handle)

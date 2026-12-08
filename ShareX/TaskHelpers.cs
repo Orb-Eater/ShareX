@@ -580,7 +580,7 @@ namespace ShareX
                 settings.ImageWebPCompressionEffort);
         }
 
-        private static SKPngEncoderOptions GetPNGEncoderOptions(TaskSettingsImage settings)
+        internal static SKPngEncoderOptions GetPNGEncoderOptions(TaskSettingsImage settings)
         {
             SKPngEncoderFilterFlags filter = settings.ImagePNGFilter switch
             {
