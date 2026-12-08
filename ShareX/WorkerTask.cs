@@ -640,6 +640,7 @@ namespace ShareX
 
             if (Info.TaskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.BeautifyImage))
             {
+                if (Info.Metadata != null) Info.Metadata.ImageIsKnownOpaque = false;
                 try
                 {
                     Image = TaskHelpers.BeautifyImage(Image, Info.TaskSettings);
@@ -657,6 +658,7 @@ namespace ShareX
 
             if (Info.TaskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.AddImageEffects))
             {
+                if (Info.Metadata != null) Info.Metadata.ImageIsKnownOpaque = false;
                 Image = TaskHelpers.ApplyImageEffects(Image, Info.TaskSettings.ImageSettingsReference);
 
                 if (Image == null)
@@ -668,6 +670,7 @@ namespace ShareX
 
             if (Info.TaskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.AnnotateImage))
             {
+                if (Info.Metadata != null) Info.Metadata.ImageIsKnownOpaque = false;
                 try
                 {
                     Bitmap annotatedImage = TaskHelpers.AnnotateImage(Image, null, Info.TaskSettings, true);
@@ -694,6 +697,7 @@ namespace ShareX
 
             if (Info.TaskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.OpenInPhotoEditor))
             {
+                if (Info.Metadata != null) Info.Metadata.ImageIsKnownOpaque = false;
                 Bitmap editedImage = TaskHelpers.OpenPhotoEditorTask(Image, Info.TaskSettings);
 
                 if (editedImage != null)
@@ -754,6 +758,8 @@ namespace ShareX
                 EImageFormat targetFormat = Enum.IsDefined(Info.TaskSettings.ImageSettings.ImageFormat)
                     ? Info.TaskSettings.ImageSettings.ImageFormat
                     : EImageFormat.PNG;
+                bool knownOpaqueImage = Info.Metadata?.ImageIsKnownOpaque == true ||
+                    Image.AlphaType == SkiaSharp.SKAlphaType.Opaque;
                 bool canTryDirectLocalPng =
                     wantsSaveToFile && !forceTiff && !Info.IsUploadJob &&
                     targetFormat == EImageFormat.PNG &&
@@ -763,7 +769,7 @@ namespace ShareX
                         AfterCaptureTasks.SaveImageToFileWithDialog,
                         AfterCaptureTasks.DoOCR,
                         AfterCaptureTasks.PerformActions) &&
-                    (Image.AlphaType == SkiaSharp.SKAlphaType.Opaque ||
+                    (knownOpaqueImage ||
                      Info.TaskSettings.ImageSettings.ImagePNGBitDepth == PNGBitDepth.Bit24);
 
                 if (canTryDirectLocalPng)
@@ -780,7 +786,7 @@ namespace ShareX
                         {
                             using ClipboardHelpers.PreparedClipboardImage preparedCancel =
                                 ClipboardHelpers.PrepareImageHandlesWithSharedPng(Image, default, Info.FileName,
-                                    Image.AlphaType == SkiaSharp.SKAlphaType.Opaque);
+                                    knownOpaqueImage);
                             if (ClipboardHelpers.CommitPreparedImage(overlappedClipboardIntent.Value, preparedCancel))
                             {
                                 lastClipboardCopied = true;
@@ -798,7 +804,7 @@ namespace ShareX
                     {
                         Bitmap clipImg = Image;
                         string clipName = Info.FileName;
-                        bool knownOpaque = clipImg.AlphaType == SkiaSharp.SKAlphaType.Opaque;
+                        bool knownOpaque = knownOpaqueImage;
                         dibOnlyTask = System.Threading.Tasks.Task.Run(() =>
                             ClipboardHelpers.PrepareDibAndHtmlHandlesOnly(clipImg, clipName, knownOpaque));
                     }
@@ -819,7 +825,8 @@ namespace ShareX
                             out pngHGlobal,
                             out int pngByteCount,
                             out dibHGlobal,
-                            out int fusedDibByteCount);
+                            out int fusedDibByteCount,
+                            knownOpaque: knownOpaqueImage);
 
                         if (directSaved)
                         {

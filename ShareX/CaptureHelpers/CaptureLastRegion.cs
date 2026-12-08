@@ -65,7 +65,10 @@ namespace ShareX
                     bmp = masked;
                 }
 
-                return new TaskMetadata(bmp);
+                return new TaskMetadata(bmp)
+                {
+                    ImageIsKnownOpaque = bmp != null && regions.Count <= 1
+                };
             }
 
             return null;

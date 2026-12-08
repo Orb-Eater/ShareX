@@ -34,6 +34,7 @@ namespace ShareX
             Rectangle rect = taskSettings.CaptureSettings.CaptureCustomRegion;
             TaskMetadata metadata = CreateMetadata(rect);
             metadata.Image = TaskHelpers.GetScreenshot(taskSettings).CaptureRectangle(rect);
+            metadata.ImageIsKnownOpaque = metadata.Image != null;
             return metadata;
         }
     }

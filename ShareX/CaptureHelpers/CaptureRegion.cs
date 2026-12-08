@@ -78,6 +78,7 @@ namespace ShareX
                     output = await CaptureWindowTransparentAsync(taskSettings, result);
                 }
 
+                bool usedRegionOutputDirectly = false;
                 if (output != null)
                 {
                     result.Image.Dispose();
@@ -87,9 +88,13 @@ namespace ShareX
                 {
                     output = result.Image;
                     resultImageHandled = true;
+                    usedRegionOutputDirectly = true;
                 }
 
-                metadata = new TaskMetadata(output);
+                metadata = new TaskMetadata(output)
+                {
+                    ImageIsKnownOpaque = usedRegionOutputDirectly && result.IsKnownOpaque
+                };
                 output = null;
 
                 if (result.ImageModified)
