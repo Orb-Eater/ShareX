@@ -779,8 +779,7 @@ public partial class RegionCaptureWindow : Window
             }
             _pendingCursorBitmap = null;
 
-            _magnifierBitmap?.Dispose();
-            _magnifierBitmap = null;
+            ClearMagnifierBitmap();
             _captureToolbar.LayoutUpdated -= OnCaptureToolbarLayoutUpdated;
             _editorWorkspace.DetachHostAnnotationToolbar(_annotationToolbar);
 
@@ -3854,7 +3853,7 @@ public partial class RegionCaptureWindow : Window
             return;
         }
 
-        _magnifierBitmap?.Dispose();
+        ClearMagnifierBitmap();
         _magnifierBitmap = new WriteableBitmap(
             new PixelSize(count, count),
             new Vector(96, 96),
@@ -3862,6 +3861,17 @@ public partial class RegionCaptureWindow : Window
             AlphaFormat.Premul);
         _magnifierImage.Source = _magnifierBitmap;
         _magnifierPixelGrid.PixelCount = count;
+    }
+
+    private void ClearMagnifierBitmap()
+    {
+        if (_magnifierImage != null && _magnifierImage.Source != null)
+        {
+            _magnifierImage.Source = null;
+        }
+
+        _magnifierBitmap?.Dispose();
+        _magnifierBitmap = null;
     }
 
     private int NormalizeMagnifierPixelCount(int requestedCount)
@@ -4550,8 +4560,7 @@ public partial class RegionCaptureWindow : Window
         }
 
         ClearDeferredCursorVisual(disposeBitmap: true);
-        _magnifierBitmap?.Dispose();
-        _magnifierBitmap = null;
+        ClearMagnifierBitmap();
 
         long trimGeneration = Volatile.Read(ref _sessionGeneration);
         try
