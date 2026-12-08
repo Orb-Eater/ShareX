@@ -1093,8 +1093,8 @@ public static partial class SkiaImageHelpers
         return filter >= 0;
     }
 
-    // Honor the user's configured zlib compression level directly (level 1 uses .NET 11 zlib-ng SIMD deflate_quick).
-    private static int ToFastPngLevel(int level) => Math.Clamp(level, 0, 9);
+    // zlib-ng's level 1 favors speed. Level 2 gives sizes closer to Skia's level 1.
+    private static int ToFastPngLevel(int level) => level <= 0 ? 0 : Math.Min(9, level + 1);
 
     [field: ThreadStatic]
     internal static long PngFastDispatchCount { get; private set; }
@@ -1103,7 +1103,29 @@ public static partial class SkiaImageHelpers
     internal static long PngSkiaDispatchCount { get; private set; }
 
     /// <summary>
-    /// Zero-LOH direct file + optional clipboard HGLOBAL PNG save for opaque 8-bit captures.
+    /// Pre-checks whether <see cref="TrySaveOpaquePngDirect"/> can handle <paramref name="bitmap"/> without falling back,
+    /// so callers can avoid running side-effecting path resolution (<c>HandleExistsFile</c>) before checking eligibility.
+    /// </summary>
+    public static unsafe bool CanSaveOpaquePngDirect(SKBitmap bitmap, PNGBitDepth depth,
+        SKPngEncoderOptions options, bool knownOpaque = false)
+    {
+        if (bitmap == null) return false;
+        bool withinBounds = bitmap.Width <= FastPngWriter.MaxSide && bitmap.Height <= FastPngWriter.MaxSide;
+        if (!withinBounds || depth is not (PNGBitDepth.Default or PNGBitDepth.Automatic or PNGBitDepth.Bit24) ||
+            bitmap.ColorSpace != null || !TryGetFastFilter(options.FilterFlags, out _) ||
+            !TryGetDirectPixels(bitmap, out _, out _, out _))
+        {
+            return false;
+        }
+
+        return knownOpaque || !IsImageTransparent(bitmap);
+    }
+
+    /// <summary>
+    /// Zero-LOH direct file + optional clipboard HGLOBAL PNG save for local opaque 8-bit captures.
+    /// At ZLibLevel == 1 (ShareX's fastest PNG level), uses native zlib-ng level 1 (deflate_quick) + Up/Sub adaptive
+    /// filtering to keep full-desktop lossless local saves under 10 ms while <see cref="SavePNG(SKBitmap, Stream, PNGBitDepth, long, SKPngEncoderOptions)"/>
+    /// retains <see cref="ToFastPngLevel"/> (level 2+) and 5-filter Adaptive for uploads and stream exports.
     /// Returns false without touching disk if the bitmap requires Skia fallback or transparency handling.
     /// </summary>
     public static unsafe bool TrySaveOpaquePngDirect(SKBitmap bitmap, string filePath, PNGBitDepth depth,
@@ -1129,13 +1151,14 @@ public static partial class SkiaImageHelpers
             return false;
         }
 
+        int localFastLevel = options.ZLibLevel <= 1 ? Math.Max(0, options.ZLibLevel) : ToFastPngLevel(options.ZLibLevel);
         PngFastDispatchCount++;
         try
         {
             return FastPngWriter.WriteOpaqueDirectToFile(
                 filePath, direct, byteCount, rowBytes, bitmap.Width, bitmap.Height,
-                bitmap.ColorType == SKColorType.Bgra8888, filter, ToFastPngLevel(options.ZLibLevel),
-                alphaChannel: depth == PNGBitDepth.Default && !knownOpaque && bitmap.AlphaType != SKAlphaType.Opaque,
+                bitmap.ColorType == SKColorType.Bgra8888, filter, localFastLevel,
+                alphaChannel: false,
                 allocClipboardHGlobal: allocClipboardHGlobal,
                 allocDibHGlobal: allocDibHGlobal,
                 out pngHGlobal, out pngByteCount, out dibHGlobal, out dibByteCount);
@@ -1168,7 +1191,7 @@ public static partial class SkiaImageHelpers
                 {
                     return FastPngWriter.WriteOpaque(stream, direct, byteCount, rowBytes, bitmap.Width, bitmap.Height,
                         bitmap.ColorType == SKColorType.Bgra8888, filter, ToFastPngLevel(options.ZLibLevel), sizeLimit: sizeLimit,
-                        alphaChannel: depth == PNGBitDepth.Default && bitmap.AlphaType != SKAlphaType.Opaque);
+                        alphaChannel: false);
                 }
                 finally
                 {

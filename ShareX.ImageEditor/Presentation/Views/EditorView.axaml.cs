@@ -1346,6 +1346,14 @@ namespace ShareX.ImageEditor.Presentation.Views
             _onBeforeFirstUserEdit = null;
 
             MainViewModel? vm = DataContext as MainViewModel;
+            _effectBrowserPanel?.CancelPendingSearchFocus();
+            _cancelPendingImageInsertion?.Invoke();
+            ClearEffectPreviewCache();
+            ReleaseAnnotationDisplayBitmaps();
+            ReleaseCanvasHold();
+            _inputController.DismissActiveCreationTextEditor();
+            _selectionController.DismissActiveTextEditors();
+
             if (!HasWorkspaceAnnotations &&
                 _editorCore.SourceImage == null &&
                 _pendingAutoExpandAnnotations.Count == 0 &&
@@ -1363,21 +1371,15 @@ namespace ShareX.ImageEditor.Presentation.Views
                 {
                     _suppressNextHistoryDirtyMark = false;
                 }
+                vm.UpdateCoreHistoryState(false, false);
+                vm.DismissNotification();
                 return;
             }
 
-            _effectBrowserPanel?.CancelPendingSearchFocus();
-            _cancelPendingImageInsertion?.Invoke();
             for (int i = 0; i < 8 && CancelActiveInteractionOrSelection(); i++) { }
             _zoomController.ResetScrollViewerOffset();
-            ClearEffectPreviewCache();
-            ReleaseAnnotationDisplayBitmaps();
             _editorContextMenu?.Close();
-
             _pendingAutoExpandAnnotations.Clear();
-            ReleaseCanvasHold();
-            _inputController.DismissActiveCreationTextEditor();
-            _selectionController.DismissActiveTextEditors();
 
             if ((_cachedAnnotationCanvas ??= this.FindControl<Canvas>("AnnotationCanvas")) is { } annotationCanvas)
             {

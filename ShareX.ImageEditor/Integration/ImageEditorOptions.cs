@@ -247,5 +247,23 @@ namespace ShareX.ImageEditor.Integration
         // Image effects
         public List<string> RecentEffects { get; set; } = new List<string>();
         public List<string> FavoriteEffects { get; set; } = new List<string>(DefaultFavoriteEffects);
+
+        public ImageEditorOptions CloneSafe()
+        {
+            ImageEditorOptions clone = (ImageEditorOptions)MemberwiseClone();
+            if (ToolbarItems != null)
+            {
+                List<ImageEditorToolbarItemOptions> items = new List<ImageEditorToolbarItemOptions>(ToolbarItems.Count);
+                for (int i = 0; i < ToolbarItems.Count; i++)
+                {
+                    items.Add(ToolbarItems[i]?.CloneSafe()!);
+                }
+                clone.ToolbarItems = items;
+            }
+            if (RecentImageFiles != null) clone.RecentImageFiles = new List<string>(RecentImageFiles);
+            if (RecentEffects != null) clone.RecentEffects = new List<string>(RecentEffects);
+            if (FavoriteEffects != null) clone.FavoriteEffects = new List<string>(FavoriteEffects);
+            return clone;
+        }
     }
 }

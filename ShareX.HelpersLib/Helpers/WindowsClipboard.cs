@@ -60,6 +60,11 @@ internal static class WindowsClipboard
     private static int dibPrewarmTargetBytes;
     private const int MinCachedDibBytes = 1024 * 1024;
 
+    internal static int CurrentCacheEpoch
+    {
+        get { lock (dibCacheLock) { return dibCacheEpoch; } }
+    }
+
     internal static IntPtr TakeOrAllocDibHGlobal(int exactByteLength)
     {
         if (exactByteLength <= 0) return IntPtr.Zero;
@@ -101,7 +106,7 @@ internal static class WindowsClipboard
         return NativeMethods.GlobalAlloc(GMEM_MOVEABLE, (UIntPtr)exactByteLength);
     }
 
-    internal static void ReturnUnusedOrFreeDibHGlobal(IntPtr handle, int exactByteLength)
+    internal static void ReturnUnusedOrFreeDibHGlobal(IntPtr handle, int exactByteLength, int capturedEpoch)
     {
         if (handle == IntPtr.Zero) return;
         if (exactByteLength >= MinCachedDibBytes)
@@ -110,7 +115,8 @@ internal static class WindowsClipboard
             bool stored = false;
             lock (dibCacheLock)
             {
-                if (cachedDibHandle == IntPtr.Zero || cachedDibByteLength != exactByteLength)
+                if (capturedEpoch == dibCacheEpoch &&
+                    (cachedDibHandle == IntPtr.Zero || cachedDibByteLength != exactByteLength))
                 {
                     displaced = cachedDibHandle;
                     cachedDibHandle = handle;
@@ -153,7 +159,7 @@ internal static class WindowsClipboard
             dibPrewarmTargetBytes = exactByteLength;
         }
 
-        ThreadPool.UnsafeQueueUserWorkItem(static state =>
+        bool queued = ThreadPool.UnsafeQueueUserWorkItem(static state =>
         {
             (int targetBytes, int expectedEpoch) = ((int, int))state;
             IntPtr handle = IntPtr.Zero;
@@ -227,6 +233,16 @@ internal static class WindowsClipboard
                 }
             }
         }, (exactByteLength, epochSnapshot), preferLocal: false);
+
+        if (!queued)
+        {
+            lock (dibCacheLock)
+            {
+                dibPrewarmTargetBytes = 0;
+                Volatile.Write(ref dibPrewarmInFlight, 0);
+                Monitor.PulseAll(dibCacheLock);
+            }
+        }
     }
 
     public static void ReleaseCachedHandles()
@@ -283,19 +299,35 @@ internal static class WindowsClipboard
     internal static bool Commit(IntPtr window, Intent intent, ClipboardHelpers.PreparedClipboardImage image)
     {
         if (image.DibHandle == IntPtr.Zero || image.PngHandle == IntPtr.Zero) return false;
-        int committedDibBytes = (int)Math.Min((ulong)int.MaxValue, (ulong)NativeMethods.GlobalSize(image.DibHandle));
+        int committedDibBytes = image.DibByteLength > 0
+            ? image.DibByteLength
+            : (int)Math.Min((ulong)int.MaxValue, (ulong)NativeMethods.GlobalSize(image.DibHandle));
+        int committedPngBytes = image.PngByteLength > 0
+            ? image.PngByteLength
+            : (int)Math.Min((ulong)int.MaxValue, (ulong)NativeMethods.GlobalSize(image.PngHandle));
+
         if (ShareX.AvaloniaUI.Integration.SimHarnessGuard.IsActive)
         {
             if (Volatile.Read(ref requestVersion) != intent.Version)
             {
                 return false;
             }
-            long totalBytes = (long)NativeMethods.GlobalSize(image.DibHandle) + (long)NativeMethods.GlobalSize(image.PngHandle) +
+            long totalBytes = (long)committedDibBytes + (long)committedPngBytes +
                 (image.HtmlHandle != IntPtr.Zero ? (long)NativeMethods.GlobalSize(image.HtmlHandle) : 0L);
-            byte[] pngCopy = image.Png.Array != null && image.Png.Count > 0 ? image.Png.ToArray() : null;
-            // Atomic sequence check + virtual commit under ClipboardLock; caller recycles unused DibHandle cleanly in Dispose.
-            return ShareX.AvaloniaUI.Integration.SimHarnessGuard.TryCommitVirtualClipboardImage(
-                intent.Sequence, pngCopy, image.Formats ?? "DIB+PNG", totalBytes);
+
+            bool virtualCommitted;
+            if (image.Png.Array != null && image.Png.Count > 0)
+            {
+                byte[] pngCopy = image.Png.ToArray();
+                virtualCommitted = ShareX.AvaloniaUI.Integration.SimHarnessGuard.TryCommitVirtualClipboardImage(
+                    intent.Sequence, pngCopy, image.Formats ?? "DIB+PNG", totalBytes);
+            }
+            else
+            {
+                virtualCommitted = ShareX.AvaloniaUI.Integration.SimHarnessGuard.TryCommitVirtualClipboardImageHGlobal(
+                    intent.Sequence, ref image.PngHandle, committedPngBytes, image.Formats ?? "DIB+PNG", totalBytes);
+            }
+            return virtualCommitted;
         }
         if (window == IntPtr.Zero) return false;
         uint png = RegisterFormat(ClipboardHelpers.FORMAT_PNG);

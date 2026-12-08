@@ -71,13 +71,15 @@ public static class RegionCaptureIntegration
     private static CultureInfo? _parkedCulture;
     private static ThemeVariant? _parkedTheme;
 
-    // UI-thread cached display/DPI anchor fingerprint keyed on (DxgiDesktopCapturer.DisplayGeneration, ScreenBounds).
+    // UI-thread cached display/DPI anchor fingerprint keyed on (DxgiDesktopCapturer.DisplayGeneration, _displayOrDpiInvalidationEpoch, ScreenBounds).
     private static int _cachedSetupGeneration = -1;
+    private static int _cachedSetupDpiEpoch = -1;
+    private static int _displayOrDpiInvalidationEpoch;
     private static Rectangle _cachedSetupBounds;
     private static DpiAnchorInfo _cachedAnchorInfo;
     private static string? _cachedScreenSetup;
 
-    // 1-slot cached non-XOR cursor template (invalidated on UserPreferenceChanged, idle trim, and shutdown)
+    // 1-slot cached non-XOR cursor template (invalidated on UserPreferenceChanged, DisplaySettingsChanged, PowerModeChanged, idle trim, and shutdown)
     // so standard alpha/color system cursors convert in ~1 us without a synchronous D3D11 ReadPixelPatch stall.
     private static readonly object CursorCacheLock = new();
     private static IntPtr _cachedCursorHandle;
@@ -101,27 +103,7 @@ public static class RegionCaptureIntegration
         ThreadPool.UnsafeQueueUserWorkItem(static d => DebugHelper.WriteLine(d.FormatTimingLine()), diagnostics, preferLocal: false));
 
     /// <summary>A capture hotkey was pressed: the next capture's timing line counts from here.</summary>
-    public static void NoteHotkey()
-    {
-        RegionCaptureDiagnostics.NoteHotkey();
-        if (OperatingSystem.IsWindows() && Volatile.Read(ref _shutdown) == 0 &&
-            _parkedWindow is { IsDisposed: false, IsParkedForReuse: true, WasTrimmedForIdle: true } &&
-            !HasGeometryTestOverrides())
-        {
-            Rectangle bounds = _parkedBounds;
-            if (bounds.Width > 0 && bounds.Height > 0)
-            {
-                if (Dispatcher.UIThread.CheckAccess())
-                {
-                    PrepareParkedWindowForIncomingCapture(bounds);
-                }
-                else
-                {
-                    Dispatcher.UIThread.Post(() => PrepareParkedWindowForIncomingCapture(bounds), DispatcherPriority.Send);
-                }
-            }
-        }
-    }
+    public static void NoteHotkey() => RegionCaptureDiagnostics.NoteHotkey();
     internal static int GeometryRetryCount => Volatile.Read(ref _geometryRetryCount);
     internal static int ReusedWindowCount => Volatile.Read(ref _reusedWindowCount);
 
@@ -480,6 +462,9 @@ public static class RegionCaptureIntegration
             ActiveWindows.CopyTo(windows);
         }
 
+        UnhookDisplayAndCursorEvents();
+        ClearCachedCursorTemplate();
+
         if (windows.Length == 0 && _parkedWindow == null && _inFlightMaintenanceWindow == null)
         {
             StopEscapeHook(lingerForEscapeRelease: false);
@@ -762,7 +747,58 @@ public static class RegionCaptureIntegration
 
     private static void OnCursorPreferenceChanged(object sender, Microsoft.Win32.UserPreferenceChangedEventArgs e)
     {
+        Interlocked.Increment(ref _displayOrDpiInvalidationEpoch);
         ClearCachedCursorTemplate();
+    }
+
+    private static void OnDisplaySettingsChangedForCache(object? sender, EventArgs e)
+    {
+        Interlocked.Increment(ref _displayOrDpiInvalidationEpoch);
+        ClearCachedCursorTemplate();
+    }
+
+    private static void OnPowerModeChangedForCache(object sender, Microsoft.Win32.PowerModeChangedEventArgs e)
+    {
+        if (e.Mode == Microsoft.Win32.PowerModes.Resume)
+        {
+            Interlocked.Increment(ref _displayOrDpiInvalidationEpoch);
+            ClearCachedCursorTemplate();
+        }
+    }
+
+    private static bool EnsureDisplayAndCursorEventsHooked()
+    {
+        if (!OperatingSystem.IsWindows() || Volatile.Read(ref _shutdown) != 0)
+        {
+            return false;
+        }
+
+        lock (CursorCacheLock)
+        {
+            if (!_cursorPreferenceHooked && Volatile.Read(ref _shutdown) == 0)
+            {
+                Microsoft.Win32.SystemEvents.UserPreferenceChanged += OnCursorPreferenceChanged;
+                Microsoft.Win32.SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChangedForCache;
+                Microsoft.Win32.SystemEvents.PowerModeChanged += OnPowerModeChangedForCache;
+                _cursorPreferenceHooked = true;
+            }
+            return _cursorPreferenceHooked;
+        }
+    }
+
+    private static void UnhookDisplayAndCursorEvents()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        lock (CursorCacheLock)
+        {
+            if (_cursorPreferenceHooked)
+            {
+                Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnCursorPreferenceChanged;
+                Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChangedForCache;
+                Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChangedForCache;
+                _cursorPreferenceHooked = false;
+            }
+        }
     }
 
     internal static unsafe bool TryCaptureCursorForGpuSnapshot(
@@ -792,14 +828,9 @@ public static class RegionCaptureIntegration
         }
 
         bool knownXor = false;
+        EnsureDisplayAndCursorEventsHooked();
         lock (CursorCacheLock)
         {
-            if (!_cursorPreferenceHooked && OperatingSystem.IsWindows())
-            {
-                Microsoft.Win32.SystemEvents.UserPreferenceChanged += OnCursorPreferenceChanged;
-                _cursorPreferenceHooked = true;
-            }
-
             if (data.Handle == _cachedCursorHandle && cursorSize == _cachedCursorSize)
             {
                 if (!_cachedCursorIsXor && _cachedNonXorCursorTemplate != null)
@@ -1165,8 +1196,14 @@ public static class RegionCaptureIntegration
                 string currentScreens = string.Empty;
                 if (allowReuseForCapture)
                 {
+                    bool hooked = EnsureDisplayAndCursorEventsHooked();
                     int displayGen = DxgiDesktopCapturer.DisplayGeneration;
-                    if (_cachedSetupGeneration == displayGen && _cachedSetupBounds == request.ScreenBounds && _cachedScreenSetup != null)
+                    int dpiEpoch = Volatile.Read(ref _displayOrDpiInvalidationEpoch);
+                    if (hooked &&
+                        _cachedSetupGeneration == displayGen &&
+                        _cachedSetupDpiEpoch == dpiEpoch &&
+                        _cachedSetupBounds == request.ScreenBounds &&
+                        _cachedScreenSetup != null)
                     {
                         currentAnchor = _cachedAnchorInfo;
                         currentScreens = _cachedScreenSetup;
@@ -1175,10 +1212,14 @@ public static class RegionCaptureIntegration
                     {
                         currentAnchor = RegionCaptureFixedScale.ResolveAnchor(request.ScreenBounds);
                         currentScreens = GetScreenSetup();
-                        _cachedSetupGeneration = displayGen;
-                        _cachedSetupBounds = request.ScreenBounds;
-                        _cachedAnchorInfo = currentAnchor;
-                        _cachedScreenSetup = currentScreens;
+                        if (hooked)
+                        {
+                            _cachedSetupGeneration = displayGen;
+                            _cachedSetupDpiEpoch = dpiEpoch;
+                            _cachedSetupBounds = request.ScreenBounds;
+                            _cachedAnchorInfo = currentAnchor;
+                            _cachedScreenSetup = currentScreens;
+                        }
                     }
                 }
                 CultureInfo currentCulture = CultureInfo.CurrentUICulture;

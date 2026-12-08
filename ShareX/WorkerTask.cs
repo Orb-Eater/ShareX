@@ -395,7 +395,12 @@ namespace ShareX
                     File.Delete(Info.FilePath);
                 }
 
-                Info?.Metadata?.NotifyFileSaved(null, false);
+                string notifyFilePath = (!StopRequested && !imageEditorOpenFailed &&
+                    !string.IsNullOrEmpty(Info.FilePath) &&
+                    !Info.TaskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.DeleteFile))
+                    ? Info.FilePath
+                    : null;
+                Info?.Metadata?.NotifyFileSaved(notifyFilePath, lastClipboardCopied);
                 ShareX.ScreenCaptureLib.Presentation.RegionCapture.RegionCaptureIntegration.NotifyPostCaptureSettled();
             }
 
@@ -602,7 +607,6 @@ namespace ShareX
                 if (!string.IsNullOrEmpty(Info.FilePath) &&
                     !Info.TaskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.DeleteFile))
                 {
-                    Info.Metadata?.NotifyFileSaved(Info.FilePath, lastClipboardCopied);
                     ShareX.ScreenCaptureLib.Presentation.RegionCapture.RegionCaptureIntegration.NotifyPostCaptureSettled();
                 }
             }
@@ -764,13 +768,24 @@ namespace ShareX
                     wantsSaveToFile && !forceTiff && !Info.IsUploadJob &&
                     targetFormat == EImageFormat.PNG &&
                     !Info.TaskSettings.ImageSettings.ImageAutoUseJPEG &&
-                    !ApplicationState.Settings.PNGStripColorSpaceInformation &&
+                    ApplicationState.SettingsOrNull?.PNGStripColorSpaceInformation != true &&
                     !Info.TaskSettings.AfterCaptureJob.HasFlagAny(
                         AfterCaptureTasks.SaveImageToFileWithDialog,
                         AfterCaptureTasks.DoOCR,
                         AfterCaptureTasks.PerformActions) &&
                     (knownOpaqueImage ||
                      Info.TaskSettings.ImageSettings.ImagePNGBitDepth == PNGBitDepth.Bit24);
+
+                SkiaSharp.SKPngEncoderOptions directPngOptions = default;
+                if (canTryDirectLocalPng)
+                {
+                    directPngOptions = TaskHelpers.GetPNGEncoderOptions(Info.TaskSettings.ImageSettings);
+                    canTryDirectLocalPng = SkiaImageHelpers.CanSaveOpaquePngDirect(
+                        Image,
+                        Info.TaskSettings.ImageSettings.ImagePNGBitDepth,
+                        directPngOptions,
+                        knownOpaqueImage);
+                }
 
                 if (canTryDirectLocalPng)
                 {
@@ -781,16 +796,33 @@ namespace ShareX
 
                     if (string.IsNullOrEmpty(directFilePath))
                     {
-                        // FileExistAction.Cancel: honour user's cancel choice and still commit clipboard if requested.
+                        // FileExistAction.Cancel: restore original filename, commit clipboard if requested, and still create thumbnail if configured.
+                        Info.FileName = prevFileName;
                         if (overlapClipboardWithSave && overlappedClipboardIntent.HasValue)
                         {
-                            using ClipboardHelpers.PreparedClipboardImage preparedCancel =
-                                ClipboardHelpers.PrepareImageHandlesWithSharedPng(Image, default, Info.FileName,
-                                    knownOpaqueImage);
-                            if (ClipboardHelpers.CommitPreparedImage(overlappedClipboardIntent.Value, preparedCancel))
+                            try
                             {
-                                lastClipboardCopied = true;
-                                DebugHelper.WriteLine("Image copied to clipboard.");
+                                using ClipboardHelpers.PreparedClipboardImage preparedCancel =
+                                    ClipboardHelpers.PrepareImageHandlesWithSharedPng(Image, default, Info.FileName,
+                                        knownOpaqueImage);
+                                if (ClipboardHelpers.CommitPreparedImage(overlappedClipboardIntent.Value, preparedCancel))
+                                {
+                                    lastClipboardCopied = true;
+                                    DebugHelper.WriteLine("Image copied to clipboard.");
+                                }
+                            }
+                            catch (Exception clipEx)
+                            {
+                                DebugHelper.WriteException(clipEx, "Overlapped clipboard copy failed.");
+                            }
+                        }
+
+                        if (Info.TaskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.SaveThumbnailImageToFile))
+                        {
+                            Info.ThumbnailFilePath = TaskHelpers.CreateThumbnail(Image, screenshotsFolder, Info.FileName, Info.TaskSettings);
+                            if (!string.IsNullOrEmpty(Info.ThumbnailFilePath))
+                            {
+                                DebugHelper.WriteLine("Thumbnail saved to file: " + Info.ThumbnailFilePath);
                             }
                         }
                         return true;
@@ -811,60 +843,38 @@ namespace ShareX
 
                     IntPtr pngHGlobal = IntPtr.Zero;
                     IntPtr dibHGlobal = IntPtr.Zero;
+                    int pngByteCount = 0;
+                    int fusedDibByteCount = 0;
                     bool directSaved = false;
+                    bool directHandled = false;
                     try
                     {
-                        var pngOptions = TaskHelpers.GetPNGEncoderOptions(Info.TaskSettings.ImageSettings);
                         directSaved = SkiaImageHelpers.TrySaveOpaquePngDirect(
                             Image,
                             directFilePath,
                             Info.TaskSettings.ImageSettings.ImagePNGBitDepth,
-                            pngOptions,
+                            directPngOptions,
                             allocClipboardHGlobal: wantOverlappedClip,
                             allocDibHGlobal: canFuseDib,
                             out pngHGlobal,
-                            out int pngByteCount,
+                            out pngByteCount,
                             out dibHGlobal,
-                            out int fusedDibByteCount,
+                            out fusedDibByteCount,
                             knownOpaque: knownOpaqueImage);
 
                         if (directSaved)
                         {
                             Info.FilePath = directFilePath;
                             directLosslessFileSaved = true;
+                            directHandled = true;
+                            if (Info.Metadata != null)
+                            {
+                                var prof = FastPngWriter.LastDirectWriteProfile;
+                                Info.Metadata.PngEncodeAndDibMs = prof.EncodeAndStreamMs;
+                                Info.Metadata.DiskFlushCloseMs = prof.DiskFlushCloseMs;
+                                Info.Metadata.ClipboardBufferMs = prof.ClipboardBufferMs;
+                            }
                             DebugHelper.WriteLine("Image saved to file: " + Info.FilePath);
-
-                            if (canFuseDib && dibHGlobal != IntPtr.Zero && pngHGlobal != IntPtr.Zero)
-                            {
-                                IntPtr takeDib = dibHGlobal;
-                                IntPtr takePng = pngHGlobal;
-                                dibHGlobal = IntPtr.Zero;
-                                pngHGlobal = IntPtr.Zero;
-                                using ClipboardHelpers.PreparedClipboardImage prepared =
-                                    ClipboardHelpers.CreateFromDirectDibAndPngHGlobals(
-                                        Image.Width, Image.Height, Info.FileName,
-                                        takeDib, fusedDibByteCount, takePng, pngByteCount);
-                                if (ClipboardHelpers.CommitPreparedImage(overlappedClipboardIntent.Value, prepared))
-                                {
-                                    lastClipboardCopied = true;
-                                    DebugHelper.WriteLine("Image copied to clipboard.");
-                                }
-                            }
-                            else if (dibOnlyTask != null)
-                            {
-                                var (prepared, dibBytes) = dibOnlyTask.GetAwaiter().GetResult();
-                                dibOnlyTask = null;
-                                using (prepared)
-                                {
-                                    ClipboardHelpers.AttachDirectPngHGlobal(prepared, pngHGlobal, pngByteCount, dibBytes);
-                                    pngHGlobal = IntPtr.Zero;
-                                    if (ClipboardHelpers.CommitPreparedImage(overlappedClipboardIntent.Value, prepared))
-                                    {
-                                        lastClipboardCopied = true;
-                                        DebugHelper.WriteLine("Image copied to clipboard.");
-                                    }
-                                }
-                            }
                         }
                     }
                     catch (Exception ex)
@@ -900,7 +910,7 @@ namespace ShareX
                             {
                                 using ClipboardHelpers.PreparedClipboardImage fallbackClip =
                                     ClipboardHelpers.PrepareImageHandlesWithSharedPng(Image, default, Info.FileName,
-                                        Image.AlphaType == SkiaSharp.SKAlphaType.Opaque);
+                                        knownOpaqueImage);
                                 if (ClipboardHelpers.CommitPreparedImage(overlappedClipboardIntent.Value, fallbackClip))
                                 {
                                     lastClipboardCopied = true;
@@ -912,7 +922,102 @@ namespace ShareX
                                 DebugHelper.WriteException(clipEx, "Overlapped clipboard copy failed.");
                             }
                         }
-                        directSaved = true; // handled cleanly just like ImageData.Write returning false
+                        directHandled = true; // handled cleanly just like ImageData.Write returning false
+                    }
+
+                    // Separate clipboard commit try/catch so a clipboard failure after a successful disk write
+                    // never pops up a misleading "Unable to write image to file" dialog or silently drops clipboard fallback.
+                    try
+                    {
+                        if (directSaved && wantOverlappedClip)
+                        {
+                            long tsClipCommit0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                            try
+                            {
+                                if (canFuseDib && dibHGlobal != IntPtr.Zero && pngHGlobal != IntPtr.Zero)
+                                {
+                                    IntPtr takeDib = dibHGlobal;
+                                    IntPtr takePng = pngHGlobal;
+                                    dibHGlobal = IntPtr.Zero;
+                                    pngHGlobal = IntPtr.Zero;
+                                    using ClipboardHelpers.PreparedClipboardImage prepared =
+                                        ClipboardHelpers.CreateFromDirectDibAndPngHGlobals(
+                                            Image.Width, Image.Height, Info.FileName,
+                                            takeDib, fusedDibByteCount, takePng, pngByteCount);
+                                    if (ClipboardHelpers.CommitPreparedImage(overlappedClipboardIntent.Value, prepared))
+                                    {
+                                        lastClipboardCopied = true;
+                                        DebugHelper.WriteLine("Image copied to clipboard.");
+                                    }
+                                }
+                                else if (dibOnlyTask != null)
+                                {
+                                    var (prepared, dibBytes) = dibOnlyTask.GetAwaiter().GetResult();
+                                    dibOnlyTask = null;
+                                    using (prepared)
+                                    {
+                                        if (pngHGlobal != IntPtr.Zero)
+                                        {
+                                            ClipboardHelpers.AttachDirectPngHGlobal(prepared, pngHGlobal, pngByteCount, dibBytes);
+                                            pngHGlobal = IntPtr.Zero;
+                                            if (ClipboardHelpers.CommitPreparedImage(overlappedClipboardIntent.Value, prepared))
+                                            {
+                                                lastClipboardCopied = true;
+                                                DebugHelper.WriteLine("Image copied to clipboard.");
+                                            }
+                                        }
+                                        else
+                                        {
+                                            using ClipboardHelpers.PreparedClipboardImage fallbackClip =
+                                                ClipboardHelpers.PrepareImageHandlesWithSharedPng(Image, default, Info.FileName, knownOpaqueImage);
+                                            if (ClipboardHelpers.CommitPreparedImage(overlappedClipboardIntent.Value, fallbackClip))
+                                            {
+                                                lastClipboardCopied = true;
+                                                DebugHelper.WriteLine("Image copied to clipboard.");
+                                            }
+                                        }
+                                    }
+                                }
+                                else if (pngHGlobal != IntPtr.Zero)
+                                {
+                                    // Fused DIB allocation/lock returned IntPtr.Zero while PNG HGLOBAL succeeded: build DIB and attach pngHGlobal.
+                                    var (preparedFallback, dibBytesFallback) =
+                                        ClipboardHelpers.PrepareDibAndHtmlHandlesOnly(Image, Info.FileName, knownOpaqueImage);
+                                    using (preparedFallback)
+                                    {
+                                        ClipboardHelpers.AttachDirectPngHGlobal(preparedFallback, pngHGlobal, pngByteCount, dibBytesFallback);
+                                        pngHGlobal = IntPtr.Zero;
+                                        if (ClipboardHelpers.CommitPreparedImage(overlappedClipboardIntent.Value, preparedFallback))
+                                        {
+                                            lastClipboardCopied = true;
+                                            DebugHelper.WriteLine("Image copied to clipboard.");
+                                        }
+                                    }
+                                }
+                                else
+                                {
+                                    using ClipboardHelpers.PreparedClipboardImage fallbackClip =
+                                        ClipboardHelpers.PrepareImageHandlesWithSharedPng(Image, default, Info.FileName, knownOpaqueImage);
+                                    if (ClipboardHelpers.CommitPreparedImage(overlappedClipboardIntent.Value, fallbackClip))
+                                    {
+                                        lastClipboardCopied = true;
+                                        DebugHelper.WriteLine("Image copied to clipboard.");
+                                    }
+                                }
+                            }
+                            catch (Exception clipEx)
+                            {
+                                DebugHelper.WriteException(clipEx, "Overlapped clipboard copy failed.");
+                            }
+                            finally
+                            {
+                                if (Info.Metadata != null)
+                                {
+                                    Info.Metadata.ClipboardCommitMs = System.Diagnostics.Stopwatch
+                                        .GetElapsedTime(tsClipCommit0, System.Diagnostics.Stopwatch.GetTimestamp()).TotalMilliseconds;
+                                }
+                            }
+                        }
                     }
                     finally
                     {
@@ -924,7 +1029,7 @@ namespace ShareX
                         }
                     }
 
-                    if (directSaved)
+                    if (directHandled)
                     {
                         if (Info.TaskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.SaveThumbnailImageToFile))
                         {

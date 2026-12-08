@@ -138,7 +138,14 @@ namespace ShareX
             try
             {
                 AllowAnnotation = true;
+                long execStart = System.Diagnostics.Stopwatch.GetTimestamp();
                 metadata = await ExecuteAsync(taskSettings);
+                long execEnd = System.Diagnostics.Stopwatch.GetTimestamp();
+                if (metadata != null)
+                {
+                    metadata.ExecuteStartTimestamp = execStart;
+                    metadata.ExecuteEndTimestamp = execEnd;
+                }
             }
             catch (Exception ex)
             {
