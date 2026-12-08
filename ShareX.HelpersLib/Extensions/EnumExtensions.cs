@@ -69,9 +69,13 @@ namespace ShareX.HelpersLib
             };
         }
 
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<(string Culture, Enum Value), string> LocalizedDescriptionCache = new();
+
         public static string GetLocalizedDescription(this Enum value)
         {
-            return value.GetLocalizedDescription(Localization.Strings.ResourceManager);
+            string culture = System.Globalization.CultureInfo.CurrentUICulture.Name;
+            return LocalizedDescriptionCache.GetOrAdd((culture, value),
+                static key => key.Value.GetLocalizedDescription(Localization.Strings.ResourceManager));
         }
 
         public static string GetLocalizedDescription(this Enum value, ResourceManager resourceManager)

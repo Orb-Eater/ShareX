@@ -23,10 +23,12 @@
 
 #endregion License Information (GPL v3)
 
+using Microsoft.Win32;
 using SkiaSharp;
 using System;
 using System.Drawing;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 namespace ShareX.HelpersLib
 {
@@ -105,8 +107,32 @@ namespace ShareX.HelpersLib
             }
         }
 
+        private static float _cachedSizeMultiplier = 1f;
+        private static long _cachedSizeMultiplierUntilTicks;
+        private static int _userPrefHooked;
+
+        static CursorData()
+        {
+            if (OperatingSystem.IsWindows() && Interlocked.Exchange(ref _userPrefHooked, 1) == 0)
+            {
+                try
+                {
+                    SystemEvents.UserPreferenceChanged += static (_, _) => Volatile.Write(ref _cachedSizeMultiplierUntilTicks, 0);
+                }
+                catch
+                {
+                }
+            }
+        }
+
         public static float GetCursorSizeMultiplier()
         {
+            long now = Environment.TickCount64;
+            if (now < Volatile.Read(ref _cachedSizeMultiplierUntilTicks))
+            {
+                return Volatile.Read(ref _cachedSizeMultiplier);
+            }
+
             float sizeMultiplier = 1f;
 
             int? cursorSize = RegistryHelpers.GetValueDWord(@"SOFTWARE\Microsoft\Accessibility", "CursorSize");
@@ -116,6 +142,8 @@ namespace ShareX.HelpersLib
                 sizeMultiplier = 1f + ((cursorSize.Value - 1) * 0.5f);
             }
 
+            Volatile.Write(ref _cachedSizeMultiplier, sizeMultiplier);
+            Volatile.Write(ref _cachedSizeMultiplierUntilTicks, now + 2000);
             return sizeMultiplier;
         }
 
@@ -138,10 +166,20 @@ namespace ShareX.HelpersLib
 
         public void DrawCursor(SKBitmap image, Point offset)
         {
-            if (!IsVisible) return;
-            using SKBitmap cursor = ToBitmap(image, offset);
-            using SKCanvas canvas = new(image);
+            if (!IsVisible || image == null) return;
             Point position = new(DrawPosition.X - offset.X, DrawPosition.Y - offset.Y);
+            const int maxCursorExtent = 256;
+            int cw = Size.Width > 0 ? Size.Width : maxCursorExtent;
+            int ch = Size.Height > 0 ? Size.Height : maxCursorExtent;
+            if (position.X + cw <= 0 || position.Y + ch <= 0 || position.X >= image.Width || position.Y >= image.Height)
+            {
+                return;
+            }
+
+            using SKBitmap cursor = ToBitmap(image, offset);
+            if (cursor == null) return;
+            if (position.X + cursor.Width <= 0 || position.Y + cursor.Height <= 0) return;
+            using SKCanvas canvas = new(image);
             canvas.DrawBitmap(cursor, position.X, position.Y);
         }
 

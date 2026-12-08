@@ -171,13 +171,13 @@ namespace ShareX
 
             if (taskSettings.IsUsingDefaultSettings && ApplicationState.DefaultTaskSettings != null)
             {
-                safeTaskSettings = ApplicationState.DefaultTaskSettings.Copy();
+                safeTaskSettings = ApplicationState.DefaultTaskSettings.CloneSafe();
                 safeTaskSettings.Description = taskSettings.Description;
                 safeTaskSettings.Job = taskSettings.Job;
             }
             else
             {
-                safeTaskSettings = taskSettings.Copy();
+                safeTaskSettings = taskSettings.CloneSafe();
                 safeTaskSettings.SetDefaultSettings();
             }
 
@@ -185,12 +185,25 @@ namespace ShareX
             return safeTaskSettings;
         }
 
+        internal TaskSettings CloneSafe()
+        {
+            TaskSettings clone = (TaskSettings)MemberwiseClone();
+            clone.GeneralSettings = GeneralSettings?.CloneSafe();
+            clone.ImageSettings = ImageSettings?.CloneSafe();
+            clone.CaptureSettings = CaptureSettings?.CloneSafe();
+            clone.UploadSettings = UploadSettings?.CloneSafe();
+            clone.ToolsSettings = ToolsSettings?.CloneSafe();
+            clone.AdvancedSettings = AdvancedSettings?.CloneSafe();
+            if (ExternalPrograms != null) clone.ExternalPrograms = new List<ExternalProgram>(ExternalPrograms);
+            if (WatchFolderList != null) clone.WatchFolderList = new List<WatchFolderSettings>(WatchFolderList);
+            return clone;
+        }
+
         public void SetDefaultSettings()
         {
-            if (ApplicationState.DefaultTaskSettings != null)
+            TaskSettings defaultTaskSettings = ApplicationState.DefaultTaskSettings;
+            if (defaultTaskSettings != null)
             {
-                TaskSettings defaultTaskSettings = ApplicationState.DefaultTaskSettings.Copy();
-
                 if (UseDefaultAfterCaptureJob)
                 {
                     AfterCaptureJob = defaultTaskSettings.AfterCaptureJob;
@@ -214,37 +227,39 @@ namespace ShareX
 
                 if (UseDefaultGeneralSettings)
                 {
-                    GeneralSettings = defaultTaskSettings.GeneralSettings;
+                    GeneralSettings = defaultTaskSettings.GeneralSettings?.CloneSafe();
                 }
 
                 if (UseDefaultImageSettings)
                 {
-                    ImageSettings = defaultTaskSettings.ImageSettings;
+                    ImageSettings = defaultTaskSettings.ImageSettings?.CloneSafe();
                 }
 
                 if (UseDefaultCaptureSettings)
                 {
-                    CaptureSettings = defaultTaskSettings.CaptureSettings;
+                    CaptureSettings = defaultTaskSettings.CaptureSettings?.CloneSafe();
                 }
 
                 if (UseDefaultUploadSettings)
                 {
-                    UploadSettings = defaultTaskSettings.UploadSettings;
+                    UploadSettings = defaultTaskSettings.UploadSettings?.CloneSafe();
                 }
 
                 if (UseDefaultActions)
                 {
-                    ExternalPrograms = defaultTaskSettings.ExternalPrograms;
+                    ExternalPrograms = defaultTaskSettings.ExternalPrograms != null
+                        ? new List<ExternalProgram>(defaultTaskSettings.ExternalPrograms)
+                        : null;
                 }
 
                 if (UseDefaultToolsSettings)
                 {
-                    ToolsSettings = defaultTaskSettings.ToolsSettings;
+                    ToolsSettings = defaultTaskSettings.ToolsSettings?.CloneSafe();
                 }
 
                 if (UseDefaultAdvancedSettings)
                 {
-                    AdvancedSettings = defaultTaskSettings.AdvancedSettings;
+                    AdvancedSettings = defaultTaskSettings.AdvancedSettings?.CloneSafe();
                 }
             }
         }
@@ -333,6 +348,16 @@ namespace ShareX
         public string CustomErrorSoundPath = "";
 
         #endregion
+
+        internal TaskSettingsGeneral CloneSafe()
+        {
+            TaskSettingsGeneral clone = (TaskSettingsGeneral)MemberwiseClone();
+            if (ToastWindowButtons != null)
+            {
+                clone.ToastWindowButtons = NotificationActionButton.CloneButtons(ToastWindowButtons);
+            }
+            return clone;
+        }
     }
 
     public class TaskSettingsImage
@@ -376,6 +401,20 @@ namespace ShareX
         public bool ThumbnailCheckSize = false;
 
         #endregion Image / Thumbnail
+
+        internal TaskSettingsImage CloneSafe()
+        {
+            if (ShowImageEffectsWindowAfterCapture)
+            {
+                return this.Copy();
+            }
+            TaskSettingsImage clone = (TaskSettingsImage)MemberwiseClone();
+            if (ImageEffectPresets != null)
+            {
+                clone.ImageEffectPresets = new List<ImageEffectPreset>(ImageEffectPresets);
+            }
+            return clone;
+        }
     }
 
     public class TaskSettingsCapture
@@ -450,6 +489,13 @@ namespace ShareX
         public OCROptions OCROptions = new OCROptions();
 
         #endregion Capture / OCR
+
+        internal TaskSettingsCapture CloneSafe()
+        {
+            TaskSettingsCapture clone = (TaskSettingsCapture)MemberwiseClone();
+            clone.RegionCaptureOptions = RegionCaptureOptions?.CloneSafe();
+            return clone;
+        }
     }
 
     public class TaskSettingsUpload
@@ -482,6 +528,16 @@ namespace ShareX
         public List<UploaderFilter> UploaderFilters = new List<UploaderFilter>();
 
         #endregion Upload / Uploader filters
+
+        internal TaskSettingsUpload CloneSafe()
+        {
+            TaskSettingsUpload clone = (TaskSettingsUpload)MemberwiseClone();
+            if (UploaderFilters != null)
+            {
+                clone.UploaderFilters = new List<UploaderFilter>(UploaderFilters);
+            }
+            return clone;
+        }
     }
 
     public class TaskSettingsTools
@@ -498,6 +554,11 @@ namespace ShareX
         public AIOptions AIOptions = new AIOptions();
         public ImageEditorOptions ImageEditorOptions = new ImageEditorOptions();
         public BackgroundRemoverOptions BackgroundRemoverOptions = new BackgroundRemoverOptions();
+
+        internal TaskSettingsTools CloneSafe()
+        {
+            return (TaskSettingsTools)MemberwiseClone();
+        }
     }
 
     public class TaskSettingsAdvanced
@@ -574,6 +635,14 @@ namespace ShareX
             this.ApplyDefaultPropertyValues();
             ImageExtensions = FileHelpers.ImageFileExtensions.ToList();
             TextExtensions = FileHelpers.TextFileExtensions.ToList();
+        }
+
+        internal TaskSettingsAdvanced CloneSafe()
+        {
+            TaskSettingsAdvanced clone = (TaskSettingsAdvanced)MemberwiseClone();
+            if (ImageExtensions != null) clone.ImageExtensions = new List<string>(ImageExtensions);
+            if (TextExtensions != null) clone.TextExtensions = new List<string>(TextExtensions);
+            return clone;
         }
     }
 }

@@ -33,21 +33,48 @@ namespace ShareX.HelpersLib;
 /// <summary>A display snapshot in physical pixels, matching screenshot coordinates.</summary>
 public sealed class DesktopScreen
 {
+    private readonly Avalonia.Platform.Screen _screen;
+    private string _deviceName;
+    private bool _deviceNameLoaded;
+    private string _displayName;
+    private bool _displayNameLoaded;
+
     public Rectangle Bounds { get; }
     public Rectangle WorkingArea { get; }
     public bool Primary { get; }
     /// <summary>Windows device name, such as \\.\DISPLAY2; null on other platforms.</summary>
-    public string DeviceName { get; }
+    public string DeviceName
+    {
+        get
+        {
+            if (!_deviceNameLoaded)
+            {
+                _deviceName = GetDeviceName(_screen);
+                _deviceNameLoaded = true;
+            }
+            return _deviceName;
+        }
+    }
     /// <summary>Monitor model name; several monitors can share it.</summary>
-    public string DisplayName { get; }
+    public string DisplayName
+    {
+        get
+        {
+            if (!_displayNameLoaded)
+            {
+                _displayName = _screen?.DisplayName;
+                _displayNameLoaded = true;
+            }
+            return _displayName;
+        }
+    }
 
     private DesktopScreen(Avalonia.Platform.Screen screen)
     {
+        _screen = screen;
         Bounds = new Rectangle(screen.Bounds.X, screen.Bounds.Y, screen.Bounds.Width, screen.Bounds.Height);
         WorkingArea = new Rectangle(screen.WorkingArea.X, screen.WorkingArea.Y, screen.WorkingArea.Width, screen.WorkingArea.Height);
         Primary = screen.IsPrimary;
-        DeviceName = GetDeviceName(screen);
-        DisplayName = screen.DisplayName;
     }
 
     public static string GetDeviceName(Avalonia.Platform.Screen screen) =>

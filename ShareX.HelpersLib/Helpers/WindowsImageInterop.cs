@@ -209,7 +209,23 @@ public static class WindowsImageInterop
 
     public static SKBitmap FromIcon(IntPtr icon, Size size = default, SKBitmap background = null, Point position = default)
     {
-        if (icon == IntPtr.Zero) return null;
+        return TryConvertIconCore(icon, size, background, position, abortOnXorWithoutBackground: false, out SKBitmap bmp) ? bmp : null;
+    }
+
+    /// <summary>
+    /// Converts a non-XOR alpha/color cursor icon directly in one GDI pass without reading screen background pixels.
+    /// Returns false (with <paramref name="result"/> null) if the icon contains any destination-dependent XOR pixel.
+    /// </summary>
+    public static bool TryFromIconWithoutBackground(IntPtr icon, Size size, out SKBitmap result)
+    {
+        return TryConvertIconCore(icon, size, background: null, position: default, abortOnXorWithoutBackground: true, out result);
+    }
+
+    private static unsafe bool TryConvertIconCore(IntPtr icon, Size size, SKBitmap background, Point position,
+        bool abortOnXorWithoutBackground, out SKBitmap result)
+    {
+        result = null;
+        if (icon == IntPtr.Zero) return false;
         if (size.IsEmpty && NativeMethods.GetIconInfo(icon, out IconInfo info))
         {
             try
@@ -223,32 +239,116 @@ public static class WindowsImageInterop
                 if (info.hbmMask != IntPtr.Zero) NativeMethods.DeleteObject(info.hbmMask);
             }
         }
-        if (size.IsEmpty) return null;
-        Action<IntPtr> draw = dc => NativeMethods.DrawIconEx(dc, 0, 0, icon, size.Width, size.Height, 0, IntPtr.Zero, NativeConstants.DI_NORMAL);
-        using SKBitmap black = DrawNative(size, SKColors.Black, draw);
-        using SKBitmap white = DrawNative(size, SKColors.White, draw);
-        using SKBitmap composited = background == null ? null : DrawNative(size, SKColors.Black, draw,
-            canvas => DrawBackgroundArea(canvas, background, new SKRectI(position.X, position.Y, position.X + size.Width, position.Y + size.Height)));
-        SKBitmap result = SkiaImageHelpers.CreateBitmap(size.Width, size.Height);
-        using SkiaPixelBuffer dark = new(black, true, PixelAccess.ReadOnly);
-        using SkiaPixelBuffer light = new(white, true, PixelAccess.ReadOnly);
-        using SkiaPixelBuffer output = new(result, true, PixelAccess.WriteOnly);
-        for (int index = 0; index < output.PixelCount; index++)
+        if (size.IsEmpty || size.Width <= 0 || size.Height <= 0) return false;
+
+        int w = size.Width;
+        int h = size.Height;
+        int pixelCount = checked(w * h);
+        int stackedHeight = checked(h * 2);
+
+        // Render both black-background (top half) and white-background (bottom half) in a single GDI DIBSection + single GdiFlush().
+        IntPtr dc = NativeMethods.CreateCompatibleDC(IntPtr.Zero);
+        if (dc == IntPtr.Zero) throw new Win32Exception();
+        IntPtr dibHandle = IntPtr.Zero, previous = IntPtr.Zero;
+        try
         {
-            ColorBgra d = dark.GetPixel(index), l = light.GetPixel(index);
-            if (l.Red < d.Red || l.Green < d.Green || l.Blue < d.Blue)
+            BITMAPINFOHEADER header = new(w, -stackedHeight, 32)
             {
-                // XOR cursor pixels depend on the destination and cannot be represented by alpha alone.
-                SKColor color = composited?.GetPixel(index % size.Width, index / size.Width) ?? SKColors.Black;
-                output.SetPixel(index, new ColorBgra(color.Blue, color.Green, color.Red));
-                continue;
+                biSize = 40,
+                biSizeImage = checked((uint)w * (uint)stackedHeight * 4)
+            };
+            dibHandle = NativeMethods.CreateDIBSection(dc, ref header, 0, out IntPtr stackedPixels, IntPtr.Zero, 0);
+            if (dibHandle == IntPtr.Zero) throw new Win32Exception();
+            previous = NativeMethods.SelectObject(dc, dibHandle);
+
+            uint* darkPtr = (uint*)stackedPixels;
+            uint* lightPtr = darkPtr + pixelCount;
+            new Span<uint>(darkPtr, pixelCount).Fill(0xFF000000u);
+            new Span<uint>(lightPtr, pixelCount).Fill(0xFFFFFFFFu);
+
+            NativeMethods.DrawIconEx(dc, 0, 0, icon, w, h, 0, IntPtr.Zero, NativeConstants.DI_NORMAL);
+            NativeMethods.DrawIconEx(dc, 0, h, icon, w, h, 0, IntPtr.Zero, NativeConstants.DI_NORMAL);
+            GdiFlush();
+
+            bool hasXor = false;
+            for (int i = 0; i < pixelCount; i++)
+            {
+                uint d = darkPtr[i];
+                uint l = lightPtr[i];
+                if ((l & 0xFF) < (d & 0xFF) || ((l >> 8) & 0xFF) < ((d >> 8) & 0xFF) || ((l >> 16) & 0xFF) < ((d >> 16) & 0xFF))
+                {
+                    hasXor = true;
+                    break;
+                }
             }
-            int alpha = 255 - Math.Clamp(Math.Max(l.Red - d.Red, Math.Max(l.Green - d.Green, l.Blue - d.Blue)), 0, 255);
-            if (alpha == 0) continue;
-            output.SetPixel(index, new ColorBgra((byte)Math.Min(255, d.Blue * 255 / alpha),
-                (byte)Math.Min(255, d.Green * 255 / alpha), (byte)Math.Min(255, d.Red * 255 / alpha), (byte)alpha));
+
+            if (hasXor && abortOnXorWithoutBackground)
+            {
+                return false;
+            }
+
+            using SKBitmap composited = (hasXor && background != null)
+                ? DrawNative(size, SKColors.Black,
+                    compDc => NativeMethods.DrawIconEx(compDc, 0, 0, icon, w, h, 0, IntPtr.Zero, NativeConstants.DI_NORMAL),
+                    canvas => DrawBackgroundArea(canvas, background, new SKRectI(position.X, position.Y, position.X + w, position.Y + h)))
+                : null;
+            uint* compPtr = composited != null ? (uint*)composited.GetPixels() : null;
+
+            SKBitmap outBmp = new(new SKImageInfo(w, h, SKColorType.Bgra8888, SKAlphaType.Premul));
+            try
+            {
+                uint* outPtr = (uint*)outBmp.GetPixels();
+                for (int i = 0; i < pixelCount; i++)
+                {
+                    uint d = darkPtr[i];
+                    uint l = lightPtr[i];
+                    int db = (int)(d & 0xFF), dg = (int)((d >> 8) & 0xFF), dr = (int)((d >> 16) & 0xFF);
+                    int lb = (int)(l & 0xFF), lg = (int)((l >> 8) & 0xFF), lr = (int)((l >> 16) & 0xFF);
+
+                    if (lr < dr || lg < dg || lb < db)
+                    {
+                        uint compPx = compPtr != null ? (compPtr[i] | 0xFF000000u) : 0xFF000000u;
+                        outPtr[i] = compPx;
+                        continue;
+                    }
+
+                    int maxDiff = Math.Max(lr - dr, Math.Max(lg - dg, lb - db));
+                    int alpha = 255 - Math.Clamp(maxDiff, 0, 255);
+                    if (alpha == 0)
+                    {
+                        outPtr[i] = 0;
+                        continue;
+                    }
+
+                    // outBmp is SKAlphaType.Premul: premultiplied channel in Skia Bgra8888 is simply min(dChannel, alpha)!
+                    // Wait: CreateBitmap + SkiaPixelBuffer previously stored unpremultiplied ColorBgra and converted on Dispose!
+                    // Match exact Skia premul rounding of SkiaPixelBuffer: unpremul = min(255, d * 255 / alpha), then premul = (unpremul * alpha + 127) / 255.
+                    int ub = Math.Min(255, db * 255 / alpha);
+                    int ug = Math.Min(255, dg * 255 / alpha);
+                    int ur = Math.Min(255, dr * 255 / alpha);
+                    uint pb = (uint)((ub * alpha + 127) / 255);
+                    uint pg = (uint)((ug * alpha + 127) / 255);
+                    uint pr = (uint)((ur * alpha + 127) / 255);
+                    outPtr[i] = ((uint)alpha << 24) | (pr << 16) | (pg << 8) | pb;
+                }
+
+                GC.KeepAlive(composited);
+                outBmp.NotifyPixelsChanged();
+                result = outBmp;
+                return true;
+            }
+            catch
+            {
+                outBmp.Dispose();
+                throw;
+            }
         }
-        return result;
+        finally
+        {
+            if (previous != IntPtr.Zero) NativeMethods.SelectObject(dc, previous);
+            if (dibHandle != IntPtr.Zero) NativeMethods.DeleteObject(dibHandle);
+            NativeMethods.DeleteDC(dc);
+        }
     }
 
     // Drawing a whole mutable bitmap makes Skia copy all of its pixels first, so share only the area under the cursor.

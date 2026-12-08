@@ -33,12 +33,34 @@ namespace ShareX.HelpersLib
     {
         public static Rectangle GetScreenBounds()
         {
-            return DesktopScreen.AllScreens.Select(x => x.Bounds).Combine();
+            return ShareX.AvaloniaUI.Integration.DesktopServices.Run(() =>
+            {
+                var all = ShareX.AvaloniaUI.Integration.DesktopServices.GetWindow().Screens.All;
+                Rectangle result = Rectangle.Empty;
+                for (int i = 0; i < all.Count; i++)
+                {
+                    var b = all[i].Bounds;
+                    Rectangle r = new Rectangle(b.X, b.Y, b.Width, b.Height);
+                    result = result.IsEmpty ? r : Rectangle.Union(result, r);
+                }
+                return result;
+            });
         }
 
         public static Rectangle GetScreenWorkingArea()
         {
-            return DesktopScreen.AllScreens.Select(x => x.WorkingArea).Combine();
+            return ShareX.AvaloniaUI.Integration.DesktopServices.Run(() =>
+            {
+                var all = ShareX.AvaloniaUI.Integration.DesktopServices.GetWindow().Screens.All;
+                Rectangle result = Rectangle.Empty;
+                for (int i = 0; i < all.Count; i++)
+                {
+                    var w = all[i].WorkingArea;
+                    Rectangle r = new Rectangle(w.X, w.Y, w.Width, w.Height);
+                    result = result.IsEmpty ? r : Rectangle.Union(result, r);
+                }
+                return result;
+            });
         }
 
         public static Rectangle GetScreenBounds(IntPtr handle, bool workingArea)

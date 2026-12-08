@@ -28,6 +28,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace ShareX.HelpersLib
@@ -48,6 +49,7 @@ namespace ShareX.HelpersLib
         private readonly object loggerLock = new object();
         private ConcurrentQueue<string> messageQueue = new ConcurrentQueue<string>();
         private StringBuilder sbMessages = new StringBuilder();
+        private int asyncDrainScheduled;
 
         public Logger()
         {
@@ -72,6 +74,7 @@ namespace ShareX.HelpersLib
         {
             lock (loggerLock)
             {
+                StringBuilder fileBatch = null;
                 while (messageQueue.TryDequeue(out string message))
                 {
                     if (DebugWrite)
@@ -86,18 +89,41 @@ namespace ShareX.HelpersLib
 
                     if (FileWrite && !string.IsNullOrEmpty(LogFilePath))
                     {
-                        try
-                        {
-                            File.AppendAllText(LogFilePath, message, Encoding.UTF8);
-                        }
-                        catch (Exception e)
-                        {
-                            Debug.WriteLine(e);
-                        }
+                        fileBatch ??= new StringBuilder(message.Length * 2);
+                        fileBatch.Append(message);
                     }
 
                     OnMessageAdded(message);
                 }
+
+                if (fileBatch != null && fileBatch.Length > 0 && FileWrite && !string.IsNullOrEmpty(LogFilePath))
+                {
+                    try
+                    {
+                        File.AppendAllText(LogFilePath, fileBatch.ToString(), Encoding.UTF8);
+                    }
+                    catch (Exception e)
+                    {
+                        Debug.WriteLine(e);
+                    }
+                }
+            }
+        }
+
+        private void DrainMessageQueueWorker()
+        {
+            try
+            {
+                do
+                {
+                    ProcessMessageQueue();
+                    Volatile.Write(ref asyncDrainScheduled, 0);
+                }
+                while (!messageQueue.IsEmpty && Interlocked.CompareExchange(ref asyncDrainScheduled, 1, 0) == 0);
+            }
+            catch
+            {
+                Volatile.Write(ref asyncDrainScheduled, 0);
             }
         }
 
@@ -110,7 +136,10 @@ namespace ShareX.HelpersLib
 
                 if (AsyncWrite)
                 {
-                    Task.Run(() => ProcessMessageQueue());
+                    if (Interlocked.CompareExchange(ref asyncDrainScheduled, 1, 0) == 0)
+                    {
+                        ThreadPool.UnsafeQueueUserWorkItem(static state => ((Logger)state).DrainMessageQueueWorker(), this, preferLocal: false);
+                    }
                 }
                 else
                 {

@@ -193,6 +193,8 @@ public static unsafe partial class DxgiDesktopCapturer
     private static Rectangle _cursorExtent;
     // Whether the bitmap size, doubled, covers how big Windows draws the cursor in this capture (see ResetCursorExtentLocked).
     private static bool _cursorImageExtentTrusted;
+    private static int _cachedCursorDpiGeneration = -1;
+    private static bool _cachedCursorDpiExtentOk;
 
     [DllImport("user32.dll")]
     private static extern uint GetDpiForSystem();
@@ -228,6 +230,13 @@ public static unsafe partial class DxgiDesktopCapturer
                 return;
             }
 
+            int gen = Volatile.Read(ref _generation);
+            if (_cachedCursorDpiGeneration == gen)
+            {
+                _cursorImageExtentTrusted = _cachedCursorDpiExtentOk;
+                return;
+            }
+
             uint systemDpi = GetDpiForSystem();
             uint maxDpi = 0;
             bool allRead = true;
@@ -245,7 +254,10 @@ public static unsafe partial class DxgiDesktopCapturer
                 return true;
             }, IntPtr.Zero);
 
-            _cursorImageExtentTrusted = allRead && systemDpi > 0 && maxDpi > 0 && maxDpi <= systemDpi * CursorImageScale;
+            bool dpiOk = allRead && systemDpi > 0 && maxDpi > 0 && maxDpi <= systemDpi * CursorImageScale;
+            _cachedCursorDpiGeneration = gen;
+            _cachedCursorDpiExtentOk = dpiOk;
+            _cursorImageExtentTrusted = dpiOk;
         }
         catch
         {
@@ -419,9 +431,11 @@ public static unsafe partial class DxgiDesktopCapturer
         return extent;
     }
 
-    // Keep a bounded pool of pinned buffers for repeated desktop/crop sizes without inflating burst commit.
+    // Keep a bounded pool of buffers for repeated desktop/crop sizes without inflating burst commit or LOH/POH heap.
     private static readonly object PoolLock = new();
     private static readonly Dictionary<int, Stack<byte[]>> _bufferPools = [];
+    private static readonly Dictionary<int, Stack<IntPtr>> _nativeBufferPools = [];
+    private const int NativePoolMinBytes = 256 * 1024;
     private static long _totalPooledBytes;
     private static int _poolEpoch;
     private const int MaxBuffersPerSize = 1;
@@ -1035,12 +1049,15 @@ public static unsafe partial class DxgiDesktopCapturer
             }
 
             int byteCount = checked(stride * height);
-            SKBitmap bitmap = RentPooledBitmap(width, height, out byte[] buffer);
+            SKBitmap bitmap = RentPooledBitmap(width, height, out IntPtr dstBaseInt);
             List<ID3D11Texture2D>? transientStagings = null;
             try
             {
                 List<ReadbackJob> jobs = new(tiles.Count);
+                List<Rectangle> coveredRects = new(tiles.Count);
                 long coveredPixels = 0;
+                ID3D11DeviceContext? lastFlushedCtx = null;
+                int unFlushedOnLastCtx = 0;
 
                 foreach (DxgiGpuOutputTile tile in tiles)
                 {
@@ -1077,25 +1094,44 @@ public static unsafe partial class DxgiDesktopCapturer
                     ValidateBox(mappedBox, staging.Description);
 
                     // Readback exclusively from the private immutable readback texture (never the ANGLE-bound preview texture).
-                    tile.Adapter.Context.CopySubresourceRegion(staging, 0, 0, 0, 0, tile.ReadbackTexture, 0, srcBox);
+                    ID3D11DeviceContext ctx = tile.Adapter.Context;
+                    ctx.CopySubresourceRegion(staging, 0, 0, 0, 0, tile.ReadbackTexture, 0, srcBox);
                     Interlocked.Increment(ref _readbackTextureReadCount);
                     coveredPixels += (long)inter.Width * inter.Height;
 
-                    jobs.Add(new ReadbackJob(tile.Adapter.Context, staging, mappedBox,
-                        inter.X - captureRect.X, inter.Y - captureRect.Y,
+                    int dstX = inter.X - captureRect.X;
+                    int dstY = inter.Y - captureRect.Y;
+                    coveredRects.Add(new Rectangle(dstX, dstY, inter.Width, inter.Height));
+                    jobs.Add(new ReadbackJob(ctx, staging, mappedBox,
+                        dstX, dstY,
                         inter.Width, inter.Height, tile.Rotation));
+
+                    if (jobs.Count == 1)
+                    {
+                        ctx.Flush();
+                        lastFlushedCtx = ctx;
+                        unFlushedOnLastCtx = 0;
+                    }
+                    else if (!ReferenceEquals(ctx, lastFlushedCtx))
+                    {
+                        if (unFlushedOnLastCtx > 0) lastFlushedCtx?.Flush();
+                        ctx.Flush();
+                        lastFlushedCtx = ctx;
+                        unFlushedOnLastCtx = 0;
+                    }
+                    else
+                    {
+                        unFlushedOnLastCtx++;
+                    }
                 }
 
-                // Tiles are already verified disjoint inside captureRect; only pre-fill black when dead corners/gaps exist.
-                if (coveredPixels < (long)width * height)
-                {
-                    MemoryMarshal.Cast<byte, uint>(buffer.AsSpan(0, byteCount)).Fill(0xFF000000u);
-                }
+                if (unFlushedOnLastCtx > 0) lastFlushedCtx?.Flush();
 
-                fixed (byte* dstPtr = buffer)
-                {
-                    ExecuteMappedReadbackJobs(jobs, (IntPtr)dstPtr, stride, byteCount);
-                }
+                // Tiles are already verified disjoint inside captureRect; fill only uncovered dead-corner rectangles.
+                List<Rectangle>? uncoveredRects = coveredPixels < (long)width * height
+                    ? ComputeUncoveredRectangles(width, height, coveredRects)
+                    : null;
+                ExecuteMappedReadbackJobs(jobs, uncoveredRects, dstBaseInt, stride, byteCount);
 
                 bitmap.NotifyPixelsChanged();
                 return bitmap;
@@ -1935,6 +1971,7 @@ public static unsafe partial class DxgiDesktopCapturer
     }
 
     private static int _generation;
+    internal static int DisplayGeneration => Volatile.Read(ref _generation);
     private static int _topologyGeneration;
     private static bool _listening;
 
@@ -2379,11 +2416,36 @@ public static unsafe partial class DxgiDesktopCapturer
         int stride = checked(width * 4);
         int byteCount = checked(stride * height);
 
-        SKBitmap bitmap = RentPooledBitmap(width, height, out byte[] buffer);
+        SKBitmap bitmap = RentPooledBitmap(width, height, out IntPtr dstBaseInt);
         try
         {
-            List<ReadbackJob> jobs = new(slots.Count);
+            List<ReadbackJob> jobs = new(slots.Count * 4);
+            List<Rectangle> coveredRects = new(slots.Count);
             long coveredPixels = 0;
+            ID3D11DeviceContext? lastFlushedCtx = null;
+            int unFlushedOnLastCtx = 0;
+
+            void NoteQueuedCopy(ID3D11DeviceContext ctx)
+            {
+                if (jobs.Count == 1)
+                {
+                    // Kick off PCIe DMA on strip 0 immediately in hardware while remaining strips & dead-corner spans queue.
+                    ctx.Flush();
+                    lastFlushedCtx = ctx;
+                    unFlushedOnLastCtx = 0;
+                }
+                else if (!ReferenceEquals(ctx, lastFlushedCtx))
+                {
+                    if (unFlushedOnLastCtx > 0) lastFlushedCtx?.Flush();
+                    ctx.Flush();
+                    lastFlushedCtx = ctx;
+                    unFlushedOnLastCtx = 0;
+                }
+                else
+                {
+                    unFlushedOnLastCtx++;
+                }
+            }
 
             foreach (OutputSlot slot in slots)
             {
@@ -2396,7 +2458,9 @@ public static unsafe partial class DxgiDesktopCapturer
                     slot.TexWidth, slot.TexHeight, slot.Rotation);
                 ValidateBox(srcBox, slot.LastFrameTexture!.Description);
                 coveredPixels += (long)inter.Width * inter.Height;
+                coveredRects.Add(new Rectangle(inter.X - captureRect.X, inter.Y - captureRect.Y, inter.Width, inter.Height));
 
+                ID3D11DeviceContext ctx = slot.Adapter.Context!;
                 if (slot.Rotation is ModeRotation.Identity or ModeRotation.Unspecified)
                 {
                     // Unrotated: one job per staging band the rectangle touches, at the same texture coordinates
@@ -2410,34 +2474,32 @@ public static unsafe partial class DxgiDesktopCapturer
                         int partBottom = Math.Min(srcBox.Bottom, stripTop + stripRows);
                         Box inStrip = new(srcBox.Left, partTop - stripTop, 0, srcBox.Right, partBottom - stripTop, 1);
                         ValidateBox(inStrip, strips[k].Description);
-                        slot.Adapter.Context!.CopySubresourceRegion(strips[k], 0, (uint)inStrip.Left, (uint)inStrip.Top, 0,
+                        ctx.CopySubresourceRegion(strips[k], 0, (uint)inStrip.Left, (uint)inStrip.Top, 0,
                             slot.LastFrameTexture, 0, new Box(srcBox.Left, partTop, 0, srcBox.Right, partBottom, 1));
-                        jobs.Add(new ReadbackJob(slot.Adapter.Context!, strips[k], inStrip, inter.X - captureRect.X,
+                        jobs.Add(new ReadbackJob(ctx, strips[k], inStrip, inter.X - captureRect.X,
                             inter.Y - captureRect.Y + (partTop - srcBox.Top), boxW, partBottom - partTop, slot.Rotation));
+                        NoteQueuedCopy(ctx);
                     }
                     continue;
                 }
 
                 ID3D11Texture2D staging = slot.EnsureStagingTexture();
                 ValidateBox(srcBox, staging.Description);
-                slot.Adapter.Context!.CopySubresourceRegion(staging, 0, (uint)srcBox.Left, (uint)srcBox.Top,
+                ctx.CopySubresourceRegion(staging, 0, (uint)srcBox.Left, (uint)srcBox.Top,
                     0, slot.LastFrameTexture, 0, srcBox);
 
-                jobs.Add(new ReadbackJob(slot.Adapter.Context!, staging, srcBox, inter.X - captureRect.X, inter.Y - captureRect.Y,
+                jobs.Add(new ReadbackJob(ctx, staging, srcBox, inter.X - captureRect.X, inter.Y - captureRect.Y,
                     inter.Width, inter.Height, slot.Rotation));
+                NoteQueuedCopy(ctx);
             }
 
-            // Slots are already verified disjoint inside captureRect; only pre-fill black when dead corners/gaps exist.
-            if (coveredPixels < (long)width * height)
-            {
-                MemoryMarshal.Cast<byte, uint>(buffer.AsSpan(0, byteCount)).Fill(0xFF000000u);
-            }
+            if (unFlushedOnLastCtx > 0) lastFlushedCtx?.Flush();
 
-            fixed (byte* dstPtr = buffer)
-            {
-                IntPtr dstBaseInt = (IntPtr)dstPtr;
-                ExecuteMappedReadbackJobs(jobs, dstBaseInt, stride, byteCount);
-            }
+            // Slots are already verified disjoint inside captureRect; fill only uncovered dead-corner rectangles inside the single worker pool.
+            List<Rectangle>? uncoveredRects = coveredPixels < (long)width * height
+                ? ComputeUncoveredRectangles(width, height, coveredRects)
+                : null;
+            ExecuteMappedReadbackJobs(jobs, uncoveredRects, dstBaseInt, stride, byteCount);
 
             bitmap.NotifyPixelsChanged();
             return bitmap;
@@ -2482,34 +2544,359 @@ public static unsafe partial class DxgiDesktopCapturer
         public readonly ModeRotation Rotation = rotation;
     }
 
-    /// <summary>
-    /// Maps, copies and unmaps one job at a time in queue order. Every GPU copy is already queued, and each job has
-    /// its own staging texture, so Map waits only for that job's own transfer: the CPU copy (rotate + alpha=255,
-    /// work-stealing bands) of job k runs while the GPU still moves job k+1.
-    /// </summary>
-    private static void ExecuteMappedReadbackJobs(List<ReadbackJob> jobs, IntPtr dstBaseInt, int dstStride, int dstLength)
+    private static List<Rectangle> ComputeUncoveredRectangles(int width, int height, List<Rectangle> covered)
     {
-        foreach (ReadbackJob job in jobs)
+        List<Rectangle> uncovered = new(4);
+        if (width <= 0 || height <= 0) return uncovered;
+        if (covered.Count == 0)
         {
-            // D3D11 immediate contexts are single-threaded: Map/Unmap stay on this thread, only the copy fans out.
-            if (job.Context.Map(job.Staging, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None, out MappedSubresource mapped).Failure)
+            uncovered.Add(new Rectangle(0, 0, width, height));
+            return uncovered;
+        }
+
+        List<int> xs = new(covered.Count * 2 + 2) { 0, width };
+        for (int i = 0; i < covered.Count; i++)
+        {
+            Rectangle r = covered[i];
+            int l = Math.Clamp(r.Left, 0, width);
+            int rt = Math.Clamp(r.Right, 0, width);
+            if (!xs.Contains(l)) xs.Add(l);
+            if (!xs.Contains(rt)) xs.Add(rt);
+        }
+        xs.Sort();
+
+        List<(int Top, int Bottom)> spans = new(covered.Count);
+        for (int xi = 0; xi < xs.Count - 1; xi++)
+        {
+            int x0 = xs[xi];
+            int x1 = xs[xi + 1];
+            if (x1 <= x0) continue;
+
+            spans.Clear();
+            for (int i = 0; i < covered.Count; i++)
+            {
+                Rectangle r = covered[i];
+                if (r.Left <= x0 && r.Right >= x1)
+                {
+                    int top = Math.Clamp(r.Top, 0, height);
+                    int bot = Math.Clamp(r.Bottom, 0, height);
+                    if (bot > top) spans.Add((top, bot));
+                }
+            }
+            spans.Sort(static (a, b) => a.Top.CompareTo(b.Top));
+
+            int y = 0;
+            for (int si = 0; si < spans.Count; si++)
+            {
+                (int top, int bot) = spans[si];
+                if (top > y)
+                {
+                    uncovered.Add(new Rectangle(x0, y, x1 - x0, top - y));
+                }
+                if (bot > y) y = bot;
+            }
+            if (height > y)
+            {
+                uncovered.Add(new Rectangle(x0, y, x1 - x0, height - y));
+            }
+        }
+        return uncovered;
+    }
+
+    private static void FillRectBandOpaqueBlack(IntPtr dstBaseInt, int dstStride, int x, int width, int y0, int y1)
+    {
+        byte* db = (byte*)dstBaseInt;
+        for (int y = y0; y < y1; y++)
+        {
+            uint* row = (uint*)(db + (long)y * dstStride) + x;
+            new Span<uint>(row, width).Fill(0xFF000000u);
+        }
+    }
+
+    // JobIndex >= 0: mapped GPU staging slice. JobIndex < 0: uncovered dead-corner fill slice (-1 - rectIndex), ready immediately!
+    private readonly struct ReadbackSlice(int jobIndex, int sliceIndex, int sliceCount)
+    {
+        public readonly int JobIndex = jobIndex;
+        public readonly int SliceIndex = sliceIndex;
+        public readonly int SliceCount = sliceCount;
+    }
+
+    /// <summary>
+    /// Maps staging textures in queue order on the single immediate-context calling thread while a single work-stealing
+    /// worker pool fills uncovered dead-corner rectangles and copies already-mapped strips concurrently. Never calls
+    /// Unmap until every active worker has exited.
+    /// </summary>
+    private static void ExecuteMappedReadbackJobs(List<ReadbackJob> jobs, List<Rectangle>? uncoveredRects, IntPtr dstBaseInt, int dstStride, int dstLength)
+    {
+        bool hasUncovered = uncoveredRects is { Count: > 0 };
+        if (jobs.Count == 0 && !hasUncovered) return;
+        if (jobs.Count == 1 && !hasUncovered)
+        {
+            ReadbackJob single = jobs[0];
+            if (single.Context.Map(single.Staging, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None, out MappedSubresource mapped).Failure)
             {
                 throw new InvalidOperationException("Failed to map D3D11 staging texture for readback.");
             }
 
             try
             {
-                ValidateMapping(job, mapped, dstBaseInt, dstStride, dstLength);
+                ValidateMapping(single, mapped, dstBaseInt, dstStride, dstLength);
                 CopyRotatedSubrect(
                     (byte*)mapped.DataPointer, (int)mapped.RowPitch,
-                    job.SrcBox.Left, job.SrcBox.Top, job.SrcBox.Right - job.SrcBox.Left, job.SrcBox.Bottom - job.SrcBox.Top,
-                    (byte*)dstBaseInt, dstStride, job.DstX, job.DstY, job.Rotation, parallel: true);
+                    single.SrcBox.Left, single.SrcBox.Top, single.SrcBox.Right - single.SrcBox.Left, single.SrcBox.Bottom - single.SrcBox.Top,
+                    (byte*)dstBaseInt, dstStride, single.DstX, single.DstY, single.Rotation, parallel: true);
             }
             finally
             {
-                job.Context.Unmap(job.Staging, 0);
+                single.Context.Unmap(single.Staging, 0);
+            }
+            return;
+        }
+
+        int jobCount = jobs.Count;
+        List<ReadbackSlice> sliceList = new(jobCount * 8 + 8);
+        // Enqueue ready-immediately dead-corner fill slices at the front so workers can fill dead corners with zero wait
+        // even while strip 0..N-1 are being mapped on the immediate-context thread!
+        if (hasUncovered)
+        {
+            for (int r = 0; r < uncoveredRects!.Count; r++)
+            {
+                Rectangle rect = uncoveredRects[r];
+                if (rect.Width <= 0 || rect.Height <= 0) continue;
+                int bands = (long)rect.Width * rect.Height >= 200_000
+                    ? Math.Min(Environment.ProcessorCount, Math.Max(1, rect.Height / 64))
+                    : 1;
+                for (int b = 0; b < bands; b++)
+                {
+                    sliceList.Add(new ReadbackSlice(-1 - r, b, bands));
+                }
             }
         }
+
+        for (int j = 0; j < jobCount; j++)
+        {
+            ReadbackJob job = jobs[j];
+            int srcW = job.SrcBox.Right - job.SrcBox.Left;
+            int srcH = job.SrcBox.Bottom - job.SrcBox.Top;
+            bool useParallel = (long)srcW * srcH >= 200_000;
+            int slices = !useParallel ? 1
+                : (job.Rotation is ModeRotation.Rotate90 or ModeRotation.Rotate270)
+                    ? Math.Max(1, (srcH + 31) / 32)
+                    : Math.Min(Environment.ProcessorCount, Math.Max(1, srcH / 48));
+            for (int s = 0; s < slices; s++)
+            {
+                sliceList.Add(new ReadbackSlice(j, s, slices));
+            }
+        }
+
+        ReadbackSlice[] allSlices = sliceList.ToArray();
+        int totalSlices = allSlices.Length;
+        if (totalSlices == 0) return;
+        IntPtr[] dataPtrs = new IntPtr[jobCount];
+        int[] rowPitches = new int[jobCount];
+        bool[] isMapped = new bool[jobCount];
+
+        int mappedCount = 0;
+        int mappingFinished = jobCount == 0 ? 1 : 0;
+        int nextSlice = -1;
+        int activeWorkers = 0;
+        Exception? failure = null;
+        object gate = new();
+
+        void ProcessOneSlice(ReadbackSlice slice)
+        {
+            if (slice.JobIndex < 0)
+            {
+                Rectangle rect = uncoveredRects![-1 - slice.JobIndex];
+                int y0 = rect.Top + (int)((long)rect.Height * slice.SliceIndex / slice.SliceCount);
+                int y1 = rect.Top + (int)((long)rect.Height * (slice.SliceIndex + 1) / slice.SliceCount);
+                FillRectBandOpaqueBlack(dstBaseInt, dstStride, rect.X, rect.Width, y0, y1);
+                return;
+            }
+
+            ReadbackJob job = jobs[slice.JobIndex];
+            byte* srcPtr = (byte*)dataPtrs[slice.JobIndex];
+            int pitch = rowPitches[slice.JobIndex];
+            int srcX0 = job.SrcBox.Left;
+            int srcY0 = job.SrcBox.Top;
+            int srcW = job.SrcBox.Right - srcX0;
+            int srcH = job.SrcBox.Bottom - srcY0;
+
+            if (job.Rotation is ModeRotation.Identity or ModeRotation.Unspecified)
+            {
+                int y0 = (int)((long)srcH * slice.SliceIndex / slice.SliceCount);
+                int y1 = (int)((long)srcH * (slice.SliceIndex + 1) / slice.SliceCount);
+                CopyRotatedSubrect(srcPtr, pitch, srcX0, srcY0 + y0, srcW, y1 - y0,
+                    (byte*)dstBaseInt, dstStride, job.DstX, job.DstY + y0, job.Rotation, parallel: false);
+            }
+            else if (job.Rotation == ModeRotation.Rotate180)
+            {
+                int y0 = (int)((long)srcH * slice.SliceIndex / slice.SliceCount);
+                int y1 = (int)((long)srcH * (slice.SliceIndex + 1) / slice.SliceCount);
+                CopyRotatedSubrect(srcPtr, pitch, srcX0, srcY0 + y0, srcW, y1 - y0,
+                    (byte*)dstBaseInt, dstStride, job.DstX, job.DstY + (srcH - y1), job.Rotation, parallel: false);
+            }
+            else if (slice.SliceCount == 1)
+            {
+                CopyRotatedSubrect(srcPtr, pitch, srcX0, srcY0, srcW, srcH,
+                    (byte*)dstBaseInt, dstStride, job.DstX, job.DstY, job.Rotation, parallel: false);
+            }
+            else
+            {
+                int y0 = slice.SliceIndex * 32;
+                int y1 = Math.Min(srcH, y0 + 32);
+                int bandH = y1 - y0;
+                if (bandH <= 0) return;
+                int dstOffX = job.Rotation == ModeRotation.Rotate90 ? (srcH - y1) : y0;
+                CopyRotatedSubrect(srcPtr, pitch, srcX0, srcY0 + y0, srcW, bandH,
+                    (byte*)dstBaseInt, dstStride, job.DstX + dstOffX, job.DstY, job.Rotation, parallel: false);
+            }
+        }
+
+        void DrainSlices()
+        {
+            try
+            {
+                int idx;
+                while ((idx = Interlocked.Increment(ref nextSlice)) < totalSlices)
+                {
+                    if (Volatile.Read(ref failure) != null) continue;
+                    ReadbackSlice slice = allSlices[idx];
+                    if (slice.JobIndex >= 0 && Volatile.Read(ref mappedCount) <= slice.JobIndex)
+                    {
+                        lock (gate)
+                        {
+                            while (Volatile.Read(ref mappedCount) <= slice.JobIndex &&
+                                   Volatile.Read(ref mappingFinished) == 0 &&
+                                   Volatile.Read(ref failure) == null)
+                            {
+                                Monitor.Wait(gate);
+                            }
+                        }
+                        if (Volatile.Read(ref mappedCount) <= slice.JobIndex || Volatile.Read(ref failure) != null)
+                        {
+                            continue;
+                        }
+                    }
+
+                    try
+                    {
+                        ProcessOneSlice(slice);
+                    }
+                    catch (Exception ex)
+                    {
+                        Interlocked.CompareExchange(ref failure, ex, null);
+                        lock (gate) Monitor.PulseAll(gate);
+                    }
+                }
+            }
+            finally
+            {
+                if (Interlocked.Decrement(ref activeWorkers) == 0)
+                {
+                    lock (gate) Monitor.PulseAll(gate);
+                }
+            }
+        }
+
+        try
+        {
+            // Spawn workers BEFORE Context.Map(j0) when dead-corner fill slices exist so workers fill uncovered regions
+            // completely in parallel with any PCIe Map synchronization on strip 0!
+            bool spawnedEarly = false;
+            int helperCount = Math.Min(totalSlices, Environment.ProcessorCount) - 1;
+            Action workerAction = DrainSlices;
+
+            void SpawnHelpers()
+            {
+                if (spawnedEarly) return;
+                spawnedEarly = true;
+                for (int w = 0; w < helperCount; w++)
+                {
+                    Interlocked.Increment(ref activeWorkers);
+                    if (!ThreadPool.UnsafeQueueUserWorkItem(static state => state(), workerAction, preferLocal: false))
+                    {
+                        Interlocked.Decrement(ref activeWorkers);
+                        break;
+                    }
+                }
+            }
+
+            if (hasUncovered)
+            {
+                SpawnHelpers();
+            }
+
+            for (int j = 0; j < jobCount; j++)
+            {
+                ReadbackJob job = jobs[j];
+                if (job.Context.Map(job.Staging, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None, out MappedSubresource mj).Failure)
+                {
+                    throw new InvalidOperationException("Failed to map D3D11 staging texture for readback.");
+                }
+                isMapped[j] = true;
+                ValidateMapping(job, mj, dstBaseInt, dstStride, dstLength);
+                dataPtrs[j] = mj.DataPointer;
+                rowPitches[j] = (int)mj.RowPitch;
+                if (j == 0 && !spawnedEarly)
+                {
+                    Volatile.Write(ref mappedCount, 1);
+                    SpawnHelpers();
+                }
+                else
+                {
+                    lock (gate)
+                    {
+                        Volatile.Write(ref mappedCount, j + 1);
+                        Monitor.PulseAll(gate);
+                    }
+                }
+            }
+
+            if (!spawnedEarly)
+            {
+                SpawnHelpers();
+            }
+
+            lock (gate)
+            {
+                Volatile.Write(ref mappingFinished, 1);
+                Monitor.PulseAll(gate);
+            }
+
+            Interlocked.Increment(ref activeWorkers);
+            DrainSlices();
+        }
+        catch (Exception ex)
+        {
+            Interlocked.CompareExchange(ref failure, ex, null);
+            lock (gate)
+            {
+                Volatile.Write(ref mappingFinished, 1);
+                Monitor.PulseAll(gate);
+            }
+        }
+        finally
+        {
+            // Wait for every active worker to exit BEFORE unmapping any D3D11 staging texture.
+            lock (gate)
+            {
+                while (Volatile.Read(ref activeWorkers) != 0)
+                {
+                    Monitor.Wait(gate);
+                }
+            }
+
+            for (int j = 0; j < jobCount; j++)
+            {
+                if (isMapped[j])
+                {
+                    jobs[j].Context.Unmap(jobs[j].Staging, 0);
+                }
+            }
+        }
+
+        if (failure != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
     }
 
     private static void ValidateMapping(ReadbackJob job, MappedSubresource mapped, IntPtr destination, int stride, int length)
@@ -2617,19 +3004,31 @@ public static unsafe partial class DxgiDesktopCapturer
                         uint* s = (uint*)(sb + (long)(srcY0 + y) * srcPitch) + srcX0;
                         uint* d = (uint*)(db + (long)(dstY0 + y) * dstStride) + dstX0;
                         int x = 0;
+                        // Peel 0..7 pixels until source is 32-byte aligned so VMOVNTDQA engages Intel's USWC streaming load buffers.
+                        while (x < srcW && (((nuint)(s + x)) & 31) != 0)
+                        {
+                            d[x] = s[x] | 0xFF000000u;
+                            x++;
+                        }
                         for (; x <= srcW - 32; x += 32)
                         {
-                            Avx.Store(d + x, Avx2.Or(Avx.LoadVector256(s + x), alpha256));
-                            Avx.Store(d + x + 8, Avx2.Or(Avx.LoadVector256(s + x + 8), alpha256));
-                            Avx.Store(d + x + 16, Avx2.Or(Avx.LoadVector256(s + x + 16), alpha256));
-                            Avx.Store(d + x + 24, Avx2.Or(Avx.LoadVector256(s + x + 24), alpha256));
+                            Vector256<uint> v0 = Avx2.LoadAlignedVector256NonTemporal((byte*)(s + x)).AsUInt32();
+                            Vector256<uint> v1 = Avx2.LoadAlignedVector256NonTemporal((byte*)(s + x + 8)).AsUInt32();
+                            Vector256<uint> v2 = Avx2.LoadAlignedVector256NonTemporal((byte*)(s + x + 16)).AsUInt32();
+                            Vector256<uint> v3 = Avx2.LoadAlignedVector256NonTemporal((byte*)(s + x + 24)).AsUInt32();
+                            Avx.Store(d + x, Avx2.Or(v0, alpha256));
+                            Avx.Store(d + x + 8, Avx2.Or(v1, alpha256));
+                            Avx.Store(d + x + 16, Avx2.Or(v2, alpha256));
+                            Avx.Store(d + x + 24, Avx2.Or(v3, alpha256));
                         }
                         for (; x <= srcW - 8; x += 8)
                         {
-                            Avx.Store(d + x, Avx2.Or(Avx.LoadVector256(s + x), alpha256));
+                            Vector256<uint> v = Avx2.LoadAlignedVector256NonTemporal((byte*)(s + x)).AsUInt32();
+                            Avx.Store(d + x, Avx2.Or(v, alpha256));
                         }
                         for (; x < srcW; x++) d[x] = s[x] | 0xFF000000u;
                     }
+                    Sse2.MemoryFence();
                     return;
                 }
 
@@ -2728,13 +3127,88 @@ public static unsafe partial class DxgiDesktopCapturer
         }
     }
 
-    private static SKBitmap RentPooledBitmap(int width, int height, out byte[] buffer)
+    private static SKBitmap RentPooledBitmap(int width, int height, out IntPtr pixelPtr)
     {
         int stride = checked(width * 4);
         int byteCount = checked(stride * height);
         int epoch;
-        long maxReuseBytes = byteCount + (byteCount >> 2); // best-fit reuse within 1.25x avoids POH churn across varying crops
+        long maxReuseBytes = byteCount + (byteCount >> 2); // best-fit reuse within 1.25x avoids churn across varying crops
 
+        if (byteCount >= NativePoolMinBytes)
+        {
+            IntPtr nativePtr = IntPtr.Zero;
+            int allocBytes = byteCount;
+            lock (PoolLock)
+            {
+                epoch = _poolEpoch;
+                if (_nativeBufferPools.TryGetValue(byteCount, out Stack<IntPtr>? exactNative) && exactNative.Count > 0)
+                {
+                    nativePtr = exactNative.Pop();
+                    allocBytes = byteCount;
+                    _totalPooledBytes -= byteCount;
+                    if (exactNative.Count == 0) _nativeBufferPools.Remove(byteCount);
+                }
+                else
+                {
+                    int bestKey = -1;
+                    foreach (KeyValuePair<int, Stack<IntPtr>> kv in _nativeBufferPools)
+                    {
+                        if (kv.Value.Count > 0 && kv.Key >= byteCount && kv.Key <= maxReuseBytes &&
+                            (bestKey < 0 || kv.Key < bestKey))
+                        {
+                            bestKey = kv.Key;
+                        }
+                    }
+
+                    if (bestKey >= 0)
+                    {
+                        Stack<IntPtr> stack = _nativeBufferPools[bestKey];
+                        nativePtr = stack.Pop();
+                        allocBytes = bestKey;
+                        _totalPooledBytes -= bestKey;
+                        if (stack.Count == 0) _nativeBufferPools.Remove(bestKey);
+                    }
+                }
+            }
+
+            if (nativePtr == IntPtr.Zero)
+            {
+                nativePtr = (IntPtr)NativeMemory.AlignedAlloc((nuint)byteCount, 64);
+                allocBytes = byteCount;
+            }
+
+            pixelPtr = nativePtr;
+            SKBitmap nativeBitmap = new();
+            IntPtr capturedPtr = nativePtr;
+            int capturedLen = allocBytes;
+            int nativeReleased = 0;
+
+            void ReleaseNativeOnce()
+            {
+                if (Interlocked.Exchange(ref nativeReleased, 1) == 0)
+                {
+                    ReturnPooledNativeBuffer(capturedPtr, capturedLen, epoch);
+                }
+            }
+
+            try
+            {
+                if (!nativeBitmap.InstallPixels(new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Opaque),
+                    pixelPtr, stride, (_, _) => ReleaseNativeOnce()))
+                {
+                    throw new InvalidOperationException("Unable to install pooled native pixel buffer into SKBitmap.");
+                }
+                return nativeBitmap;
+            }
+            catch
+            {
+                ReleaseNativeOnce();
+                nativeBitmap.Dispose();
+                throw;
+            }
+        }
+
+        byte[] buffer;
         lock (PoolLock)
         {
             epoch = _poolEpoch;
@@ -2771,7 +3245,6 @@ public static unsafe partial class DxgiDesktopCapturer
         }
 
         SKBitmap bitmap = new();
-        IntPtr pixelPtr;
         fixed (byte* data = buffer) pixelPtr = (IntPtr)data;
         byte[] capturedBuffer = buffer;
         int released = 0;
@@ -2786,7 +3259,7 @@ public static unsafe partial class DxgiDesktopCapturer
 
         try
         {
-            if (!bitmap.InstallPixels(new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Unpremul),
+            if (!bitmap.InstallPixels(new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Opaque),
                 pixelPtr, stride, (_, _) => ReleaseOnce()))
             {
                 throw new InvalidOperationException("Unable to install pooled pixel buffer into SKBitmap.");
@@ -2801,15 +3274,52 @@ public static unsafe partial class DxgiDesktopCapturer
         }
     }
 
+    private static int CountTotalPooledBuffersLocked()
+    {
+        int totalBuffers = 0;
+        foreach (Stack<byte[]> s in _bufferPools.Values) totalBuffers += s.Count;
+        foreach (Stack<IntPtr> s in _nativeBufferPools.Values) totalBuffers += s.Count;
+        return totalBuffers;
+    }
+
+    private static void ReturnPooledNativeBuffer(IntPtr ptr, int allocBytes, int epoch)
+    {
+        if (ptr == IntPtr.Zero) return;
+        bool returned = false;
+        lock (PoolLock)
+        {
+            if (epoch == _poolEpoch &&
+                allocBytes <= MaxTotalPooledBytes &&
+                CountTotalPooledBuffersLocked() < MaxPooledBuffers &&
+                _totalPooledBytes + allocBytes <= MaxTotalPooledBytes)
+            {
+                if (!_nativeBufferPools.TryGetValue(allocBytes, out Stack<IntPtr>? stack))
+                {
+                    stack = new Stack<IntPtr>(MaxBuffersPerSize);
+                    _nativeBufferPools[allocBytes] = stack;
+                }
+                if (stack.Count < MaxBuffersPerSize)
+                {
+                    stack.Push(ptr);
+                    _totalPooledBytes += allocBytes;
+                    returned = true;
+                }
+            }
+        }
+
+        if (!returned)
+        {
+            NativeMemory.AlignedFree((void*)ptr);
+        }
+    }
+
     private static void ReturnPooledBuffer(byte[] buffer, int epoch)
     {
         lock (PoolLock)
         {
             if (epoch != _poolEpoch) return;
             if (buffer.Length > MaxTotalPooledBytes) return;
-            int totalBuffers = 0;
-            foreach (Stack<byte[]> s in _bufferPools.Values) totalBuffers += s.Count;
-            if (totalBuffers >= MaxPooledBuffers || _totalPooledBytes + buffer.Length > MaxTotalPooledBytes)
+            if (CountTotalPooledBuffersLocked() >= MaxPooledBuffers || _totalPooledBytes + buffer.Length > MaxTotalPooledBytes)
             {
                 return;
             }
@@ -2828,11 +3338,28 @@ public static unsafe partial class DxgiDesktopCapturer
 
     private static void ClearBufferPools()
     {
+        List<IntPtr>? toFree = null;
         lock (PoolLock)
         {
             _poolEpoch++;
             _bufferPools.Clear();
+            foreach (Stack<IntPtr> stack in _nativeBufferPools.Values)
+            {
+                while (stack.Count > 0)
+                {
+                    (toFree ??= new List<IntPtr>(4)).Add(stack.Pop());
+                }
+            }
+            _nativeBufferPools.Clear();
             _totalPooledBytes = 0;
+        }
+
+        if (toFree != null)
+        {
+            for (int i = 0; i < toFree.Count; i++)
+            {
+                NativeMemory.AlignedFree((void*)toFree[i]);
+            }
         }
     }
 
@@ -3113,6 +3640,13 @@ public static unsafe partial class DxgiDesktopCapturer
                 CPUAccessFlags = CpuAccessFlags.Read,
                 MiscFlags = ResourceOptionFlags.None
             });
+        }
+
+        public bool HasSubrectStagingAtLeast(int slotIndex, int width, int height)
+        {
+            if ((uint)slotIndex >= (uint)_subrectStagings.Count) return false;
+            (ID3D11Texture2D? existing, int existingW, int existingH) = _subrectStagings[slotIndex];
+            return existing != null && existingW >= width && existingH >= height;
         }
 
         public ID3D11Texture2D EnsureSubrectStagingTexture(int slotIndex, int width, int height)
@@ -3541,6 +4075,70 @@ public sealed class DxgiGpuDesktopSnapshot : IDisposable
     {
         if (IsDisposed) return null;
         return DxgiDesktopCapturer.TryCreateReplacementPreviewResources(_tiles);
+    }
+
+    /// <summary>
+    /// Asynchronously pre-allocates a reusable 1080p subrect staging texture on each contributing adapter
+    /// while the user aims in the overlay, taking D3D11 CreateTexture2D off the mouse-release critical path.
+    /// </summary>
+    internal void PrewarmSubrectStagingAsync()
+    {
+        if (IsDisposed) return;
+        if (Monitor.TryEnter(DxgiDesktopCapturer.SyncLock))
+        {
+            bool allWarm = true;
+            try
+            {
+                for (int i = 0; i < _tiles.Count; i++)
+                {
+                    DxgiGpuOutputTile tile = _tiles[i];
+                    if (tile.IsDisposed || tile.Adapter.IsReleased || tile.Adapter.Device == null) continue;
+                    int w = Math.Min(1920, tile.TexWidth);
+                    int h = Math.Min(1080, tile.TexHeight);
+                    if (w > 0 && h > 0 && !tile.Adapter.HasSubrectStagingAtLeast(0, w, h))
+                    {
+                        allWarm = false;
+                        break;
+                    }
+                }
+            }
+            finally
+            {
+                Monitor.Exit(DxgiDesktopCapturer.SyncLock);
+            }
+
+            if (allWarm) return;
+        }
+
+        ThreadPool.UnsafeQueueUserWorkItem(static self =>
+        {
+            if (self.IsDisposed) return;
+            if (!Monitor.TryEnter(DxgiDesktopCapturer.SyncLock)) return;
+            try
+            {
+                if (self.IsDisposed || DxgiDesktopCapturer.LiveSnapshotCount <= 0) return;
+                for (int i = 0; i < self._tiles.Count; i++)
+                {
+                    DxgiGpuOutputTile tile = self._tiles[i];
+                    if (tile.IsDisposed || tile.Adapter.IsReleased || tile.Adapter.Device == null) continue;
+                    if (tile.Adapter.Device.DeviceRemovedReason.Failure) continue;
+                    int w = Math.Min(1920, tile.TexWidth);
+                    int h = Math.Min(1080, tile.TexHeight);
+                    if (w > 0 && h > 0)
+                    {
+                        tile.Adapter.EnsureSubrectStagingTexture(0, w, h);
+                    }
+                }
+            }
+            catch
+            {
+                // Best-effort prewarm; ReadbackSubrect falls back to synchronous creation if needed.
+            }
+            finally
+            {
+                Monitor.Exit(DxgiDesktopCapturer.SyncLock);
+            }
+        }, this, preferLocal: false);
     }
 
     public void Dispose()

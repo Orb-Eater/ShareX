@@ -68,10 +68,35 @@ public static partial class SkiaImageHelpers
 
     public static Color ToDrawingColor(this SKColor color) => Color.FromArgb(color.Alpha, color.Red, color.Green, color.Blue);
 
-    public static SKBitmap CropBitmap(SKBitmap source, Rectangle rectangle)
+    public static unsafe SKBitmap CropBitmap(SKBitmap source, Rectangle rectangle)
     {
         if (source == null || rectangle.Width <= 0 || rectangle.Height <= 0 ||
             !new Rectangle(0, 0, source.Width, source.Height).Contains(rectangle)) return null;
+
+        if (source.ColorSpace == null &&
+            TryGetDirectPixels(source, out byte* srcBase, out int srcStride, out _))
+        {
+            SKBitmap fast = new(new SKImageInfo(rectangle.Width, rectangle.Height, source.ColorType, source.AlphaType));
+            IntPtr dstAddr = fast.GetPixels();
+            if (dstAddr != IntPtr.Zero)
+            {
+                byte* dstBase = (byte*)dstAddr;
+                int dstStride = fast.RowBytes;
+                long copyRowBytes = (long)rectangle.Width * 4;
+                long srcXOffset = (long)rectangle.X * 4;
+                for (int y = 0; y < rectangle.Height; y++)
+                {
+                    byte* sRow = srcBase + ((long)(rectangle.Y + y) * srcStride) + srcXOffset;
+                    byte* dRow = dstBase + ((long)y * dstStride);
+                    Buffer.MemoryCopy(sRow, dRow, dstStride, copyRowBytes);
+                }
+                GC.KeepAlive(source);
+                fast.NotifyPixelsChanged();
+                return fast;
+            }
+            fast.Dispose();
+        }
+
         SKBitmap result = CreateBitmap(rectangle.Width, rectangle.Height);
         using SKCanvas canvas = new(result);
         canvas.DrawBitmap(source, -rectangle.X, -rectangle.Y);
@@ -330,7 +355,7 @@ public static partial class SkiaImageHelpers
     }
 
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-    internal static unsafe IntPtr TryCreateOpaqueDibHGlobal(SKBitmap bitmap, bool knownOpaque, out int byteCount)
+    internal static unsafe IntPtr TryCreateOpaqueDibHGlobal(SKBitmap bitmap, bool knownOpaque, out int byteCount, int maxWorkersCap = 8)
     {
         byteCount = 0;
         if (bitmap == null || !TryGetDirectPixels(bitmap, out byte* direct, out int rowBytes, out _) ||
@@ -345,8 +370,7 @@ public static partial class SkiaImageHelpers
         int pixelSize = checked(stride * height);
         int totalSize = checked(headerSize + pixelSize);
 
-        const uint GMEM_MOVEABLE = 0x0002;
-        IntPtr handle = NativeMethods.GlobalAlloc(GMEM_MOVEABLE, (UIntPtr)totalSize);
+        IntPtr handle = WindowsClipboard.TakeOrAllocDibHGlobal(totalSize);
         if (handle == IntPtr.Zero) return IntPtr.Zero;
 
         try
@@ -361,7 +385,7 @@ public static partial class SkiaImageHelpers
             try
             {
                 WriteOpaqueDibPixels(direct, rowBytes, width, height, bitmap.ColorType == SKColorType.Bgra8888,
-                    (byte*)dstPtr, headerSize, stride, pixelSize);
+                    (byte*)dstPtr, headerSize, stride, pixelSize, maxWorkersCap);
             }
             finally
             {
@@ -381,7 +405,7 @@ public static partial class SkiaImageHelpers
 
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     private static unsafe void WriteOpaqueDibPixels(byte* direct, int rowBytes, int width, int height, bool bgra,
-        byte* output, int headerSize, int stride, int pixelSize)
+        byte* output, int headerSize, int stride, int pixelSize, int maxWorkersCap = 8)
     {
         Span<byte> header = new(output, headerSize);
         header.Clear();
@@ -395,7 +419,8 @@ public static partial class SkiaImageHelpers
         BitConverter.TryWriteBytes(header.Slice(28), 3780);
 
         int padBytes = stride - width * 3;
-        int bands = (long)width * height >= 200_000 ? Math.Min(Environment.ProcessorCount, Math.Max(1, height / 32)) : 1;
+        int maxDibWorkers = Math.Min(Math.Max(1, maxWorkersCap), Environment.ProcessorCount);
+        int bands = (long)width * height >= 200_000 ? Math.Min(maxDibWorkers, Math.Max(1, height / 64)) : 1;
         IntPtr srcBasePtr = (IntPtr)direct;
         IntPtr dstBasePtr = (IntPtr)(output + headerSize);
 
@@ -1068,14 +1093,57 @@ public static partial class SkiaImageHelpers
         return filter >= 0;
     }
 
-    // zlib-ng's level 1 favors speed. Level 2 gives sizes closer to Skia's level 1.
-    private static int ToFastPngLevel(int level) => level <= 0 ? 0 : Math.Min(9, level + 1);
+    // Honor the user's configured zlib compression level directly (level 1 uses .NET 11 zlib-ng SIMD deflate_quick).
+    private static int ToFastPngLevel(int level) => Math.Clamp(level, 0, 9);
 
     [field: ThreadStatic]
     internal static long PngFastDispatchCount { get; private set; }
 
     [field: ThreadStatic]
     internal static long PngSkiaDispatchCount { get; private set; }
+
+    /// <summary>
+    /// Zero-LOH direct file + optional clipboard HGLOBAL PNG save for opaque 8-bit captures.
+    /// Returns false without touching disk if the bitmap requires Skia fallback or transparency handling.
+    /// </summary>
+    public static unsafe bool TrySaveOpaquePngDirect(SKBitmap bitmap, string filePath, PNGBitDepth depth,
+        SKPngEncoderOptions options, bool allocClipboardHGlobal, bool allocDibHGlobal,
+        out IntPtr pngHGlobal, out int pngByteCount, out IntPtr dibHGlobal, out int dibByteCount)
+    {
+        pngHGlobal = IntPtr.Zero;
+        pngByteCount = 0;
+        dibHGlobal = IntPtr.Zero;
+        dibByteCount = 0;
+        if (bitmap == null || string.IsNullOrEmpty(filePath)) return false;
+        bool withinBounds = bitmap.Width <= FastPngWriter.MaxSide && bitmap.Height <= FastPngWriter.MaxSide;
+        if (!withinBounds || depth is not (PNGBitDepth.Default or PNGBitDepth.Automatic or PNGBitDepth.Bit24) ||
+            bitmap.ColorSpace != null || !TryGetFastFilter(options.FilterFlags, out FastPngFilter filter) ||
+            !TryGetDirectPixels(bitmap, out byte* direct, out int rowBytes, out long byteCount))
+        {
+            return false;
+        }
+
+        if (IsImageTransparent(bitmap))
+        {
+            return false;
+        }
+
+        PngFastDispatchCount++;
+        try
+        {
+            return FastPngWriter.WriteOpaqueDirectToFile(
+                filePath, direct, byteCount, rowBytes, bitmap.Width, bitmap.Height,
+                bitmap.ColorType == SKColorType.Bgra8888, filter, ToFastPngLevel(options.ZLibLevel),
+                alphaChannel: depth == PNGBitDepth.Default && bitmap.AlphaType != SKAlphaType.Opaque,
+                allocClipboardHGlobal: allocClipboardHGlobal,
+                allocDibHGlobal: allocDibHGlobal,
+                out pngHGlobal, out pngByteCount, out dibHGlobal, out dibByteCount);
+        }
+        finally
+        {
+            GC.KeepAlive(bitmap);
+        }
+    }
 
     // Returns false when the encoded PNG exceeds the limit, so callers can discard it without encoding the remaining rows.
     public static bool SavePNG(SKBitmap bitmap, Stream stream, PNGBitDepth depth, long sizeLimit)

@@ -206,13 +206,23 @@ namespace ShareX
         protected TaskMetadata CreateMetadata(IntPtr handle, Rectangle insideRect, string ignoreProcess)
         {
             TaskMetadata metadata = new TaskMetadata();
+            if (handle == IntPtr.Zero)
+            {
+                return metadata;
+            }
 
             WindowInfo windowInfo = new WindowInfo(handle);
 
-            if ((ignoreProcess == null || !windowInfo.ProcessName.Equals(ignoreProcess, StringComparison.OrdinalIgnoreCase)) &&
-                (insideRect.IsEmpty || windowInfo.Rectangle.Contains(insideRect)))
+            // Check geometry containment first so multi-monitor fullscreen captures skip OpenProcess/QueryFullProcessImageName
+            // whenever the foreground window does not span insideRect, and query ProcessName at most once when it does.
+            if (insideRect.IsEmpty || windowInfo.Rectangle.Contains(insideRect))
             {
-                metadata.UpdateInfo(windowInfo);
+                string processName = windowInfo.ProcessName;
+                if (ignoreProcess == null || !string.Equals(processName, ignoreProcess, StringComparison.OrdinalIgnoreCase))
+                {
+                    metadata.ProcessName = processName;
+                    metadata.WindowTitle = windowInfo.Text;
+                }
             }
 
             return metadata;
