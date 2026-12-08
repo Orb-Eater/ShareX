@@ -1134,15 +1134,43 @@ public static partial class SkiaImageHelpers
 
     /// <summary>
     /// Zero-LOH direct file + optional clipboard HGLOBAL PNG save for local opaque 8-bit captures.
-    /// At ZLibLevel == 1 (ShareX's fastest PNG level), uses native zlib-ng level 1 (deflate_quick) + Up/Sub adaptive
-    /// filtering to keep full-desktop lossless local saves under 10 ms while <see cref="SavePNG(SKBitmap, Stream, PNGBitDepth, long, SKPngEncoderOptions)"/>
-    /// retains <see cref="ToFastPngLevel"/> (level 2+) and 5-filter Adaptive for uploads and stream exports.
+    /// Uses the same <see cref="ToFastPngLevel"/> mapping and full 5-filter Adaptive scoring as
+    /// <see cref="SavePNG(SKBitmap, Stream, PNGBitDepth, long, SKPngEncoderOptions)"/> so local captures
+    /// keep full lossless compression quality (zero file-size regression) at sub-10 ms speed.
     /// Returns false without touching disk if the bitmap requires Skia fallback or transparency handling.
     /// </summary>
+    public static FastPngWriter.ProgressiveSession TryCreateProgressiveOpaquePngSession(
+        PNGBitDepth depth, SKPngEncoderOptions options, bool allocDibHGlobal, bool allowContinueAfterReadback = false)
+    {
+        if (depth is not (PNGBitDepth.Default or PNGBitDepth.Automatic or PNGBitDepth.Bit24) ||
+            !TryGetFastFilter(options.FilterFlags, out FastPngFilter filter))
+        {
+            return null;
+        }
+
+        int fastLevel = ToFastPngLevel(options.ZLibLevel);
+        if (!FastPngWriter.CanUseFastDeflate(fastLevel))
+        {
+            return null;
+        }
+
+        return new FastPngWriter.ProgressiveSession(filter, fastLevel, alphaChannel: false,
+            allocDibHGlobal: allocDibHGlobal, allowContinueAfterReadback: allowContinueAfterReadback);
+    }
+
     public static unsafe bool TrySaveOpaquePngDirect(SKBitmap bitmap, string filePath, PNGBitDepth depth,
         SKPngEncoderOptions options, bool allocClipboardHGlobal, bool allocDibHGlobal,
         out IntPtr pngHGlobal, out int pngByteCount, out IntPtr dibHGlobal, out int dibByteCount,
         bool knownOpaque = false)
+    {
+        return TrySaveOpaquePngDirectProgressive(bitmap, filePath, depth, options, allocClipboardHGlobal, allocDibHGlobal,
+            out pngHGlobal, out pngByteCount, out dibHGlobal, out dibByteCount, knownOpaque, progressiveSession: null);
+    }
+
+    public static unsafe bool TrySaveOpaquePngDirectProgressive(SKBitmap bitmap, string filePath, PNGBitDepth depth,
+        SKPngEncoderOptions options, bool allocClipboardHGlobal, bool allocDibHGlobal,
+        out IntPtr pngHGlobal, out int pngByteCount, out IntPtr dibHGlobal, out int dibByteCount,
+        bool knownOpaque, FastPngWriter.ProgressiveSession progressiveSession)
     {
         pngHGlobal = IntPtr.Zero;
         pngByteCount = 0;
@@ -1162,17 +1190,18 @@ public static partial class SkiaImageHelpers
             return false;
         }
 
-        int localFastLevel = options.ZLibLevel <= 1 ? Math.Max(0, options.ZLibLevel) : ToFastPngLevel(options.ZLibLevel);
+        int fastLevel = ToFastPngLevel(options.ZLibLevel);
         PngFastDispatchCount++;
         try
         {
-            return FastPngWriter.WriteOpaqueDirectToFile(
+            return FastPngWriter.WriteOpaqueDirectToFileProgressive(
                 filePath, direct, byteCount, rowBytes, bitmap.Width, bitmap.Height,
-                bitmap.ColorType == SKColorType.Bgra8888, filter, localFastLevel,
+                bitmap.ColorType == SKColorType.Bgra8888, filter, fastLevel,
                 alphaChannel: false,
                 allocClipboardHGlobal: allocClipboardHGlobal,
                 allocDibHGlobal: allocDibHGlobal,
-                out pngHGlobal, out pngByteCount, out dibHGlobal, out dibByteCount);
+                out pngHGlobal, out pngByteCount, out dibHGlobal, out dibByteCount,
+                preEncoded: progressiveSession);
         }
         finally
         {
