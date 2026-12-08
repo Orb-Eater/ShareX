@@ -52,6 +52,11 @@ internal static class WindowsClipboard
 
     // 1-slot pre-faulted GMEM_MOVEABLE DIB buffer cache to eliminate serial Windows kernel demand-zero
     // page faults on multi-monitor clipboard writes. Released automatically on idle alongside FastPngWriter.
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsWindow(IntPtr hWnd);
+
+    private static readonly object commitSync = new();
     private static readonly object dibCacheLock = new();
     private static IntPtr cachedDibHandle;
     private static int cachedDibByteLength;
@@ -71,9 +76,23 @@ internal static class WindowsClipboard
     {
         if (dibHandle != IntPtr.Zero && dibHandle == lastTakenDibHandle)
         {
-            return lastTakenDibEpoch;
+            int epoch = lastTakenDibEpoch;
+            lastTakenDibHandle = IntPtr.Zero;
+            lastTakenDibEpoch = 0;
+            return epoch;
         }
         return CurrentCacheEpoch;
+    }
+
+    internal static void PrewarmDibForSize(int width, int height)
+    {
+        if (width <= 0 || height <= 0) return;
+        long dibStride = (((long)width * 3L) + 3L) / 4L * 4L;
+        long totalBytes = 40L + dibStride * height;
+        if (totalBytes >= MinCachedDibBytes && totalBytes <= int.MaxValue)
+        {
+            SchedulePrewarmDibHGlobal((int)totalBytes);
+        }
     }
 
     internal static IntPtr TakeOrAllocDibHGlobal(int exactByteLength)
@@ -208,9 +227,28 @@ internal static class WindowsClipboard
                     try
                     {
                         byte* p = (byte*)ptr;
-                        for (int offset = 0; offset < targetBytes; offset += 4096)
+                        if (targetBytes >= 4 * 1024 * 1024)
                         {
-                            p[offset] = 0;
+                            int pageCount = (targetBytes + 4095) >> 12;
+                            int faultWorkers = Math.Clamp(Environment.ProcessorCount >> 3, 2, 4);
+                            IntPtr basePtrInt = ptr;
+                            System.Threading.Tasks.Parallel.For(0, faultWorkers, w =>
+                            {
+                                int p0 = (int)((long)pageCount * w / faultWorkers);
+                                int p1 = (int)((long)pageCount * (w + 1) / faultWorkers);
+                                byte* wp = (byte*)basePtrInt;
+                                for (int pg = p0; pg < p1; pg++)
+                                {
+                                    wp[pg << 12] = 0;
+                                }
+                            });
+                        }
+                        else
+                        {
+                            for (int offset = 0; offset < targetBytes; offset += 4096)
+                            {
+                                p[offset] = 0;
+                            }
                         }
                         p[targetBytes - 1] = 0;
                     }
@@ -333,17 +371,21 @@ internal static class WindowsClipboard
 
         if (ShareX.AvaloniaUI.Integration.SimHarnessGuard.IsActive)
         {
-            if (Volatile.Read(ref requestVersion) != intent.Version)
+            bool virtualCommitted;
+            lock (commitSync)
             {
-                return false;
-            }
-            long totalBytes = (long)committedDibBytes + (long)committedPngBytes +
-                (image.HtmlHandle != IntPtr.Zero ? (long)NativeMethods.GlobalSize(image.HtmlHandle) : 0L);
+                if (Volatile.Read(ref requestVersion) != intent.Version)
+                {
+                    return false;
+                }
+                long totalBytes = (long)committedDibBytes + (long)committedPngBytes +
+                    (image.HtmlHandle != IntPtr.Zero ? (long)NativeMethods.GlobalSize(image.HtmlHandle) : 0L);
 
-            // Mirror live Win32 SetClipboardData ownership transfer 1:1 without extra managed LOH copies:
-            // transfer image.PngHandle directly, consume DibHandle + HtmlHandle, and trigger background DIB prewarm.
-            bool virtualCommitted = ShareX.AvaloniaUI.Integration.SimHarnessGuard.TryCommitVirtualClipboardImageHGlobal(
-                intent.Sequence, ref image.PngHandle, committedPngBytes, image.Formats ?? "DIB+PNG", totalBytes);
+                // Mirror live Win32 SetClipboardData ownership transfer 1:1 without extra managed LOH copies:
+                // transfer image.PngHandle directly, consume DibHandle + HtmlHandle, and trigger background DIB prewarm.
+                virtualCommitted = ShareX.AvaloniaUI.Integration.SimHarnessGuard.TryCommitVirtualClipboardImageHGlobal(
+                    intent.Sequence, ref image.PngHandle, committedPngBytes, image.Formats ?? "DIB+PNG", totalBytes);
+            }
             if (virtualCommitted)
             {
                 FreeHGlobal(image.DibHandle);
@@ -360,29 +402,33 @@ internal static class WindowsClipboard
             }
             return virtualCommitted;
         }
-        if (window == IntPtr.Zero) return false;
+        if (window == IntPtr.Zero || !IsWindow(window)) return false;
         uint png = RegisterFormat(ClipboardHelpers.FORMAT_PNG);
         uint html = image.HtmlHandle == IntPtr.Zero ? 0 : RegisterFormat(ClipboardDataFormats.Html);
         bool committed = false;
-        Open(window);
-        try
+        lock (commitSync)
         {
-            // Check only request version and OS clipboard sequence number: when a prior clipboard owner window
-            // closes, Windows resets GetClipboardOwner() to NULL without modifying clipboard contents or sequence.
-            if (Volatile.Read(ref requestVersion) != intent.Version || NativeMethods.GetClipboardSequenceNumber() != intent.Sequence) return false;
-            if (!NativeMethods.EmptyClipboard()) throw new Win32Exception();
-            SetHandle(CF_DIB, ref image.DibHandle);
-            SetHandle(png, ref image.PngHandle);
-            if (html != 0) SetHandle(html, ref image.HtmlHandle);
-            committed = true;
-            return true;
-        }
-        finally
-        {
-            NativeMethods.CloseClipboard();
-            if (committed && committedDibBytes >= MinCachedDibBytes)
+            if (!IsWindow(window)) return false;
+            Open(window);
+            try
             {
-                SchedulePrewarmDibHGlobal(committedDibBytes);
+                // Check only request version and OS clipboard sequence number: when a prior clipboard owner window
+                // closes, Windows resets GetClipboardOwner() to NULL without modifying clipboard contents or sequence.
+                if (Volatile.Read(ref requestVersion) != intent.Version || NativeMethods.GetClipboardSequenceNumber() != intent.Sequence) return false;
+                if (!NativeMethods.EmptyClipboard()) throw new Win32Exception();
+                SetHandle(CF_DIB, ref image.DibHandle);
+                SetHandle(png, ref image.PngHandle);
+                if (html != 0) SetHandle(html, ref image.HtmlHandle);
+                committed = true;
+                return true;
+            }
+            finally
+            {
+                NativeMethods.CloseClipboard();
+                if (committed && committedDibBytes >= MinCachedDibBytes)
+                {
+                    SchedulePrewarmDibHGlobal(committedDibBytes);
+                }
             }
         }
     }

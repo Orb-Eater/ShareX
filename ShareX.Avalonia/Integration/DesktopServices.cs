@@ -36,8 +36,16 @@ namespace ShareX.AvaloniaUI.Integration;
 public static class DesktopServices
 {
     private static Window? _serviceWindow;
+    private static IntPtr _cachedServiceWindowHandle;
     private static IClassicDesktopStyleApplicationLifetime? _exitHookedLifetime;
     private static bool _exiting;
+
+    /// <summary>
+    /// Returns the cached native handle of the persistent hidden service window without requiring a UI-thread hop,
+    /// or <see cref="IntPtr.Zero"/> before initialization or during shutdown.
+    /// </summary>
+    public static IntPtr TryGetCachedServiceWindowHandle() =>
+        Volatile.Read(ref _exiting) ? IntPtr.Zero : Volatile.Read(ref _cachedServiceWindowHandle);
 
     // Call on the UI thread. A hidden top level supplies clipboard, screens and pickers
     // while ShareX is running only in the notification area.
@@ -63,28 +71,42 @@ public static class DesktopServices
             Application.Current?.ApplicationLifetime as IClassicDesktopStyleApplicationLifetime;
         if (lifetime != null && !ReferenceEquals(_exitHookedLifetime, lifetime))
         {
-            _exiting = false;
+            Volatile.Write(ref _exiting, false);
             _exitHookedLifetime = lifetime;
             lifetime.Exit += (_, _) =>
             {
-                _exiting = true;
+                Volatile.Write(ref _exiting, true);
+                Volatile.Write(ref _cachedServiceWindowHandle, IntPtr.Zero);
                 _serviceWindow?.Close();
                 _serviceWindow = null;
             };
         }
 
-        if (_exiting)
+        if (Volatile.Read(ref _exiting))
         {
             throw new InvalidOperationException("Application is exiting.");
         }
 
         if (_serviceWindow == null)
         {
-            _serviceWindow = new Window { ShowInTaskbar = false, Title = "ShareX" };
+            Window created = new() { ShowInTaskbar = false, Title = "ShareX" };
             if (SimHarnessGuard.IsActive)
             {
-                SimHarnessGuard.ApplyCloakedWindowGuards(_serviceWindow);
+                SimHarnessGuard.ApplyCloakedWindowGuards(created);
             }
+            created.Closed += (_, _) =>
+            {
+                if (ReferenceEquals(_serviceWindow, created))
+                {
+                    Volatile.Write(ref _cachedServiceWindowHandle, IntPtr.Zero);
+                }
+            };
+            _serviceWindow = created;
+        }
+        IntPtr handle = _serviceWindow.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+        if (handle != IntPtr.Zero)
+        {
+            Volatile.Write(ref _cachedServiceWindowHandle, handle);
         }
         return _serviceWindow;
     }

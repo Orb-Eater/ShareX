@@ -128,9 +128,20 @@ namespace ShareX.HelpersLib
             }
             try
             {
-                bool copied = Avalonia.Threading.Dispatcher.UIThread.CheckAccess()
-                    ? CommitOnUiThread(intent, image)
-                    : Avalonia.Threading.Dispatcher.UIThread.Invoke(() => CommitOnUiThread(intent, image), Avalonia.Threading.DispatcherPriority.Send);
+                bool copied;
+                if (Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
+                {
+                    copied = CommitOnUiThread(intent, image);
+                }
+                else
+                {
+                    // Commit directly via the cached persistent service HWND when available to avoid a UI-dispatcher
+                    // round-trip on the screenshot critical path (Win32 OpenClipboard accepts any live process HWND).
+                    IntPtr cachedWindow = DesktopServices.TryGetCachedServiceWindowHandle();
+                    copied = cachedWindow != IntPtr.Zero
+                        ? WindowsClipboard.Commit(cachedWindow, intent, image)
+                        : Avalonia.Threading.Dispatcher.UIThread.Invoke(() => CommitOnUiThread(intent, image), Avalonia.Threading.DispatcherPriority.Send);
+                }
                 LogImageCopy(image, copied);
                 return copied;
             }
@@ -307,6 +318,14 @@ namespace ShareX.HelpersLib
             {
                 image.Dispose();
                 throw;
+            }
+        }
+
+        public static void PrewarmDibForSize(int width, int height)
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                WindowsClipboard.PrewarmDibForSize(width, height);
             }
         }
 
