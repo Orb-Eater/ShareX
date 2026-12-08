@@ -127,6 +127,27 @@ public partial class RegionCaptureWindow : Window
     private Border _selectionInfoPanel = null!;
     private TextBlock _selectionInfoText = null!;
     private WriteableBitmap? _magnifierBitmap;
+    private Control _magCircleOuter = null!;
+    private Control _magCircleInner = null!;
+    private Control _magSquareOuter = null!;
+    private Control _magSquareInner = null!;
+    private Grid _magContentGrid = null!;
+    private int _appliedMagnifierSize = -1;
+    private bool _appliedMagnifierSquare;
+    private bool _hostToolbarInDefaultRectangleState;
+    private DxgiAngleSurfaceSource? _deferredParkGpuSource;
+    private DxgiGpuDesktopSnapshot? _deferredParkGpuSnapshot;
+    private List<DxgiPreviewResource>? _deferredParkReplacements;
+    private SKBitmap? _deferredParkScreenshot;
+    private bool _deferredParkNeedsWorkspaceReset;
+    private int _deferredParkTicket;
+
+    internal bool HasDeferredParkCleanup =>
+        _deferredParkNeedsWorkspaceReset ||
+        Volatile.Read(ref _deferredParkScreenshot) != null ||
+        Volatile.Read(ref _deferredParkReplacements) != null ||
+        Volatile.Read(ref _deferredParkGpuSource) != null ||
+        Volatile.Read(ref _deferredParkGpuSnapshot) != null;
     private IReadOnlyList<SimpleWindowInfo> _windows = Array.Empty<SimpleWindowInfo>();
     private readonly Dictionary<SelectionResizeNodeKind, Border> _regionResizeNodes = [];
     // Regions already added in multi region mode. The region being drawn or edited is the overlay selection.
@@ -263,8 +284,34 @@ public partial class RegionCaptureWindow : Window
     /// Pre-resizes a parked idle-trimmed (1x1) hidden window back to the incoming capture's physical bounds
     /// while DXGI acquisition runs concurrently on a background thread.
     /// </summary>
+    internal void CompleteDeferredParkCleanup(bool uiThreadAvailable = true)
+    {
+        Interlocked.Increment(ref _deferredParkTicket);
+        if (uiThreadAvailable && _deferredParkNeedsWorkspaceReset)
+        {
+            _deferredParkNeedsWorkspaceReset = false;
+            if (!_disposed)
+            {
+                try
+                {
+                    _editorWorkspace.ResetWorkspaceForReuse();
+                }
+                catch (Exception ex)
+                {
+                    DebugHelper.WriteException(ex, "Deferred workspace reset failed.");
+                }
+            }
+        }
+
+        Interlocked.Exchange(ref _deferredParkScreenshot, null)?.Dispose();
+        DxgiAngleSurfaceSource.DisposePreviewResources(Interlocked.Exchange(ref _deferredParkReplacements, null));
+        Interlocked.Exchange(ref _deferredParkGpuSource, null)?.Dispose();
+        Interlocked.Exchange(ref _deferredParkGpuSnapshot, null)?.Dispose();
+    }
+
     internal void PreResizeFromIdleTrim(DrawingRectangle bounds)
     {
+        CompleteDeferredParkCleanup();
         if (_disposed || !HasOpenedOnce || !HasVerifiedFullDesktopSession || IsVisible ||
             _request != null || !IsParkedForReuse || !WasTrimmedForIdle || IsInternalMaintenanceShow)
         {
@@ -308,7 +355,12 @@ public partial class RegionCaptureWindow : Window
             throw new InvalidOperationException("Cannot rebind an unopened or disposed RegionCaptureWindow.");
         }
 
-        RequestedThemeVariant = ThemeManager.GetCurrentTheme();
+        CompleteDeferredParkCleanup();
+        Avalonia.Styling.ThemeVariant currentTheme = ThemeManager.GetCurrentTheme();
+        if (RequestedThemeVariant != currentTheme)
+        {
+            RequestedThemeVariant = currentTheme;
+        }
         _request = request;
         _canRetryGeometryMismatch = canRetryGeometryMismatch;
         _initialGpuReplacementResources = null;
@@ -367,35 +419,56 @@ public partial class RegionCaptureWindow : Window
         _regionToolActive = true;
         _magnifierHiddenByWheel = false;
 
-        _regionInputSurface.Width = _imageWidth;
-        _regionInputSurface.Height = _imageHeight;
-        _regionInputSurface.IsVisible = true;
-        _regionInputSurface.IsHitTestVisible = true;
-        _regionInputSurface.Cursor = CursorAssetLoader.GetCrosshairCursor(_cursorScaling);
-        _regionOverlay.IsVisible = true;
-        _regionOverlay.Regions = [];
+        if (_regionInputSurface.Width != _imageWidth) _regionInputSurface.Width = _imageWidth;
+        if (_regionInputSurface.Height != _imageHeight) _regionInputSurface.Height = _imageHeight;
+        if (!_regionInputSurface.IsVisible) _regionInputSurface.IsVisible = true;
+        if (!_regionInputSurface.IsHitTestVisible) _regionInputSurface.IsHitTestVisible = true;
+        Cursor crosshairCursor = CursorAssetLoader.GetCrosshairCursor(_cursorScaling);
+        if (!ReferenceEquals(_regionInputSurface.Cursor, crosshairCursor))
+        {
+            _regionInputSurface.Cursor = crosshairCursor;
+        }
+        if (!_regionOverlay.IsVisible) _regionOverlay.IsVisible = true;
+        if (_regionOverlay.Regions.Count > 0) _regionOverlay.Regions = [];
         _regionOverlay.Selection = default;
         _regionOverlay.HoverRectangle = default;
-        _regionOverlay.HoverShape = RegionShape.Rectangle;
-        _regionOverlay.IsSelectionPending = false;
-        _regionOverlay.ShowHoverWithSelection = false;
-        _regionOverlay.DimAlpha = GetDimAlpha(request.RegionCaptureOptions);
-        _regionOverlay.DimAllExceptSelection = request.RegionCaptureOptions.DimAllExceptSelection;
-        _regionOverlay.ShowCenterCrosshair = request.RegionCaptureOptions.ShowCenterCrosshair;
-        _regionOverlay.ShowCursorCrosshair = request.RegionCaptureOptions.ShowScreenCrosshair;
-        _regionResizeNodeCanvas.IsVisible = false;
-        _selectionInfoPanel.IsVisible = false;
-        _captureToolbar.Classes.Set("hidden", false);
+        if (_regionOverlay.HoverShape != RegionShape.Rectangle) _regionOverlay.HoverShape = RegionShape.Rectangle;
+        if (_regionOverlay.IsSelectionPending) _regionOverlay.IsSelectionPending = false;
+        if (_regionOverlay.ShowHoverWithSelection) _regionOverlay.ShowHoverWithSelection = false;
+        byte wantedDimAlpha = GetDimAlpha(request.RegionCaptureOptions);
+        if (_regionOverlay.DimAlpha != wantedDimAlpha) _regionOverlay.DimAlpha = wantedDimAlpha;
+        if (_regionOverlay.DimAllExceptSelection != request.RegionCaptureOptions.DimAllExceptSelection)
+        {
+            _regionOverlay.DimAllExceptSelection = request.RegionCaptureOptions.DimAllExceptSelection;
+        }
+        if (_regionOverlay.ShowCenterCrosshair != request.RegionCaptureOptions.ShowCenterCrosshair)
+        {
+            _regionOverlay.ShowCenterCrosshair = request.RegionCaptureOptions.ShowCenterCrosshair;
+        }
+        if (_regionOverlay.ShowCursorCrosshair != request.RegionCaptureOptions.ShowScreenCrosshair)
+        {
+            _regionOverlay.ShowCursorCrosshair = request.RegionCaptureOptions.ShowScreenCrosshair;
+        }
+        if (_regionResizeNodeCanvas.IsVisible) _regionResizeNodeCanvas.IsVisible = false;
+        if (_selectionInfoPanel.IsVisible) _selectionInfoPanel.IsVisible = false;
+        if (_captureToolbar.Classes.Contains("hidden")) _captureToolbar.Classes.Set("hidden", false);
 
-        _annotationToolbar.ShowToolOptions = false;
-        _annotationToolbar.IsVisible = request.EnableAnnotations;
-        _annotationToolbar.IsCompact = request.RegionCaptureOptions.CompactToolbar;
-        _annotationToolbar.MainToolbarCornerRadius = request.RegionCaptureOptions.CompactToolbar ? new CornerRadius(3) : new CornerRadius(6);
+        if (_annotationToolbar.ShowToolOptions) _annotationToolbar.ShowToolOptions = false;
+        if (_annotationToolbar.IsVisible != request.EnableAnnotations) _annotationToolbar.IsVisible = request.EnableAnnotations;
+        bool compactToolbar = request.RegionCaptureOptions.CompactToolbar;
+        if (_annotationToolbar.IsCompact != compactToolbar)
+        {
+            _annotationToolbar.IsCompact = compactToolbar;
+            _annotationToolbar.MainToolbarCornerRadius = compactToolbar ? new CornerRadius(3) : new CornerRadius(6);
+        }
 
-        _magnifierView.IsVisible = IsMagnifierShown;
+        bool showMag = IsMagnifierShown;
+        if (_magnifierView.IsVisible != showMag) _magnifierView.IsVisible = showMag;
         ApplyMagnifierShape();
-        _pointerInfoPanel.IsVisible = request.RegionCaptureOptions.ShowInfo;
-        _magnifierPanel.IsVisible = _magnifierView.IsVisible || _pointerInfoPanel.IsVisible;
+        bool showInfo = request.RegionCaptureOptions.ShowInfo;
+        if (_pointerInfoPanel.IsVisible != showInfo) _pointerInfoPanel.IsVisible = showInfo;
+        bool showMagPanel = showMag || showInfo;
+        if (_magnifierPanel.IsVisible != showMagPanel) _magnifierPanel.IsVisible = showMagPanel;
 
         bool viewModelRecreated = _viewModel == null || !ReferenceEquals(_boundEditorOptions, request.ImageEditorOptions);
         if (viewModelRecreated)
@@ -430,19 +503,27 @@ public partial class RegionCaptureWindow : Window
             double scaling = GetRenderScaling();
             _viewModel.DpiScale = scaling;
             _viewModel.Zoom = 1;
+            _hostToolbarInDefaultRectangleState = false;
         }
 
         string toolbarSig = BuildToolbarSignature(request.EnableAnnotations, request.RegionCaptureOptions.ToolbarItems);
-        if (viewModelRecreated || _boundEnableAnnotations != request.EnableAnnotations || !string.Equals(_boundToolbarSignature, toolbarSig, StringComparison.Ordinal))
+        bool toolbarChanged = viewModelRecreated || _boundEnableAnnotations != request.EnableAnnotations ||
+            !string.Equals(_boundToolbarSignature, toolbarSig, StringComparison.Ordinal);
+        if (toolbarChanged)
         {
             _boundEnableAnnotations = request.EnableAnnotations;
             _boundToolbarSignature = toolbarSig;
             _viewModel!.SetHostToolbarItems(request.EnableAnnotations
                 ? RegionCaptureToolbar.CreateItems(request.RegionCaptureOptions.ToolbarItems)
                 : []);
+            _hostToolbarInDefaultRectangleState = false;
         }
-        _viewModel!.SetActiveHostToolbarItem(RegionCaptureToolbar.GetItemId(_regionShape));
-        _viewModel.SetHostToolbarToolsActive(false);
+        if (!_hostToolbarInDefaultRectangleState)
+        {
+            _viewModel!.SetActiveHostToolbarItem(RegionCaptureToolbar.GetItemId(_regionShape));
+            _viewModel.SetHostToolbarToolsActive(false);
+            _hostToolbarInDefaultRectangleState = _regionShape == RegionShape.Rectangle;
+        }
 
         request.Diagnostics?.RecordXamlLoadEnd();
         request.Diagnostics?.RecordInitializeWorkspaceEnd();
@@ -636,6 +717,7 @@ public partial class RegionCaptureWindow : Window
     internal void ForceCloseForShutdown()
     {
         if (_disposed) return;
+        CompleteDeferredParkCleanup();
         _closing = true;
         RegionCaptureIntegration.NotifyWindowClosing(this, triggeredByEscape: false);
         _pendingResult?.Image.Dispose();
@@ -660,6 +742,7 @@ public partial class RegionCaptureWindow : Window
 
     internal void ForceRetireGpuResourcesOffThread()
     {
+        CompleteDeferredParkCleanup(uiThreadAvailable: false);
         try { DxgiAngleSurfaceSource.DisposePreviewResources(Interlocked.Exchange(ref _initialGpuReplacementResources, null)); } catch { }
         try { Interlocked.Exchange(ref _gpuSurfaceSource, null)?.Dispose(); } catch { }
         try { Interlocked.Exchange(ref _gpuSnapshot, null)?.Dispose(); } catch { }
@@ -668,6 +751,7 @@ public partial class RegionCaptureWindow : Window
     private void CleanupOwnedResourcesOnClose()
     {
         if (_disposed) return;
+        CompleteDeferredParkCleanup();
         Exception? closeException = _startupException;
         _disposed = true;
         _closing = true;
@@ -687,7 +771,7 @@ public partial class RegionCaptureWindow : Window
             _suppressNextEscapeKeyUp = false;
             _pendingEscapeCancel = false;
 
-            ClearDeferredCursorVisual();
+            ClearDeferredCursorVisual(disposeBitmap: true);
             if (!_preserveRequestResourcesForRetry)
             {
                 _pendingCursorBitmap?.Dispose();
@@ -1198,6 +1282,11 @@ public partial class RegionCaptureWindow : Window
         _magnifierView = this.FindControl<Grid>("MagnifierView")!;
         _magnifierImage = this.FindControl<Image>("MagnifierImage")!;
         _magnifierPixelGrid = this.FindControl<MagnifierPixelGrid>("MagnifierPixelGrid")!;
+        _magCircleOuter = this.FindControl<Control>("MagnifierCircleOuter")!;
+        _magCircleInner = this.FindControl<Control>("MagnifierCircleInner")!;
+        _magSquareOuter = this.FindControl<Control>("MagnifierSquareOuter")!;
+        _magSquareInner = this.FindControl<Control>("MagnifierSquareInner")!;
+        _magContentGrid = this.FindControl<Grid>("MagnifierContent")!;
         _pointerInfoPanel = this.FindControl<Border>("PointerInfoPanel")!;
         _pointerInfoText = this.FindControl<TextBlock>("PointerInfoText")!;
         _selectionInfoPanel = this.FindControl<Border>("SelectionInfoPanel")!;
@@ -1380,6 +1469,7 @@ public partial class RegionCaptureWindow : Window
         _magnifierPanel.IsVisible = _magnifierView.IsVisible || _pointerInfoPanel.IsVisible;
         _viewModel.SetActiveHostToolbarItem(RegionCaptureToolbar.GetItemId(_regionShape));
         _viewModel.SetHostToolbarToolsActive(false);
+        _hostToolbarInDefaultRectangleState = _regionShape == RegionShape.Rectangle;
         Title = Localization.Strings.BaseRegionForm_InitializeComponent_Region_capture;
     }
 
@@ -1422,35 +1512,37 @@ public partial class RegionCaptureWindow : Window
             RegionCaptureOptions.MagnifierSizeMinimum,
             RegionCaptureOptions.MagnifierSizeMaximum);
         options.MagnifierSize = magnifierSize;
+        bool useSquare = options.UseSquareMagnifier;
+        if (_appliedMagnifierSize == magnifierSize && _appliedMagnifierSquare == useSquare)
+        {
+            return;
+        }
+
+        _appliedMagnifierSize = magnifierSize;
+        _appliedMagnifierSquare = useSquare;
         double outerSize = magnifierSize + 2;
 
-        Control circleOuter = this.FindControl<Control>("MagnifierCircleOuter")!;
-        Control circleInner = this.FindControl<Control>("MagnifierCircleInner")!;
-        Control squareOuter = this.FindControl<Control>("MagnifierSquareOuter")!;
-        Control squareInner = this.FindControl<Control>("MagnifierSquareInner")!;
-        bool useSquare = options.UseSquareMagnifier;
-        circleOuter.IsVisible = !useSquare;
-        circleInner.IsVisible = !useSquare;
-        squareOuter.IsVisible = useSquare;
-        squareInner.IsVisible = useSquare;
+        _magCircleOuter.IsVisible = !useSquare;
+        _magCircleInner.IsVisible = !useSquare;
+        _magSquareOuter.IsVisible = useSquare;
+        _magSquareInner.IsVisible = useSquare;
 
         _magnifierView.Width = outerSize;
         _magnifierView.Height = outerSize;
-        circleOuter.Width = outerSize;
-        circleOuter.Height = outerSize;
-        squareOuter.Width = outerSize;
-        squareOuter.Height = outerSize;
-        circleInner.Width = magnifierSize;
-        circleInner.Height = magnifierSize;
-        squareInner.Width = magnifierSize;
-        squareInner.Height = magnifierSize;
+        _magCircleOuter.Width = outerSize;
+        _magCircleOuter.Height = outerSize;
+        _magSquareOuter.Width = outerSize;
+        _magSquareOuter.Height = outerSize;
+        _magCircleInner.Width = magnifierSize;
+        _magCircleInner.Height = magnifierSize;
+        _magSquareInner.Width = magnifierSize;
+        _magSquareInner.Height = magnifierSize;
 
-        Grid magnifierContent = this.FindControl<Grid>("MagnifierContent")!;
-        magnifierContent.Width = magnifierSize;
-        magnifierContent.Height = magnifierSize;
+        _magContentGrid.Width = magnifierSize;
+        _magContentGrid.Height = magnifierSize;
         _magnifierImage.Width = magnifierSize;
         _magnifierImage.Height = magnifierSize;
-        magnifierContent.Clip = useSquare
+        _magContentGrid.Clip = useSquare
             ? null
             : new EllipseGeometry(new Rect(0, 0, magnifierSize, magnifierSize));
     }
@@ -1586,47 +1678,92 @@ public partial class RegionCaptureWindow : Window
 
     private unsafe void ShowDeferredCursorVisual(SKBitmap cursor, DrawingPoint position)
     {
-        ClearDeferredCursorVisual();
-
         int width = cursor.Width;
         int height = cursor.Height;
-        if (width <= 0 || height <= 0) return;
+        if (width <= 0 || height <= 0)
+        {
+            ClearDeferredCursorVisual(disposeBitmap: false);
+            return;
+        }
 
-        WriteableBitmap wb = new(new PixelSize(width, height), new Vector(96, 96), PixelFormat.Bgra8888, AlphaFormat.Premul);
+        WriteableBitmap? wb = _cursorOverlayBitmap;
+        bool createdNew = false;
+        if (wb == null || wb.PixelSize.Width != width || wb.PixelSize.Height != height)
+        {
+            ClearDeferredCursorVisual(disposeBitmap: true);
+            wb = new WriteableBitmap(new PixelSize(width, height), new Vector(96, 96), PixelFormat.Bgra8888, AlphaFormat.Premul);
+            createdNew = true;
+        }
+
         try
         {
             using ILockedFramebuffer fb = wb.Lock();
-            SKImageInfo info = new(width, height, SKColorType.Bgra8888, SKAlphaType.Premul);
-            using SKSurface surface = SKSurface.Create(info, fb.Address, fb.RowBytes);
-            if (surface != null)
+            IntPtr srcPixels = cursor.GetPixels();
+            if (cursor.ColorType == SKColorType.Bgra8888 && cursor.AlphaType == SKAlphaType.Premul && srcPixels != IntPtr.Zero)
             {
-                surface.Canvas.Clear(SKColors.Transparent);
-                surface.Canvas.DrawBitmap(cursor, 0, 0);
+                int srcStride = cursor.RowBytes;
+                int dstStride = fb.RowBytes;
+                int copyBytes = width * 4;
+                byte* sBase = (byte*)srcPixels;
+                byte* dBase = (byte*)fb.Address;
+                for (int y = 0; y < height; y++)
+                {
+                    Buffer.MemoryCopy(sBase + (long)y * srcStride, dBase + (long)y * dstStride, dstStride, copyBytes);
+                }
+            }
+            else
+            {
+                SKImageInfo info = new(width, height, SKColorType.Bgra8888, SKAlphaType.Premul);
+                using SKSurface surface = SKSurface.Create(info, fb.Address, fb.RowBytes);
+                if (surface != null)
+                {
+                    surface.Canvas.Clear(SKColors.Transparent);
+                    surface.Canvas.DrawBitmap(cursor, 0, 0);
+                }
             }
         }
         catch
         {
-            wb.Dispose();
+            if (createdNew) wb.Dispose();
             throw;
         }
 
         _cursorOverlayBitmap = wb;
-        _capturedCursorImage.Source = wb;
+        if (!ReferenceEquals(_capturedCursorImage.Source, wb))
+        {
+            _capturedCursorImage.Source = wb;
+        }
+        else
+        {
+            _capturedCursorImage.InvalidateVisual();
+        }
         AvaloniaCanvas.SetLeft(_capturedCursorImage, position.X);
         AvaloniaCanvas.SetTop(_capturedCursorImage, position.Y);
-        _capturedCursorImage.IsVisible = true;
+        if (!_capturedCursorImage.IsVisible)
+        {
+            _capturedCursorImage.IsVisible = true;
+        }
     }
 
-    private void ClearDeferredCursorVisual()
+    private void ClearDeferredCursorVisual(bool disposeBitmap = false)
     {
         if (_capturedCursorImage != null)
         {
-            _capturedCursorImage.IsVisible = false;
-            _capturedCursorImage.Source = null;
+            if (_capturedCursorImage.IsVisible)
+            {
+                _capturedCursorImage.IsVisible = false;
+            }
+            if (disposeBitmap)
+            {
+                _capturedCursorImage.Source = null;
+            }
         }
 
-        _cursorOverlayBitmap?.Dispose();
-        _cursorOverlayBitmap = null;
+        if (disposeBitmap)
+        {
+            _cursorOverlayBitmap?.Dispose();
+            _cursorOverlayBitmap = null;
+        }
     }
 
     private void PromotePendingCursorToAnnotation()
@@ -1800,6 +1937,7 @@ public partial class RegionCaptureWindow : Window
                         IsActiveSession(vm) && _geometryVerified && !_geometryRejected)
                     {
                         UpdateHud(initialPoint);
+                        req.GpuSnapshot?.PrewarmSubrectStagingAsync();
                     }
                 }, Avalonia.Threading.DispatcherPriority.Background);
             }
@@ -2252,6 +2390,7 @@ public partial class RegionCaptureWindow : Window
         SetRegionResizeNodesVisible(!IsQuickCapture && CanResizeSelection());
         _viewModel?.SetHostToolbarToolsActive(false);
         _viewModel?.SetActiveHostToolbarItem(RegionCaptureToolbar.GetItemId(_regionShape));
+        _hostToolbarInDefaultRectangleState = _regionShape == RegionShape.Rectangle;
         _annotationToolbar.ShowToolOptions = false;
         _editorWorkspace.CancelActiveInteractionOrSelection();
         _regionInputSurface.Cursor = CursorAssetLoader.GetCrosshairCursor(_cursorScaling);
@@ -2297,6 +2436,7 @@ public partial class RegionCaptureWindow : Window
         _hoverCandidate = null;
         _viewModel?.SetActiveHostToolbarItem(null);
         _viewModel?.SetHostToolbarToolsActive(true);
+        _hostToolbarInDefaultRectangleState = false;
         _annotationToolbar.ShowToolOptions = true;
         _magnifierPanel.IsVisible = false;
         _selectionInfoPanel.IsVisible = false;
@@ -4299,7 +4439,7 @@ public partial class RegionCaptureWindow : Window
             _hoverCandidate = null;
             _selectedCandidate = null;
 
-            ClearDeferredCursorVisual();
+            ClearDeferredCursorVisual(disposeBitmap: false);
             if (!_cursorPromotedToAnnotation)
             {
                 _pendingCursorBitmap?.Dispose();
@@ -4309,22 +4449,16 @@ public partial class RegionCaptureWindow : Window
             DxgiAngleSurfaceSource? gpuSource = Interlocked.Exchange(ref _gpuSurfaceSource, null);
             gpuSource?.BeginRetirement();
 
-            if (_workspacePrepared)
-            {
-                _editorWorkspace.ResetWorkspaceForReuse();
-                _workspacePrepared = false;
-            }
+            // Drain any earlier un-executed deferred cleanup before stashing this session's teardown.
+            CompleteDeferredParkCleanup();
 
-            if (!_workspaceOwnsScreenshot)
-            {
-                _request?.Screenshot?.Dispose();
-            }
-
-            DxgiAngleSurfaceSource.DisposePreviewResources(Interlocked.Exchange(ref _initialGpuReplacementResources, null));
-
-            // Synchronously tear down ANGLE GL/EGL bindings on the owning context, then release the D3D11 snapshot.
-            gpuSource?.Dispose();
-            Interlocked.Exchange(ref _gpuSnapshot, null)?.Dispose();
+            _deferredParkNeedsWorkspaceReset = _workspacePrepared;
+            _workspacePrepared = false;
+            _deferredParkScreenshot = !_workspaceOwnsScreenshot ? _request?.Screenshot : null;
+            _workspaceOwnsScreenshot = false;
+            _deferredParkReplacements = Interlocked.Exchange(ref _initialGpuReplacementResources, null);
+            _deferredParkGpuSource = gpuSource;
+            _deferredParkGpuSnapshot = Interlocked.Exchange(ref _gpuSnapshot, null);
             _request = null;
             IsParkedForReuse = true;
         }
@@ -4333,6 +4467,7 @@ public partial class RegionCaptureWindow : Window
             parkError = ex;
             AllowReuse = false;
             IsParkedForReuse = false;
+            CompleteDeferredParkCleanup();
         }
 
         if (parkError != null)
@@ -4340,9 +4475,61 @@ public partial class RegionCaptureWindow : Window
             result?.Image.Dispose();
             _completionSource.TrySetException(parkError);
         }
-        else if (!_completionSource.TrySetResult(result))
+        else
         {
-            result?.Image.Dispose();
+            // Complete the capture Task immediately so WorkerTask PNG encode + disk write begins with zero UI-teardown delay.
+            // When a capture result is handed off, defer ANGLE/EGL surface teardown until WorkerTask signals post-capture
+            // completion (with a 25 ms fallback for direct callers) so UI-thread clipboard Commit never stalls behind EGL teardown.
+            int ticket = Interlocked.Increment(ref _deferredParkTicket);
+            if (result == null)
+            {
+                Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+                {
+                    if (Volatile.Read(ref _deferredParkTicket) == ticket)
+                    {
+                        CompleteDeferredParkCleanup();
+                    }
+                }, Avalonia.Threading.DispatcherPriority.Background);
+            }
+            else
+            {
+                ScheduleFallbackDeferredParkCleanup(ticket);
+            }
+
+            if (!_completionSource.TrySetResult(result))
+            {
+                result?.Image.Dispose();
+                Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+                {
+                    if (Volatile.Read(ref _deferredParkTicket) == ticket)
+                    {
+                        CompleteDeferredParkCleanup();
+                    }
+                }, Avalonia.Threading.DispatcherPriority.Background);
+            }
+        }
+    }
+
+    private async void ScheduleFallbackDeferredParkCleanup(int ticket)
+    {
+        try
+        {
+            await Task.Delay(25).ConfigureAwait(false);
+            if (Volatile.Read(ref _deferredParkTicket) != ticket || _disposed)
+            {
+                return;
+            }
+
+            Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+            {
+                if (Volatile.Read(ref _deferredParkTicket) == ticket && !_disposed && IsParkedForReuse)
+                {
+                    CompleteDeferredParkCleanup();
+                }
+            }, Avalonia.Threading.DispatcherPriority.Background);
+        }
+        catch
+        {
         }
     }
 
@@ -4352,10 +4539,15 @@ public partial class RegionCaptureWindow : Window
     /// </summary>
     internal async Task TrimSwapchainForIdleAsync()
     {
+        CompleteDeferredParkCleanup();
         if (_disposed || !HasOpenedOnce || IsVisible || _request != null || !IsParkedForReuse || WasTrimmedForIdle)
         {
             return;
         }
+
+        ClearDeferredCursorVisual(disposeBitmap: true);
+        _magnifierBitmap?.Dispose();
+        _magnifierBitmap = null;
 
         long trimGeneration = Volatile.Read(ref _sessionGeneration);
         try
@@ -4403,6 +4595,7 @@ public partial class RegionCaptureWindow : Window
     private void BeginRetireAndClose()
     {
         if (_disposed) return;
+        CompleteDeferredParkCleanup();
 
         // Mark retiring BEFORE checking HasActiveGpuBindings so a concurrent Frame-1 Render() cannot
         // begin binding ANGLE textures after we commit to the synchronous Close() path.

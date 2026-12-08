@@ -86,7 +86,7 @@ public static unsafe class FastPngWriter
         private const int MinBucketShift = 12; // 4 KB
         private const int MaxBucketShift = 26; // 64 MB
         private const int BucketCount = MaxBucketShift - MinBucketShift + 1;
-        private const int MaxPerBucket = 48;
+        private const int MaxPerBucket = 96;
 
         private readonly object _sync = new();
         private readonly Stack<IntPtr>[] _buckets = new Stack<IntPtr>[BucketCount];
@@ -814,6 +814,140 @@ public static unsafe class FastPngWriter
         uint ihdrCrc = Crc(Crc(0xFFFFFFFFu, "IHDR"u8), ihdrPayload) ^ 0xFFFFFFFFu;
         BinaryPrimitives.WriteUInt32BigEndian(outSpan.Slice(pos + 21, 4), ihdrCrc);
         pos += 25;
+
+        if (bandCount >= 8 && totalBytes >= 1024 * 1024)
+        {
+            int[] bandOffsets = new int[bandCount];
+            uint finalAdler = 1;
+            for (int i = 0; i < bandCount; i++)
+            {
+                bandOffsets[i] = pos;
+                Band band = results[i];
+                finalAdler = i == 0 ? band.Adler : AdlerCombine(finalAdler, band.Adler, band.RawLength);
+                int payloadLen = band.Length + (i == bandCount - 1 ? 4 : 0);
+                pos += 8 + payloadLen + 4;
+            }
+
+            // Write IEND trailer before launching disjoint IDAT band-slice copies.
+            BinaryPrimitives.WriteInt32BigEndian(outSpan.Slice(pos, 4), 0);
+            outSpan[pos + 4] = (byte)'I';
+            outSpan[pos + 5] = (byte)'E';
+            outSpan[pos + 6] = (byte)'N';
+            outSpan[pos + 7] = (byte)'D';
+            outSpan[pos + 8] = 0xAE;
+            outSpan[pos + 9] = 0x42;
+            outSpan[pos + 10] = 0x60;
+            outSpan[pos + 11] = 0x82;
+
+            const int sliceCount = 4;
+            IntPtr dstPtrInt = (IntPtr)dst;
+            int pendingSlices = sliceCount;
+            Exception sliceError = null;
+            object sliceGate = new();
+
+            void CopyBandRange(int startBand, int endBand)
+            {
+                byte* basePtr = (byte*)dstPtrInt;
+                Span<byte> localTrailer = stackalloc byte[4];
+                for (int i = startBand; i < endBand; i++)
+                {
+                    Band band = results[i];
+                    bool appendTrailer = i == bandCount - 1;
+                    int payloadLen = band.Length + (appendTrailer ? 4 : 0);
+                    int writePos = bandOffsets[i];
+                    Span<byte> chunkSpan = new(basePtr + writePos, 8 + payloadLen + 4);
+
+                    BinaryPrimitives.WriteInt32BigEndian(chunkSpan.Slice(0, 4), payloadLen);
+                    chunkSpan[4] = (byte)'I';
+                    chunkSpan[5] = (byte)'D';
+                    chunkSpan[6] = (byte)'A';
+                    chunkSpan[7] = (byte)'T';
+
+                    if (band.Length > 0)
+                    {
+                        Buffer.MemoryCopy(band.Data + band.Offset, basePtr + writePos + 8, band.Length, band.Length);
+                    }
+
+                    int crcPos = 8 + band.Length;
+                    uint chunkCrc;
+                    if (appendTrailer)
+                    {
+                        BinaryPrimitives.WriteUInt32BigEndian(localTrailer, finalAdler);
+                        localTrailer.CopyTo(chunkSpan.Slice(crcPos, 4));
+                        crcPos += 4;
+                        chunkCrc = Crc(band.IdatCrc, localTrailer) ^ 0xFFFFFFFFu;
+                    }
+                    else
+                    {
+                        chunkCrc = band.IdatCrc ^ 0xFFFFFFFFu;
+                    }
+
+                    BinaryPrimitives.WriteUInt32BigEndian(chunkSpan.Slice(crcPos, 4), chunkCrc);
+                }
+            }
+
+            for (int s = 1; s < sliceCount; s++)
+            {
+                int sb = (bandCount * s) / sliceCount;
+                int eb = (bandCount * (s + 1)) / sliceCount;
+                if (!ThreadPool.UnsafeQueueUserWorkItem<(int Start, int End)>(state =>
+                {
+                    try
+                    {
+                        CopyBandRange(state.Start, state.End);
+                    }
+                    catch (Exception ex)
+                    {
+                        Interlocked.CompareExchange(ref sliceError, ex, null);
+                    }
+                    finally
+                    {
+                        if (Interlocked.Decrement(ref pendingSlices) == 0)
+                        {
+                            lock (sliceGate) Monitor.Pulse(sliceGate);
+                        }
+                    }
+                }, (sb, eb), preferLocal: false))
+                {
+                    try
+                    {
+                        CopyBandRange(sb, eb);
+                    }
+                    finally
+                    {
+                        Interlocked.Decrement(ref pendingSlices);
+                    }
+                }
+            }
+
+            try
+            {
+                CopyBandRange(0, bandCount / sliceCount);
+            }
+            catch (Exception ex)
+            {
+                Interlocked.CompareExchange(ref sliceError, ex, null);
+            }
+            finally
+            {
+                if (Interlocked.Decrement(ref pendingSlices) > 0)
+                {
+                    lock (sliceGate)
+                    {
+                        while (Volatile.Read(ref pendingSlices) > 0)
+                        {
+                            Monitor.Wait(sliceGate);
+                        }
+                    }
+                }
+            }
+
+            if (sliceError != null)
+            {
+                ExceptionDispatchInfo.Throw(sliceError);
+            }
+            return;
+        }
 
         uint adler = 1;
         Span<byte> trailer = stackalloc byte[4];
