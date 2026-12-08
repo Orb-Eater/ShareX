@@ -1108,7 +1108,8 @@ public static partial class SkiaImageHelpers
     /// </summary>
     public static unsafe bool TrySaveOpaquePngDirect(SKBitmap bitmap, string filePath, PNGBitDepth depth,
         SKPngEncoderOptions options, bool allocClipboardHGlobal, bool allocDibHGlobal,
-        out IntPtr pngHGlobal, out int pngByteCount, out IntPtr dibHGlobal, out int dibByteCount)
+        out IntPtr pngHGlobal, out int pngByteCount, out IntPtr dibHGlobal, out int dibByteCount,
+        bool knownOpaque = false)
     {
         pngHGlobal = IntPtr.Zero;
         pngByteCount = 0;
@@ -1123,7 +1124,7 @@ public static partial class SkiaImageHelpers
             return false;
         }
 
-        if (IsImageTransparent(bitmap))
+        if (!knownOpaque && IsImageTransparent(bitmap))
         {
             return false;
         }
@@ -1134,7 +1135,7 @@ public static partial class SkiaImageHelpers
             return FastPngWriter.WriteOpaqueDirectToFile(
                 filePath, direct, byteCount, rowBytes, bitmap.Width, bitmap.Height,
                 bitmap.ColorType == SKColorType.Bgra8888, filter, ToFastPngLevel(options.ZLibLevel),
-                alphaChannel: depth == PNGBitDepth.Default && bitmap.AlphaType != SKAlphaType.Opaque,
+                alphaChannel: depth == PNGBitDepth.Default && !knownOpaque && bitmap.AlphaType != SKAlphaType.Opaque,
                 allocClipboardHGlobal: allocClipboardHGlobal,
                 allocDibHGlobal: allocDibHGlobal,
                 out pngHGlobal, out pngByteCount, out dibHGlobal, out dibByteCount);

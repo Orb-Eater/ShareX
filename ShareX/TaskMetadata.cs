@@ -64,6 +64,7 @@ namespace ShareX
             }
         }
 
+        internal bool ImageIsKnownOpaque { get; set; }
         internal bool ForceTiffAndCopyFile { get; set; }
         internal Func<bool> IsCurrentTiffCapture { get; set; }
 

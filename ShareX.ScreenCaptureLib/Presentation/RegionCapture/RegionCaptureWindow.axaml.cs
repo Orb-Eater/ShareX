@@ -1755,7 +1755,7 @@ public partial class RegionCaptureWindow : Window
             {
                 _capturedCursorImage.IsVisible = false;
             }
-            if (disposeBitmap)
+            if (_capturedCursorImage.Source != null)
             {
                 _capturedCursorImage.Source = null;
             }
@@ -4290,12 +4290,22 @@ public partial class RegionCaptureWindow : Window
             ? _selectedCandidate.Handle
             : IntPtr.Zero;
 
+        bool isOpaqueResult = _request?.ScreenshotIsOpaque == true &&
+            _viewModel?.IsDirty != true &&
+            !_editorWorkspace.HasWorkspaceAnnotations &&
+            shapes.Count == 1 &&
+            shapes[0].IsRectangle &&
+            regions.Count <= 1;
+
         _pendingResult = new AvaloniaRegionCaptureResult(
             output,
             screenRectangle,
             windowInfo,
             _viewModel?.IsDirty == true,
-            windowHandle);
+            windowHandle)
+        {
+            IsKnownOpaque = isOpaqueResult
+        };
         RegionCaptureIntegration.SetLastRegion(screenRectangle, regions.Select(ToScreenRectangle).ToArray());
         EndReason = regions.Count > 1 ? $"{trigger}, {regions.Count} regions" : trigger;
         _closing = true;

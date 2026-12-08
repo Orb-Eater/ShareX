@@ -3193,7 +3193,7 @@ public static unsafe partial class DxgiDesktopCapturer
 
             try
             {
-                if (!nativeBitmap.InstallPixels(new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Opaque),
+                if (!nativeBitmap.InstallPixels(new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Unpremul),
                     pixelPtr, stride, (_, _) => ReleaseNativeOnce()))
                 {
                     throw new InvalidOperationException("Unable to install pooled native pixel buffer into SKBitmap.");
@@ -3259,7 +3259,7 @@ public static unsafe partial class DxgiDesktopCapturer
 
         try
         {
-            if (!bitmap.InstallPixels(new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Opaque),
+            if (!bitmap.InstallPixels(new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Unpremul),
                 pixelPtr, stride, (_, _) => ReleaseOnce()))
             {
                 throw new InvalidOperationException("Unable to install pooled pixel buffer into SKBitmap.");

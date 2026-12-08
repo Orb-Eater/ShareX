@@ -38,4 +38,7 @@ public sealed record AvaloniaRegionCaptureResult(
     Rectangle ScreenRectangle,
     WindowInfo? WindowInfo,
     bool ImageModified,
-    IntPtr WindowHandle = default);
+    IntPtr WindowHandle = default)
+{
+    public bool IsKnownOpaque { get; init; }
+}
