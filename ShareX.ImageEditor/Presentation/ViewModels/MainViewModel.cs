@@ -994,6 +994,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
             }
 
             bool sameToolDefaults =
+                prev.LastUsedAnnotationTool == next.LastUsedAnnotationTool &&
                 string.Equals(prev.TextTextColorHex, next.TextTextColorHex, StringComparison.Ordinal) &&
                 string.Equals(prev.FillColorHex, next.FillColorHex, StringComparison.Ordinal) &&
                 string.Equals(prev.BorderColorHex, next.BorderColorHex, StringComparison.Ordinal) &&
@@ -1053,6 +1054,10 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
                 _isLoadingOptions = true;
                 try
                 {
+                    if (prev.LastUsedAnnotationTool != next.LastUsedAnnotationTool)
+                    {
+                        ActiveTool = GetInitialAnnotationTool();
+                    }
                     TextColor = $"#{_options.TextTextColor.A:X2}{_options.TextTextColor.R:X2}{_options.TextTextColor.G:X2}{_options.TextTextColor.B:X2}";
                     FillColor = $"#{_options.FillColor.A:X2}{_options.FillColor.R:X2}{_options.FillColor.G:X2}{_options.FillColor.B:X2}";
                     SelectedColor = $"#{_options.BorderColor.A:X2}{_options.BorderColor.R:X2}{_options.BorderColor.G:X2}{_options.BorderColor.B:X2}";
@@ -1086,6 +1091,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
                 prev.BackgroundSmartPadding == next.BackgroundSmartPadding &&
                 prev.BackgroundRoundedCorner == next.BackgroundRoundedCorner &&
                 prev.BackgroundShadowRadius == next.BackgroundShadowRadius &&
+                string.Equals(prev.ShadowColorHex, next.ShadowColorHex, StringComparison.Ordinal) &&
                 string.Equals(prev.BackgroundGradientColor1Hex, next.BackgroundGradientColor1Hex, StringComparison.Ordinal) &&
                 string.Equals(prev.BackgroundGradientColor2Hex, next.BackgroundGradientColor2Hex, StringComparison.Ordinal) &&
                 string.Equals(prev.BackgroundColorHex, next.BackgroundColorHex, StringComparison.Ordinal) &&

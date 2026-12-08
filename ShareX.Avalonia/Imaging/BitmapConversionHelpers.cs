@@ -156,59 +156,66 @@ namespace ShareX.AvaloniaUI.Imaging
                     skBitmap.ColorType == SKColorType.Bgra8888 &&
                     (skBitmap.AlphaType == SKAlphaType.Opaque || skBitmap.AlphaType == SKAlphaType.Premul))
                 {
-                    int srcStride = skBitmap.RowBytes;
-                    int dstStride = locked.RowBytes;
-                    int rowBytes = checked(width * 4);
-                    byte* srcBase = (byte*)srcBasePtr;
-                    byte* dstBase = (byte*)locked.Address;
-
-                    if (skBitmap.AlphaType == SKAlphaType.Premul)
+                    try
                     {
-                        if (srcStride == dstStride && srcStride == rowBytes)
+                        int srcStride = skBitmap.RowBytes;
+                        int dstStride = locked.RowBytes;
+                        int rowBytes = checked(width * 4);
+                        byte* srcBase = (byte*)srcBasePtr;
+                        byte* dstBase = (byte*)locked.Address;
+
+                        if (skBitmap.AlphaType == SKAlphaType.Premul)
                         {
-                            long total = (long)rowBytes * height;
-                            Buffer.MemoryCopy(srcBase, dstBase, total, total);
-                        }
-                        else
-                        {
-                            for (int y = 0; y < height; y++)
+                            if (srcStride == dstStride && srcStride == rowBytes)
                             {
-                                Buffer.MemoryCopy(srcBase + (long)y * srcStride, dstBase + (long)y * dstStride, dstStride, rowBytes);
+                                long total = (long)rowBytes * height;
+                                Buffer.MemoryCopy(srcBase, dstBase, total, total);
+                            }
+                            else
+                            {
+                                for (int y = 0; y < height; y++)
+                                {
+                                    Buffer.MemoryCopy(srcBase + (long)y * srcStride, dstBase + (long)y * dstStride, dstStride, rowBytes);
+                                }
+                            }
+                            return bitmap;
+                        }
+
+                        // Single-pass Bgra8888 Opaque -> Premul copy forcing alpha=255 via AVX2/SSE2.
+                        System.Runtime.Intrinsics.Vector256<uint> alpha256 = System.Runtime.Intrinsics.Vector256.Create(0xFF000000u);
+                        System.Runtime.Intrinsics.Vector128<uint> alpha128 = System.Runtime.Intrinsics.Vector128.Create(0xFF000000u);
+                        for (int y = 0; y < height; y++)
+                        {
+                            uint* sRow = (uint*)(srcBase + (long)y * srcStride);
+                            uint* dRow = (uint*)(dstBase + (long)y * dstStride);
+                            int x = 0;
+                            if (System.Runtime.Intrinsics.X86.Avx2.IsSupported)
+                            {
+                                for (; x <= width - 8; x += 8)
+                                {
+                                    var v = System.Runtime.Intrinsics.X86.Avx.LoadVector256(sRow + x);
+                                    System.Runtime.Intrinsics.X86.Avx.Store(dRow + x, System.Runtime.Intrinsics.X86.Avx2.Or(v, alpha256));
+                                }
+                            }
+                            if (System.Runtime.Intrinsics.X86.Sse2.IsSupported)
+                            {
+                                for (; x <= width - 4; x += 4)
+                                {
+                                    var v = System.Runtime.Intrinsics.X86.Sse2.LoadVector128(sRow + x);
+                                    System.Runtime.Intrinsics.X86.Sse2.Store(dRow + x, System.Runtime.Intrinsics.X86.Sse2.Or(v, alpha128));
+                                }
+                            }
+                            for (; x < width; x++)
+                            {
+                                dRow[x] = sRow[x] | 0xFF000000u;
                             }
                         }
                         return bitmap;
                     }
-
-                    // Single-pass Bgra8888 Opaque -> Premul copy forcing alpha=255 via AVX2/SSE2.
-                    System.Runtime.Intrinsics.Vector256<uint> alpha256 = System.Runtime.Intrinsics.Vector256.Create(0xFF000000u);
-                    System.Runtime.Intrinsics.Vector128<uint> alpha128 = System.Runtime.Intrinsics.Vector128.Create(0xFF000000u);
-                    for (int y = 0; y < height; y++)
+                    finally
                     {
-                        uint* sRow = (uint*)(srcBase + (long)y * srcStride);
-                        uint* dRow = (uint*)(dstBase + (long)y * dstStride);
-                        int x = 0;
-                        if (System.Runtime.Intrinsics.X86.Avx2.IsSupported)
-                        {
-                            for (; x <= width - 8; x += 8)
-                            {
-                                var v = System.Runtime.Intrinsics.X86.Avx.LoadVector256(sRow + x);
-                                System.Runtime.Intrinsics.X86.Avx.Store(dRow + x, System.Runtime.Intrinsics.X86.Avx2.Or(v, alpha256));
-                            }
-                        }
-                        if (System.Runtime.Intrinsics.X86.Sse2.IsSupported)
-                        {
-                            for (; x <= width - 4; x += 4)
-                            {
-                                var v = System.Runtime.Intrinsics.X86.Sse2.LoadVector128(sRow + x);
-                                System.Runtime.Intrinsics.X86.Sse2.Store(dRow + x, System.Runtime.Intrinsics.X86.Sse2.Or(v, alpha128));
-                            }
-                        }
-                        for (; x < width; x++)
-                        {
-                            dRow[x] = sRow[x] | 0xFF000000u;
-                        }
+                        GC.KeepAlive(skBitmap);
                     }
-                    return bitmap;
                 }
 
                 using SKPixmap pixels = skBitmap.PeekPixels();

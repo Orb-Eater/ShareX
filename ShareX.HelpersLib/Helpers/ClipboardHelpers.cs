@@ -219,8 +219,10 @@ namespace ShareX.HelpersLib
         internal sealed class PreparedClipboardImage : IDisposable
         {
             internal IntPtr PngHandle;
+            internal int PngByteLength;
             internal IntPtr DibHandle;
             internal int DibByteLength;
+            internal int CacheEpoch = WindowsClipboard.CurrentCacheEpoch;
             internal IntPtr HtmlHandle;
             internal ArraySegment<byte> Png;
             internal bool ReusableForDefaultSave;
@@ -231,10 +233,10 @@ namespace ShareX.HelpersLib
             public void Dispose()
             {
                 if (HtmlHandle != IntPtr.Zero) { WindowsClipboard.FreeHGlobal(HtmlHandle); HtmlHandle = IntPtr.Zero; }
-                if (PngHandle != IntPtr.Zero) { WindowsClipboard.FreeHGlobal(PngHandle); PngHandle = IntPtr.Zero; }
+                if (PngHandle != IntPtr.Zero) { WindowsClipboard.FreeHGlobal(PngHandle); PngHandle = IntPtr.Zero; PngByteLength = 0; }
                 if (DibHandle != IntPtr.Zero)
                 {
-                    WindowsClipboard.ReturnUnusedOrFreeDibHGlobal(DibHandle, DibByteLength);
+                    WindowsClipboard.ReturnUnusedOrFreeDibHGlobal(DibHandle, DibByteLength, CacheEpoch);
                     DibHandle = IntPtr.Zero;
                     DibByteLength = 0;
                 }
@@ -287,6 +289,7 @@ namespace ShareX.HelpersLib
                 DibHandle = dibHandle,
                 DibByteLength = dibBytes,
                 PngHandle = pngHandle,
+                PngByteLength = pngBytes,
                 ReusableForDefaultSave = true,
                 Size = $"{width}x{height}"
             };
@@ -308,6 +311,7 @@ namespace ShareX.HelpersLib
         internal static void AttachDirectPngHGlobal(PreparedClipboardImage image, IntPtr pngHandle, int pngBytes, int dibBytes)
         {
             image.PngHandle = pngHandle;
+            image.PngByteLength = pngBytes;
             image.ReusableForDefaultSave = true;
             image.Formats = $"DIB {(dibBytes + 1023) / 1024} KB + PNG {(pngBytes + 1023) / 1024} KB" +
                 (image.HtmlHandle != IntPtr.Zero ? " + HTML" : "");
@@ -327,6 +331,7 @@ namespace ShareX.HelpersLib
                         image.Png = seg;
                     }
                     image.PngHandle = WindowsClipboard.AllocHGlobal(sharedPng.Span);
+                    image.PngByteLength = sharedPng.Length;
                     image.ReusableForDefaultSave = true;
                 }
                 else
@@ -336,6 +341,7 @@ namespace ShareX.HelpersLib
                     SkiaImageHelpers.SavePNG(img, stream, isOpaque ? PNGBitDepth.Bit24 : PNGBitDepth.Automatic, long.MaxValue, FastClipboardPngOptions);
                     stream.TryGetBuffer(out image.Png);
                     image.PngHandle = WindowsClipboard.AllocHGlobal(image.Png.AsSpan());
+                    image.PngByteLength = image.Png.Count;
                     image.ReusableForDefaultSave = false;
                 }
 

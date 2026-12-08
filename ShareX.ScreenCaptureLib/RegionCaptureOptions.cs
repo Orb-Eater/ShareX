@@ -80,7 +80,12 @@ namespace ShareX.ScreenCaptureLib
             RegionCaptureOptions clone = (RegionCaptureOptions)MemberwiseClone();
             if (ToolbarItems != null)
             {
-                clone.ToolbarItems = new List<ImageEditorToolbarItemOptions>(ToolbarItems);
+                List<ImageEditorToolbarItemOptions> items = new List<ImageEditorToolbarItemOptions>(ToolbarItems.Count);
+                for (int i = 0; i < ToolbarItems.Count; i++)
+                {
+                    items.Add(ToolbarItems[i]?.CloneSafe());
+                }
+                clone.ToolbarItems = items;
             }
             return clone;
         }

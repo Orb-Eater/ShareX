@@ -168,7 +168,7 @@ namespace ShareX.HelpersLib
         {
             if (!IsVisible || image == null) return;
             Point position = new(DrawPosition.X - offset.X, DrawPosition.Y - offset.Y);
-            const int maxCursorExtent = 256;
+            const int maxCursorExtent = 512;
             int cw = Size.Width > 0 ? Size.Width : maxCursorExtent;
             int ch = Size.Height > 0 ? Size.Height : maxCursorExtent;
             if (position.X + cw <= 0 || position.Y + ch <= 0 || position.X >= image.Width || position.Y >= image.Height)

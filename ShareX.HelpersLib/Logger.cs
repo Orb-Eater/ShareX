@@ -75,36 +75,41 @@ namespace ShareX.HelpersLib
             lock (loggerLock)
             {
                 StringBuilder fileBatch = null;
-                while (messageQueue.TryDequeue(out string message))
+                try
                 {
-                    if (DebugWrite)
+                    while (messageQueue.TryDequeue(out string message))
                     {
-                        Debug.Write(message);
-                    }
+                        if (DebugWrite)
+                        {
+                            Debug.Write(message);
+                        }
 
-                    if (StringWrite && sbMessages != null)
-                    {
-                        sbMessages.Append(message);
-                    }
+                        if (StringWrite && sbMessages != null)
+                        {
+                            sbMessages.Append(message);
+                        }
 
-                    if (FileWrite && !string.IsNullOrEmpty(LogFilePath))
-                    {
-                        fileBatch ??= new StringBuilder(message.Length * 2);
-                        fileBatch.Append(message);
-                    }
+                        if (FileWrite && !string.IsNullOrEmpty(LogFilePath))
+                        {
+                            fileBatch ??= new StringBuilder(message.Length * 2);
+                            fileBatch.Append(message);
+                        }
 
-                    OnMessageAdded(message);
+                        OnMessageAdded(message);
+                    }
                 }
-
-                if (fileBatch != null && fileBatch.Length > 0 && FileWrite && !string.IsNullOrEmpty(LogFilePath))
+                finally
                 {
-                    try
+                    if (fileBatch != null && fileBatch.Length > 0 && FileWrite && !string.IsNullOrEmpty(LogFilePath))
                     {
-                        File.AppendAllText(LogFilePath, fileBatch.ToString(), Encoding.UTF8);
-                    }
-                    catch (Exception e)
-                    {
-                        Debug.WriteLine(e);
+                        try
+                        {
+                            File.AppendAllText(LogFilePath, fileBatch.ToString(), Encoding.UTF8);
+                        }
+                        catch (Exception e)
+                        {
+                            Debug.WriteLine(e);
+                        }
                     }
                 }
             }
@@ -117,13 +122,13 @@ namespace ShareX.HelpersLib
                 do
                 {
                     ProcessMessageQueue();
-                    Volatile.Write(ref asyncDrainScheduled, 0);
+                    Interlocked.Exchange(ref asyncDrainScheduled, 0);
                 }
                 while (!messageQueue.IsEmpty && Interlocked.CompareExchange(ref asyncDrainScheduled, 1, 0) == 0);
             }
             catch
             {
-                Volatile.Write(ref asyncDrainScheduled, 0);
+                Interlocked.Exchange(ref asyncDrainScheduled, 0);
             }
         }
 
@@ -138,7 +143,11 @@ namespace ShareX.HelpersLib
                 {
                     if (Interlocked.CompareExchange(ref asyncDrainScheduled, 1, 0) == 0)
                     {
-                        ThreadPool.UnsafeQueueUserWorkItem(static state => ((Logger)state).DrainMessageQueueWorker(), this, preferLocal: false);
+                        if (!ThreadPool.UnsafeQueueUserWorkItem(static state => ((Logger)state).DrainMessageQueueWorker(), this, preferLocal: false))
+                        {
+                            Interlocked.Exchange(ref asyncDrainScheduled, 0);
+                            ProcessMessageQueue();
+                        }
                     }
                 }
                 else

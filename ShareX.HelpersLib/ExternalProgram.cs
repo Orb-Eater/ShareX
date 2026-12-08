@@ -54,6 +54,13 @@ namespace ShareX.HelpersLib
             Path = path;
         }
 
+        public ExternalProgram CloneSafe()
+        {
+            ExternalProgram clone = (ExternalProgram)MemberwiseClone();
+            clone.pendingInputFilePath = null;
+            return clone;
+        }
+
         public string GetFullPath()
         {
             return FileHelpers.ExpandFolderVariables(Path);

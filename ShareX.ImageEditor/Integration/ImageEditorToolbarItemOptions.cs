@@ -41,5 +41,7 @@ namespace ShareX.ImageEditor.Integration
 
         /// <summary>Alternate shortcut. Null means the item's default, so older settings pick up the ShareX 21 numpad keys.</summary>
         public string? SecondaryHotkey { get; set; }
+
+        public ImageEditorToolbarItemOptions CloneSafe() => (ImageEditorToolbarItemOptions)MemberwiseClone();
     }
 }

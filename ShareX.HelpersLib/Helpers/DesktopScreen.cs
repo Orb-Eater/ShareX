@@ -27,43 +27,44 @@ using ShareX.AvaloniaUI.Integration;
 using System;
 using System.Drawing;
 using System.Linq;
+using System.Threading;
 
 namespace ShareX.HelpersLib;
 
-/// <summary>A display snapshot in physical pixels, matching screenshot coordinates.</summary>
+/// <summary>A display bounds snapshot in physical pixels, with monitor names resolved lazily on demand.</summary>
 public sealed class DesktopScreen
 {
     private readonly Avalonia.Platform.Screen _screen;
     private string _deviceName;
-    private bool _deviceNameLoaded;
+    private int _deviceNameLoaded;
     private string _displayName;
-    private bool _displayNameLoaded;
+    private int _displayNameLoaded;
 
     public Rectangle Bounds { get; }
     public Rectangle WorkingArea { get; }
     public bool Primary { get; }
-    /// <summary>Windows device name, such as \\.\DISPLAY2; null on other platforms.</summary>
+    /// <summary>Windows device name, such as \\.\DISPLAY2; null on other platforms (resolved lazily on first read).</summary>
     public string DeviceName
     {
         get
         {
-            if (!_deviceNameLoaded)
+            if (Volatile.Read(ref _deviceNameLoaded) == 0)
             {
                 _deviceName = GetDeviceName(_screen);
-                _deviceNameLoaded = true;
+                Volatile.Write(ref _deviceNameLoaded, 1);
             }
             return _deviceName;
         }
     }
-    /// <summary>Monitor model name; several monitors can share it.</summary>
+    /// <summary>Monitor model name; several monitors can share it (resolved lazily on first read).</summary>
     public string DisplayName
     {
         get
         {
-            if (!_displayNameLoaded)
+            if (Volatile.Read(ref _displayNameLoaded) == 0)
             {
                 _displayName = _screen?.DisplayName;
-                _displayNameLoaded = true;
+                Volatile.Write(ref _displayNameLoaded, 1);
             }
             return _displayName;
         }

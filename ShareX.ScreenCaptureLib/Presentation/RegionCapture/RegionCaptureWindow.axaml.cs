@@ -139,11 +139,11 @@ public partial class RegionCaptureWindow : Window
     private DxgiGpuDesktopSnapshot? _deferredParkGpuSnapshot;
     private List<DxgiPreviewResource>? _deferredParkReplacements;
     private SKBitmap? _deferredParkScreenshot;
-    private bool _deferredParkNeedsWorkspaceReset;
+    private int _deferredParkNeedsWorkspaceReset;
     private int _deferredParkTicket;
 
     internal bool HasDeferredParkCleanup =>
-        _deferredParkNeedsWorkspaceReset ||
+        Volatile.Read(ref _deferredParkNeedsWorkspaceReset) != 0 ||
         Volatile.Read(ref _deferredParkScreenshot) != null ||
         Volatile.Read(ref _deferredParkReplacements) != null ||
         Volatile.Read(ref _deferredParkGpuSource) != null ||
@@ -280,16 +280,11 @@ public partial class RegionCaptureWindow : Window
         Opened += OnOpened;
     }
 
-    /// <summary>
-    /// Pre-resizes a parked idle-trimmed (1x1) hidden window back to the incoming capture's physical bounds
-    /// while DXGI acquisition runs concurrently on a background thread.
-    /// </summary>
     internal void CompleteDeferredParkCleanup(bool uiThreadAvailable = true)
     {
         Interlocked.Increment(ref _deferredParkTicket);
-        if (uiThreadAvailable && _deferredParkNeedsWorkspaceReset)
+        if (uiThreadAvailable && Interlocked.Exchange(ref _deferredParkNeedsWorkspaceReset, 0) != 0)
         {
-            _deferredParkNeedsWorkspaceReset = false;
             if (!_disposed)
             {
                 try
@@ -309,6 +304,10 @@ public partial class RegionCaptureWindow : Window
         Interlocked.Exchange(ref _deferredParkGpuSnapshot, null)?.Dispose();
     }
 
+    /// <summary>
+    /// Pre-resizes a parked idle-trimmed (1x1) hidden window back to the incoming capture's physical bounds
+    /// while DXGI acquisition runs concurrently on a background thread.
+    /// </summary>
     internal void PreResizeFromIdleTrim(DrawingRectangle bounds)
     {
         CompleteDeferredParkCleanup();
@@ -1710,6 +1709,7 @@ public partial class RegionCaptureWindow : Window
                 {
                     Buffer.MemoryCopy(sBase + (long)y * srcStride, dBase + (long)y * dstStride, dstStride, copyBytes);
                 }
+                GC.KeepAlive(cursor);
             }
             else
             {
@@ -4462,7 +4462,7 @@ public partial class RegionCaptureWindow : Window
             // Drain any earlier un-executed deferred cleanup before stashing this session's teardown.
             CompleteDeferredParkCleanup();
 
-            _deferredParkNeedsWorkspaceReset = _workspacePrepared;
+            Volatile.Write(ref _deferredParkNeedsWorkspaceReset, _workspacePrepared ? 1 : 0);
             _workspacePrepared = false;
             _deferredParkScreenshot = !_workspaceOwnsScreenshot ? _request?.Screenshot : null;
             _workspaceOwnsScreenshot = false;
@@ -4471,6 +4471,11 @@ public partial class RegionCaptureWindow : Window
             _deferredParkGpuSnapshot = Interlocked.Exchange(ref _gpuSnapshot, null);
             _request = null;
             IsParkedForReuse = true;
+            if (result == null)
+            {
+                // Cancelled capture: no WorkerTask or clipboard Commit follows, so tear down immediately in-place.
+                CompleteDeferredParkCleanup();
+            }
         }
         catch (Exception ex)
         {
@@ -4491,17 +4496,7 @@ public partial class RegionCaptureWindow : Window
             // When a capture result is handed off, defer ANGLE/EGL surface teardown until WorkerTask signals post-capture
             // completion (with a 25 ms fallback for direct callers) so UI-thread clipboard Commit never stalls behind EGL teardown.
             int ticket = Interlocked.Increment(ref _deferredParkTicket);
-            if (result == null)
-            {
-                Avalonia.Threading.Dispatcher.UIThread.Post(() =>
-                {
-                    if (Volatile.Read(ref _deferredParkTicket) == ticket)
-                    {
-                        CompleteDeferredParkCleanup();
-                    }
-                }, Avalonia.Threading.DispatcherPriority.Background);
-            }
-            else
+            if (result != null)
             {
                 ScheduleFallbackDeferredParkCleanup(ticket);
             }
@@ -4509,13 +4504,7 @@ public partial class RegionCaptureWindow : Window
             if (!_completionSource.TrySetResult(result))
             {
                 result?.Image.Dispose();
-                Avalonia.Threading.Dispatcher.UIThread.Post(() =>
-                {
-                    if (Volatile.Read(ref _deferredParkTicket) == ticket)
-                    {
-                        CompleteDeferredParkCleanup();
-                    }
-                }, Avalonia.Threading.DispatcherPriority.Background);
+                CompleteDeferredParkCleanup();
             }
         }
     }

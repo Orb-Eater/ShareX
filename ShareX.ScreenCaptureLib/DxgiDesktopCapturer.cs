@@ -193,8 +193,6 @@ public static unsafe partial class DxgiDesktopCapturer
     private static Rectangle _cursorExtent;
     // Whether the bitmap size, doubled, covers how big Windows draws the cursor in this capture (see ResetCursorExtentLocked).
     private static bool _cursorImageExtentTrusted;
-    private static int _cachedCursorDpiGeneration = -1;
-    private static bool _cachedCursorDpiExtentOk;
 
     [DllImport("user32.dll")]
     private static extern uint GetDpiForSystem();
@@ -230,13 +228,6 @@ public static unsafe partial class DxgiDesktopCapturer
                 return;
             }
 
-            int gen = Volatile.Read(ref _generation);
-            if (_cachedCursorDpiGeneration == gen)
-            {
-                _cursorImageExtentTrusted = _cachedCursorDpiExtentOk;
-                return;
-            }
-
             uint systemDpi = GetDpiForSystem();
             uint maxDpi = 0;
             bool allRead = true;
@@ -254,10 +245,7 @@ public static unsafe partial class DxgiDesktopCapturer
                 return true;
             }, IntPtr.Zero);
 
-            bool dpiOk = allRead && systemDpi > 0 && maxDpi > 0 && maxDpi <= systemDpi * CursorImageScale;
-            _cachedCursorDpiGeneration = gen;
-            _cachedCursorDpiExtentOk = dpiOk;
-            _cursorImageExtentTrusted = dpiOk;
+            _cursorImageExtentTrusted = allRead && systemDpi > 0 && maxDpi > 0 && maxDpi <= systemDpi * CursorImageScale;
         }
         catch
         {

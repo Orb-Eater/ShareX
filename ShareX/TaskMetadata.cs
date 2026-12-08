@@ -67,6 +67,12 @@ namespace ShareX
         internal bool ImageIsKnownOpaque { get; set; }
         internal bool ForceTiffAndCopyFile { get; set; }
         internal Func<bool> IsCurrentTiffCapture { get; set; }
+        internal long ExecuteStartTimestamp { get; set; }
+        internal long ExecuteEndTimestamp { get; set; }
+        internal double PngEncodeAndDibMs { get; set; }
+        internal double DiskFlushCloseMs { get; set; }
+        internal double ClipboardBufferMs { get; set; }
+        internal double ClipboardCommitMs { get; set; }
 
         private Action<string, bool> fileSavedCallback;
 

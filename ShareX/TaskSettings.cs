@@ -165,20 +165,92 @@ namespace ShareX
             return taskSettings;
         }
 
+        private static bool CanFastCloneLocalScreenshot(TaskSettings ts)
+        {
+            if (ts == null || ts.WatchFolderEnabled) return false;
+            switch (ts.Job)
+            {
+                case HotkeyType.None:
+                case HotkeyType.PrintScreen:
+                case HotkeyType.ActiveWindow:
+                case HotkeyType.ActiveMonitor:
+                case HotkeyType.CustomRegion:
+                case HotkeyType.RectangleRegion:
+                case HotkeyType.RectangleTransparent:
+                case HotkeyType.LastRegion:
+                    break;
+                default:
+                    return false;
+            }
+
+            TaskSettings defaultTs = ApplicationState.DefaultTaskSettings;
+            AfterCaptureTasks effectiveAfterCapture = (ts.UseDefaultAfterCaptureJob && defaultTs != null)
+                ? defaultTs.AfterCaptureJob
+                : ts.AfterCaptureJob;
+
+            const AfterCaptureTasks deepCopyRequiredAfterCapture =
+                AfterCaptureTasks.AddImageEffects |
+                AfterCaptureTasks.PerformActions |
+                AfterCaptureTasks.UploadImageToHost |
+                AfterCaptureTasks.DoOCR |
+                AfterCaptureTasks.AnalyzeImage |
+                AfterCaptureTasks.ScanQRCode;
+
+            if ((effectiveAfterCapture & deepCopyRequiredAfterCapture) != 0)
+            {
+                return false;
+            }
+
+            TaskSettingsImage effectiveImg = (ts.UseDefaultImageSettings && defaultTs != null)
+                ? defaultTs.ImageSettings
+                : ts.ImageSettings;
+            if (effectiveImg != null && effectiveImg.ShowImageEffectsWindowAfterCapture)
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        private static List<ExternalProgram> CloneExternalProgramsList(List<ExternalProgram> source)
+        {
+            if (source == null) return null;
+            List<ExternalProgram> copy = new List<ExternalProgram>(source.Count);
+            for (int i = 0; i < source.Count; i++)
+            {
+                copy.Add(source[i]?.CloneSafe());
+            }
+            return copy;
+        }
+
         public static TaskSettings GetSafeTaskSettings(TaskSettings taskSettings)
         {
             TaskSettings safeTaskSettings;
 
-            if (taskSettings.IsUsingDefaultSettings && ApplicationState.DefaultTaskSettings != null)
+            if (CanFastCloneLocalScreenshot(taskSettings))
             {
-                safeTaskSettings = ApplicationState.DefaultTaskSettings.CloneSafe();
+                if (taskSettings.IsUsingDefaultSettings && ApplicationState.DefaultTaskSettings != null)
+                {
+                    safeTaskSettings = ApplicationState.DefaultTaskSettings.CloneSafe();
+                    safeTaskSettings.Description = taskSettings.Description;
+                    safeTaskSettings.Job = taskSettings.Job;
+                }
+                else
+                {
+                    safeTaskSettings = taskSettings.CloneSafe();
+                    safeTaskSettings.SetDefaultSettings(useFastClone: true);
+                }
+            }
+            else if (taskSettings.IsUsingDefaultSettings && ApplicationState.DefaultTaskSettings != null)
+            {
+                safeTaskSettings = ApplicationState.DefaultTaskSettings.Copy();
                 safeTaskSettings.Description = taskSettings.Description;
                 safeTaskSettings.Job = taskSettings.Job;
             }
             else
             {
-                safeTaskSettings = taskSettings.CloneSafe();
-                safeTaskSettings.SetDefaultSettings();
+                safeTaskSettings = taskSettings.Copy();
+                safeTaskSettings.SetDefaultSettings(useFastClone: false);
             }
 
             safeTaskSettings.TaskSettingsReference = taskSettings;
@@ -194,16 +266,21 @@ namespace ShareX
             clone.UploadSettings = UploadSettings?.CloneSafe();
             clone.ToolsSettings = ToolsSettings?.CloneSafe();
             clone.AdvancedSettings = AdvancedSettings?.CloneSafe();
-            if (ExternalPrograms != null) clone.ExternalPrograms = new List<ExternalProgram>(ExternalPrograms);
+            if (ExternalPrograms != null) clone.ExternalPrograms = CloneExternalProgramsList(ExternalPrograms);
             if (WatchFolderList != null) clone.WatchFolderList = new List<WatchFolderSettings>(WatchFolderList);
             return clone;
         }
 
-        public void SetDefaultSettings()
+        public void SetDefaultSettings() => SetDefaultSettings(useFastClone: false);
+
+        internal void SetDefaultSettings(bool useFastClone)
         {
-            TaskSettings defaultTaskSettings = ApplicationState.DefaultTaskSettings;
-            if (defaultTaskSettings != null)
+            if (ApplicationState.DefaultTaskSettings != null)
             {
+                TaskSettings defaultTaskSettings = useFastClone
+                    ? ApplicationState.DefaultTaskSettings
+                    : ApplicationState.DefaultTaskSettings.Copy();
+
                 if (UseDefaultAfterCaptureJob)
                 {
                     AfterCaptureJob = defaultTaskSettings.AfterCaptureJob;
@@ -227,39 +304,39 @@ namespace ShareX
 
                 if (UseDefaultGeneralSettings)
                 {
-                    GeneralSettings = defaultTaskSettings.GeneralSettings?.CloneSafe();
+                    GeneralSettings = useFastClone ? defaultTaskSettings.GeneralSettings?.CloneSafe() : defaultTaskSettings.GeneralSettings;
                 }
 
                 if (UseDefaultImageSettings)
                 {
-                    ImageSettings = defaultTaskSettings.ImageSettings?.CloneSafe();
+                    ImageSettings = useFastClone ? defaultTaskSettings.ImageSettings?.CloneSafe() : defaultTaskSettings.ImageSettings;
                 }
 
                 if (UseDefaultCaptureSettings)
                 {
-                    CaptureSettings = defaultTaskSettings.CaptureSettings?.CloneSafe();
+                    CaptureSettings = useFastClone ? defaultTaskSettings.CaptureSettings?.CloneSafe() : defaultTaskSettings.CaptureSettings;
                 }
 
                 if (UseDefaultUploadSettings)
                 {
-                    UploadSettings = defaultTaskSettings.UploadSettings?.CloneSafe();
+                    UploadSettings = useFastClone ? defaultTaskSettings.UploadSettings?.CloneSafe() : defaultTaskSettings.UploadSettings;
                 }
 
                 if (UseDefaultActions)
                 {
-                    ExternalPrograms = defaultTaskSettings.ExternalPrograms != null
-                        ? new List<ExternalProgram>(defaultTaskSettings.ExternalPrograms)
-                        : null;
+                    ExternalPrograms = useFastClone
+                        ? CloneExternalProgramsList(defaultTaskSettings.ExternalPrograms)
+                        : defaultTaskSettings.ExternalPrograms;
                 }
 
                 if (UseDefaultToolsSettings)
                 {
-                    ToolsSettings = defaultTaskSettings.ToolsSettings?.CloneSafe();
+                    ToolsSettings = useFastClone ? defaultTaskSettings.ToolsSettings?.CloneSafe() : defaultTaskSettings.ToolsSettings;
                 }
 
                 if (UseDefaultAdvancedSettings)
                 {
-                    AdvancedSettings = defaultTaskSettings.AdvancedSettings?.CloneSafe();
+                    AdvancedSettings = useFastClone ? defaultTaskSettings.AdvancedSettings?.CloneSafe() : defaultTaskSettings.AdvancedSettings;
                 }
             }
         }
@@ -557,7 +634,9 @@ namespace ShareX
 
         internal TaskSettingsTools CloneSafe()
         {
-            return (TaskSettingsTools)MemberwiseClone();
+            TaskSettingsTools clone = (TaskSettingsTools)MemberwiseClone();
+            clone.ImageEditorOptions = ImageEditorOptions?.CloneSafe();
+            return clone;
         }
     }
 

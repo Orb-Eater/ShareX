@@ -86,6 +86,8 @@ public static class SimHarnessGuard
 
     private static string? _virtualClipboardText;
     private static byte[]? _virtualClipboardPng;
+    private static IntPtr _virtualClipboardPngHGlobal;
+    private static int _virtualClipboardPngHGlobalLength;
     private static string[]? _virtualClipboardFiles;
     private static string _lastVirtualClipboardFormats = "";
     private static long _lastVirtualClipboardBytes;
@@ -130,11 +132,22 @@ public static class SimHarnessGuard
         Interlocked.Exchange(ref _cloakVerificationFailedCount, 0);
         lock (ClipboardLock)
         {
+            FreeVirtualPngHGlobalLocked();
             _virtualClipboardText = null;
             _virtualClipboardPng = null;
             _virtualClipboardFiles = null;
             _lastVirtualClipboardFormats = "";
             _lastVirtualClipboardBytes = 0;
+        }
+    }
+
+    private static void FreeVirtualPngHGlobalLocked()
+    {
+        if (_virtualClipboardPngHGlobal != IntPtr.Zero)
+        {
+            GlobalFree(_virtualClipboardPngHGlobal);
+            _virtualClipboardPngHGlobal = IntPtr.Zero;
+            _virtualClipboardPngHGlobalLength = 0;
         }
     }
 
@@ -149,6 +162,7 @@ public static class SimHarnessGuard
     {
         lock (ClipboardLock)
         {
+            FreeVirtualPngHGlobalLocked();
             _virtualClipboardText = null;
             _virtualClipboardPng = null;
             _virtualClipboardFiles = null;
@@ -164,6 +178,7 @@ public static class SimHarnessGuard
         if (string.IsNullOrEmpty(text)) return false;
         lock (ClipboardLock)
         {
+            FreeVirtualPngHGlobalLocked();
             _virtualClipboardText = text;
             _virtualClipboardPng = null;
             _virtualClipboardFiles = null;
@@ -186,6 +201,7 @@ public static class SimHarnessGuard
         if ((pngBytes == null || pngBytes.Length == 0) && totalBytes <= 0) return false;
         lock (ClipboardLock)
         {
+            FreeVirtualPngHGlobalLocked();
             _virtualClipboardText = null;
             _virtualClipboardPng = pngBytes != null ? (byte[])pngBytes.Clone() : null;
             _virtualClipboardFiles = null;
@@ -205,8 +221,33 @@ public static class SimHarnessGuard
             {
                 return false;
             }
+            FreeVirtualPngHGlobalLocked();
             _virtualClipboardText = null;
             _virtualClipboardPng = pngBytes != null ? (byte[])pngBytes.Clone() : null;
+            _virtualClipboardFiles = null;
+            _lastVirtualClipboardFormats = formats ?? "";
+            _lastVirtualClipboardBytes = totalBytes;
+            Interlocked.Increment(ref _clipboardVirtualWriteCount);
+            Interlocked.Increment(ref _clipboardVirtualSequence);
+            return true;
+        }
+    }
+
+    public static bool TryCommitVirtualClipboardImageHGlobal(uint expectedSequence, ref IntPtr pngHGlobal, int pngByteLength, string formats, long totalBytes)
+    {
+        if (pngHGlobal == IntPtr.Zero || pngByteLength <= 0) return false;
+        lock (ClipboardLock)
+        {
+            if (unchecked((uint)Volatile.Read(ref _clipboardVirtualSequence)) != expectedSequence)
+            {
+                return false;
+            }
+            FreeVirtualPngHGlobalLocked();
+            _virtualClipboardText = null;
+            _virtualClipboardPng = null;
+            _virtualClipboardPngHGlobal = pngHGlobal;
+            _virtualClipboardPngHGlobalLength = pngByteLength;
+            pngHGlobal = IntPtr.Zero;
             _virtualClipboardFiles = null;
             _lastVirtualClipboardFormats = formats ?? "";
             _lastVirtualClipboardBytes = totalBytes;
@@ -219,7 +260,31 @@ public static class SimHarnessGuard
     public static byte[]? VirtualClipboardGetImage()
     {
         Interlocked.Increment(ref _clipboardVirtualReadCount);
-        lock (ClipboardLock) { return _virtualClipboardPng != null ? (byte[])_virtualClipboardPng.Clone() : null; }
+        lock (ClipboardLock)
+        {
+            if (_virtualClipboardPng != null)
+            {
+                return (byte[])_virtualClipboardPng.Clone();
+            }
+            if (_virtualClipboardPngHGlobal != IntPtr.Zero && _virtualClipboardPngHGlobalLength > 0)
+            {
+                IntPtr ptr = GlobalLock(_virtualClipboardPngHGlobal);
+                if (ptr != IntPtr.Zero)
+                {
+                    try
+                    {
+                        byte[] copy = new byte[_virtualClipboardPngHGlobalLength];
+                        Marshal.Copy(ptr, copy, 0, _virtualClipboardPngHGlobalLength);
+                        return copy;
+                    }
+                    finally
+                    {
+                        GlobalUnlock(_virtualClipboardPngHGlobal);
+                    }
+                }
+            }
+            return null;
+        }
     }
 
     public static bool VirtualClipboardSetFiles(string[]? paths, long totalBytes)
@@ -227,6 +292,7 @@ public static class SimHarnessGuard
         if (paths == null || paths.Length == 0) return false;
         lock (ClipboardLock)
         {
+            FreeVirtualPngHGlobalLocked();
             _virtualClipboardText = null;
             _virtualClipboardPng = null;
             _virtualClipboardFiles = (string[])paths.Clone();
@@ -251,7 +317,12 @@ public static class SimHarnessGuard
 
     public static bool VirtualClipboardHasImage()
     {
-        lock (ClipboardLock) { return _virtualClipboardPng is { Length: > 0 } || _lastVirtualClipboardFormats.Contains("DIB", StringComparison.Ordinal); }
+        lock (ClipboardLock)
+        {
+            return _virtualClipboardPng is { Length: > 0 } ||
+                   (_virtualClipboardPngHGlobal != IntPtr.Zero && _virtualClipboardPngHGlobalLength > 0) ||
+                   _lastVirtualClipboardFormats.Contains("DIB", StringComparison.Ordinal);
+        }
     }
 
     public static bool VirtualClipboardHasFiles()
@@ -434,4 +505,14 @@ public static class SimHarnessGuard
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr GlobalLock(IntPtr hMem);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GlobalUnlock(IntPtr hMem);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr GlobalFree(IntPtr hMem);
 }
