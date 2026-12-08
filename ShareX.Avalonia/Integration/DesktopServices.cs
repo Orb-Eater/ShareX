@@ -47,6 +47,16 @@ public static class DesktopServices
     public static IntPtr TryGetCachedServiceWindowHandle() =>
         Volatile.Read(ref _exiting) ? IntPtr.Zero : Volatile.Read(ref _cachedServiceWindowHandle);
 
+    public static bool IsExiting => Volatile.Read(ref _exiting);
+
+    public static void InvalidateCachedServiceWindowHandle(IntPtr staleHandle)
+    {
+        if (staleHandle != IntPtr.Zero)
+        {
+            Interlocked.CompareExchange(ref _cachedServiceWindowHandle, IntPtr.Zero, staleHandle);
+        }
+    }
+
     // Call on the UI thread. A hidden top level supplies clipboard, screens and pickers
     // while ShareX is running only in the notification area.
     public static Window GetWindow(Window? owner = null)
@@ -99,6 +109,7 @@ public static class DesktopServices
                 if (ReferenceEquals(_serviceWindow, created))
                 {
                     Volatile.Write(ref _cachedServiceWindowHandle, IntPtr.Zero);
+                    _serviceWindow = null;
                 }
             };
             _serviceWindow = created;

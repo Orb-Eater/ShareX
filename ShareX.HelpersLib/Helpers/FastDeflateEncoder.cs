@@ -322,7 +322,7 @@ internal static unsafe class FastDeflateEncoder
     internal static int GetMaxCompressedLength(int inputLength)
     {
         if (inputLength <= 0) return 128;
-        int blocks = (inputLength + DefaultBlockSize - 1) / DefaultBlockSize;
+        int blocks = checked((int)(((long)inputLength + DefaultBlockSize - 1L) / DefaultBlockSize));
         int storedChunks = checked(blocks * 4 + 2);
         return checked(inputLength + (storedChunks * 5) + blocks + 128);
     }
@@ -473,6 +473,8 @@ internal static unsafe class FastDeflateEncoder
     [SkipLocalsInit]
     internal static int CompressBand(byte* src, int len, byte* dst, int dstCapacity, WorkerScratch scratch, bool isFinal, bool tightMode = false)
     {
+        if (!BitConverter.IsLittleEndian)
+            throw new PlatformNotSupportedException("FastDeflateEncoder requires a little-endian platform.");
         if (len < 0 || len > MaxSupportedBandLength)
             throw new ArgumentOutOfRangeException(nameof(len));
         if (dstCapacity < GetMaxCompressedLength(len))
@@ -1131,7 +1133,7 @@ internal static unsafe class FastDeflateEncoder
         }
     }
 
-    // Min-heap Huffman tree builder with exact Kraft-inequality length clamping to maxBits (7 or 15).
+    // Min-heap Huffman tree builder with exact Kraft-inequality length clamping to maxBits (7, 14, or 15).
     internal static void BuildCodeLengths(uint* freqs, int count, int maxBits, byte* lens)
     {
         new Span<byte>(lens, count).Clear();

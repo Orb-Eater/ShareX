@@ -50,7 +50,7 @@ namespace ShareX.HelpersLib;
 // ordinary PNG with the same pixels; only the bytes differ from another writer's.
 //
 // "Adaptive" is the "all filters" choice of libpng: Up is evaluated directly into the output row first;
-// rows with average residual > 0.25/byte score all remaining PNG filters (None, Sub, Average, Paeth) in a
+// rows with average residual > upFastLimit (0.25/byte for stride < 6144, 1.5/byte for wider rows) score all remaining PNG filters (None, Sub, Average, Paeth) in a
 // single fused AVX2 pass over the scanline with exact tie-breaking. At fast compression levels (zlib level 1-2,
 // matching ShareX's default ImagePNGCompressionLevel = 1 mapped via ToFastPngLevel), each band compresses with
 // the first-party FastDeflateEncoder (2-way L2-resident hashing, AVX2 RLE, residual-aware short matching,
@@ -122,6 +122,7 @@ public static unsafe class FastPngWriter
         public void Return(WorkerBandContext ctx)
         {
             if (ctx == null) return;
+            ctx.TrimOversized();
             lock (_sync)
             {
                 if (!_retired && _idle.Count < _maxIdle)
@@ -199,9 +200,11 @@ public static unsafe class FastPngWriter
         private int _dibStride;
         private int _dibTotalBytes;
         private int _dibCacheEpoch;
-        private bool _bound;
-        private int _adopted;
-        private int _disposed;
+        private const int StateActive = 0;
+        private const int StateAdopted = 1;
+        private const int StateDisposed = 2;
+        private volatile bool _bound;
+        private int _state;
 
         internal ProgressiveSession(FastPngFilter filter, int level, bool alphaChannel, bool allocDibHGlobal, bool allowContinueAfterReadback = false)
         {
@@ -214,7 +217,7 @@ public static unsafe class FastPngWriter
             _zlibFlags = level < 2 ? (byte)0x01 : level < 6 ? (byte)0x5E : level == 6 ? (byte)0x9C : (byte)0xDA;
         }
 
-        public bool IsBound => _bound && Volatile.Read(ref _adopted) == 0 && Volatile.Read(ref _disposed) == 0;
+        public bool IsBound => _bound && Volatile.Read(ref _state) == StateActive;
         public bool AllowContinueAfterReadback => _allowContinueAfterReadback;
 
         public bool HasReadyWork
@@ -233,7 +236,7 @@ public static unsafe class FastPngWriter
 
         public void BindBitmap(IntPtr pixelsPtr, int rowBytes, long byteCount, int width, int height, bool blueFirst = true, object pixelOwner = null)
         {
-            if (_bound || Volatile.Read(ref _adopted) != 0 || Volatile.Read(ref _disposed) != 0) return;
+            if (_bound || Volatile.Read(ref _state) != StateActive) return;
             if (!CanUseFastDeflate(_level) || width is <= 0 or > MaxSide || height is <= 0 or > MaxSide) return;
             byte* pixels = (byte*)pixelsPtr;
             if (pixels == null || !HasSourceExtent(width, height, rowBytes, byteCount)) return;
@@ -289,7 +292,7 @@ public static unsafe class FastPngWriter
             if (y1 <= y0) return false;
 
             int bStart = Math.Max(0, (int)((long)y0 * bc / h) - 1);
-            int bEnd = Math.Min(bc - 1, (int)((long)(y1 - 1) * bc / h) + 1);
+            int bEnd = Math.Min(bc - 1, (int)((long)y1 * bc / h) + 1);
             bool newlyReady = false;
 
             for (int b = bStart; b <= bEnd; b++)
@@ -331,7 +334,7 @@ public static unsafe class FastPngWriter
         {
             if (!_bound) return false;
             Interlocked.Increment(ref ActiveWorkers);
-            if (Volatile.Read(ref Cancelled) != 0)
+            if (Volatile.Read(ref Cancelled) != 0 || Volatile.Read(ref _state) == StateDisposed)
             {
                 ExitWorker();
                 return false;
@@ -422,7 +425,7 @@ public static unsafe class FastPngWriter
                     bool gotWork = false;
                     for (int spin = 0; spin < 32; spin++)
                     {
-                        if (Volatile.Read(ref Cancelled) != 0) return;
+                        if (Volatile.Read(ref Cancelled) != 0 || Volatile.Read(ref _state) == StateDisposed) return;
                         if (Volatile.Read(ref _readbackComplete) != 0 || HasReadyWork)
                         {
                             gotWork = true;
@@ -492,7 +495,7 @@ public static unsafe class FastPngWriter
         /// </summary>
         public void InvalidateRows(int top, int bottom)
         {
-            if (!_bound || Volatile.Read(ref _adopted) != 0 || bottom <= top) return;
+            if (!_bound || Volatile.Read(ref _state) != StateActive || bottom <= top) return;
             WaitAllWorkersExited();
             int h = _height;
             int bc = _bandCount;
@@ -501,7 +504,8 @@ public static unsafe class FastPngWriter
             if (bottom <= top) return;
 
             int bStart = Math.Max(0, (int)((long)top * bc / h) - 1);
-            int bEnd = Math.Min(bc - 1, (int)((long)(bottom - 1) * bc / h) + 1);
+            int bEnd = Math.Min(bc - 1, (int)((long)bottom * bc / h) + 1);
+            int minInvalidated = int.MaxValue;
             for (int b = bStart; b <= bEnd; b++)
             {
                 int first = (int)((long)h * b / bc);
@@ -516,6 +520,17 @@ public static unsafe class FastPngWriter
                 }
                 _bandClaimed[b] = 0;
                 _bandReady[b] = 0;
+                if (b < minInvalidated) minInvalidated = b;
+            }
+            if (minInvalidated < int.MaxValue)
+            {
+                int target = minInvalidated - 1;
+                while (true)
+                {
+                    int cur = Volatile.Read(ref NextScanBand);
+                    if (cur <= target) break;
+                    if (Interlocked.CompareExchange(ref NextScanBand, target, cur) == cur) break;
+                }
             }
         }
 
@@ -527,7 +542,7 @@ public static unsafe class FastPngWriter
             buffers = null; ctxPool = null; results = null; bandClaimed = null; bandReady = null;
             liveDibHandle = IntPtr.Zero; liveDibPixelsBase = null; liveDibLocked = false; dibStride = 0; dibTotalBytes = 0;
 
-            if (!_bound || Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref Failure) != null || Volatile.Read(ref Cancelled) != 0)
+            if (!_bound || Volatile.Read(ref _state) != StateActive || Volatile.Read(ref Failure) != null || Volatile.Read(ref Cancelled) != 0)
             {
                 return false;
             }
@@ -537,16 +552,17 @@ public static unsafe class FastPngWriter
             {
                 return false;
             }
-            if (Interlocked.CompareExchange(ref _adopted, 1, 0) != 0)
+            if (Interlocked.CompareExchange(ref _state, StateAdopted, StateActive) != StateActive)
             {
                 return false;
             }
 
-            // Re-check Failure/Cancelled/Disposed after marking adopted; workers share Gate/ActiveWorkers/Results directly.
-            if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref Failure) != null || Volatile.Read(ref Cancelled) != 0)
+            // Re-check Failure/Cancelled after claiming exclusive ownership (StateAdopted). On abort, transition to
+            // StateDisposed and release resources here so a concurrent Dispose() that saw StateAdopted cannot leak them.
+            if (Volatile.Read(ref Failure) != null || Volatile.Read(ref Cancelled) != 0)
             {
-                CancelAndWait();
-                Interlocked.Exchange(ref _adopted, 0);
+                Interlocked.Exchange(ref _state, StateDisposed);
+                ReleaseOwnedResources();
                 return false;
             }
 
@@ -565,11 +581,8 @@ public static unsafe class FastPngWriter
             return true;
         }
 
-        public void Dispose()
+        private void ReleaseOwnedResources()
         {
-            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-            if (Volatile.Read(ref _adopted) != 0) return;
-
             CancelAndWait();
             if (_liveDibLocked && _liveDibHandle != IntPtr.Zero)
             {
@@ -581,11 +594,18 @@ public static unsafe class FastPngWriter
                 WindowsClipboard.ReturnUnusedOrFreeDibHGlobal(_liveDibHandle, _dibTotalBytes, _dibCacheEpoch);
                 _liveDibHandle = IntPtr.Zero;
             }
+            _liveDibPixelsBase = null;
             if (_results != null && _buffers != null)
             {
                 _buffers.ReturnBatch(_results);
                 _results = null;
             }
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.CompareExchange(ref _state, StateDisposed, StateActive) != StateActive) return;
+            ReleaseOwnedResources();
         }
     }
 
@@ -865,12 +885,28 @@ public static unsafe class FastPngWriter
     {
         try
         {
-            return File.OpenHandle(filePath, FileMode.Create, FileAccess.Write, FileShare.Read, FileOptions.SequentialScan, preallocationSize);
+            return OpenWithOptionalPrealloc(filePath, preallocationSize);
         }
         catch (DirectoryNotFoundException)
         {
             FileHelpers.CreateDirectoryFromFilePath(filePath);
+            return OpenWithOptionalPrealloc(filePath, preallocationSize);
+        }
+    }
+
+    private static SafeFileHandle OpenWithOptionalPrealloc(string filePath, long preallocationSize)
+    {
+        try
+        {
             return File.OpenHandle(filePath, FileMode.Create, FileAccess.Write, FileShare.Read, FileOptions.SequentialScan, preallocationSize);
+        }
+        catch (NotSupportedException) when (preallocationSize > 0)
+        {
+            return File.OpenHandle(filePath, FileMode.Create, FileAccess.Write, FileShare.Read, FileOptions.SequentialScan, 0);
+        }
+        catch (IOException ex) when (preallocationSize > 0 && ex is not DirectoryNotFoundException && (ex.HResult & 0xFFFF) is not (0x20 or 0x21))
+        {
+            return File.OpenHandle(filePath, FileMode.Create, FileAccess.Write, FileShare.Read, FileOptions.SequentialScan, 0);
         }
     }
 
@@ -1033,6 +1069,7 @@ public static unsafe class FastPngWriter
             results = new Band[bandCount];
         }
         ProgressiveSession liveSession = adopted ? preEncoded : null;
+        bool liveWorkersCleared = liveSession == null;
 
         long tsWriteStart = System.Diagnostics.Stopwatch.GetTimestamp();
         SafeFileHandle fileHandle = null;
@@ -1611,6 +1648,7 @@ public static unsafe class FastPngWriter
                     }
                 }
                 liveSession?.ClearAfterWorkersExited();
+                liveWorkersCleared = true;
 
                 // Unlock CF_DIB only AFTER every worker has exited.
                 if (liveDibLocked && liveDibHandle != IntPtr.Zero)
@@ -1632,6 +1670,14 @@ public static unsafe class FastPngWriter
         }
         finally
         {
+            // Ensure any already-running continuous ProgressiveSession workers exit BEFORE freeing/unlocking
+            // liveDibHandle or returning results[] (e.g. if an allocation throws between TryAdopt and inner try).
+            if (!liveWorkersCleared && liveSession != null)
+            {
+                liveSession.CancelAndWait();
+                liveSession.ClearAfterWorkersExited();
+                liveWorkersCleared = true;
+            }
             if (liveDibLocked && liveDibHandle != IntPtr.Zero)
             {
                 WindowsClipboard.UnlockHGlobal(liveDibHandle);
@@ -2083,6 +2129,13 @@ public static unsafe class FastPngWriter
             cap = nextCap;
             if (old != null) _pool.Return(old, oldCap);
             return next;
+        }
+
+        public void TrimOversized(int maxRetainedBytes = 2 * 1024 * 1024)
+        {
+            if (_rows != null && _rowsCap > maxRetainedBytes) { _pool.Return(_rows, _rowsCap); _rows = null; _rowsCap = 0; }
+            if (_filtered != null && _filteredCap > maxRetainedBytes) { _pool.Return(_filtered, _filteredCap); _filtered = null; _filteredCap = 0; }
+            if (_tempOut != null && _tempOutCap > maxRetainedBytes) { _pool.Return(_tempOut, _tempOutCap); _tempOut = null; _tempOutCap = 0; }
         }
 
         public void Dispose()

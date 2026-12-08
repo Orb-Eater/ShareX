@@ -190,6 +190,7 @@ namespace ShareX.ScreenCaptureLib
                     }
                     else
                     {
+                        progressivePng?.Dispose();
                         CursorData cursorData = new CursorData();
                         cursorData.DrawCursor(bitmap, rect.Location);
                     }

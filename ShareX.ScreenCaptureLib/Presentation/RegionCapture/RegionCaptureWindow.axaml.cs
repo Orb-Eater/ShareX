@@ -2473,10 +2473,6 @@ public partial class RegionCaptureWindow : Window
             return;
         }
 
-        // Prewarm reusable subrect staging texture only once the user initiates a region drag, avoiding
-        // eager 1080p staging commit (~8 MB) on ESC-cancelled overlay opens.
-        _request.GpuSnapshot?.PrewarmSubrectStagingAsync();
-
         if (properties.IsXButton1Pressed)
         {
             RunCaptureAction(_request.RegionCaptureOptions.RegionCaptureActionX1Click, "mouse button 4 click");
@@ -2495,6 +2491,10 @@ public partial class RegionCaptureWindow : Window
         {
             return;
         }
+
+        // Prewarm reusable subrect staging texture only once the user initiates a left-click region action, avoiding
+        // eager 1080p staging commit (~8 MB) on ESC-cancelled overlay opens or non-left button clicks.
+        _request.GpuSnapshot?.PrewarmSubrectStagingAsync();
 
         if (e.ClickCount >= 2 && IsPointInAnyRegion(point))
         {

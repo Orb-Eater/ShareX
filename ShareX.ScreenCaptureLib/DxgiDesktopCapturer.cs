@@ -3450,6 +3450,7 @@ public static unsafe partial class DxgiDesktopCapturer
 
     private static void DisposeAllLocked()
     {
+        _cachedDpiGeneration = -1;
         foreach (OutputSlot slot in _outputs)
         {
             slot.ReleaseTransient();
