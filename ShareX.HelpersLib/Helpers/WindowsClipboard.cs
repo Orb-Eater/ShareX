@@ -229,7 +229,7 @@ internal static class WindowsClipboard
                         byte* p = (byte*)ptr;
                         if (targetBytes >= 4 * 1024 * 1024)
                         {
-                            int pageCount = (targetBytes + 4095) >> 12;
+                            int pageCount = (int)(((long)targetBytes + 4095L) >> 12);
                             int faultWorkers = Math.Clamp(Environment.ProcessorCount >> 3, 2, 4);
                             IntPtr basePtrInt = ptr;
                             System.Threading.Tasks.Parallel.For(0, faultWorkers, w =>
@@ -239,7 +239,7 @@ internal static class WindowsClipboard
                                 byte* wp = (byte*)basePtrInt;
                                 for (int pg = p0; pg < p1; pg++)
                                 {
-                                    wp[pg << 12] = 0;
+                                    wp[(long)pg << 12] = 0;
                                 }
                             });
                         }
@@ -359,8 +359,14 @@ internal static class WindowsClipboard
         return new(version, NativeMethods.GetClipboardSequenceNumber());
     }
 
-    internal static bool Commit(IntPtr window, Intent intent, ClipboardHelpers.PreparedClipboardImage image)
+    private const int ErrorInvalidWindowHandle = 1400;
+
+    internal static bool Commit(IntPtr window, Intent intent, ClipboardHelpers.PreparedClipboardImage image) =>
+        CommitWithHandleCheck(window, intent, image, out _);
+
+    internal static bool CommitWithHandleCheck(IntPtr window, Intent intent, ClipboardHelpers.PreparedClipboardImage image, out bool invalidWindow)
     {
+        invalidWindow = false;
         if (image.DibHandle == IntPtr.Zero || image.PngHandle == IntPtr.Zero) return false;
         int committedDibBytes = image.DibByteLength > 0
             ? image.DibByteLength
@@ -402,14 +408,30 @@ internal static class WindowsClipboard
             }
             return virtualCommitted;
         }
-        if (window == IntPtr.Zero || !IsWindow(window)) return false;
+        if (window == IntPtr.Zero || !IsWindow(window))
+        {
+            invalidWindow = true;
+            return false;
+        }
         uint png = RegisterFormat(ClipboardHelpers.FORMAT_PNG);
         uint html = image.HtmlHandle == IntPtr.Zero ? 0 : RegisterFormat(ClipboardDataFormats.Html);
         bool committed = false;
         lock (commitSync)
         {
-            if (!IsWindow(window)) return false;
-            Open(window);
+            if (!IsWindow(window))
+            {
+                invalidWindow = true;
+                return false;
+            }
+            try
+            {
+                Open(window);
+            }
+            catch (Win32Exception ex) when (ex.NativeErrorCode == ErrorInvalidWindowHandle)
+            {
+                invalidWindow = true;
+                return false;
+            }
             try
             {
                 // Check only request version and OS clipboard sequence number: when a prior clipboard owner window
@@ -594,8 +616,10 @@ internal static class WindowsClipboard
         while (true)
         {
             if (NativeMethods.OpenClipboard(owner)) return;
+            int lastErr = Marshal.GetLastWin32Error();
+            if (lastErr == ErrorInvalidWindowHandle) throw new Win32Exception(lastErr);
             double elapsedMs = System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds;
-            if (elapsedMs >= OpenRetryTimeoutMs) throw new Win32Exception();
+            if (elapsedMs >= OpenRetryTimeoutMs) throw new Win32Exception(lastErr);
             if (elapsedMs < OpenFastRetryMs)
             {
                 Thread.SpinWait(200);

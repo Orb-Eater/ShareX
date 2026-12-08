@@ -361,6 +361,7 @@ namespace ShareX
                         }
                         else
                         {
+                            metadata.DisposeProgressivePng();
                             metadata.NotifyFileSaved(null, false);
                         }
                     };
@@ -369,6 +370,7 @@ namespace ShareX
                     {
                         if (!taskSelected)
                         {
+                            metadata.DisposeProgressivePng();
                             metadata.NotifyFileSaved(null, false);
                         }
                     };
@@ -394,6 +396,7 @@ namespace ShareX
                         }
                         else
                         {
+                            metadata.DisposeProgressivePng();
                             metadata.NotifyFileSaved(null, false);
                         }
                     }, metadata);
@@ -405,6 +408,7 @@ namespace ShareX
             }
             else
             {
+                metadata?.DisposeProgressivePng();
                 metadata?.NotifyFileSaved(null, false);
             }
         }

@@ -70,6 +70,7 @@ namespace ShareX
             }
             if (!taskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.SaveImageToFile) ||
                 taskSettings.AfterCaptureJob.HasFlagAny(
+                    AfterCaptureTasks.ShowQuickTaskMenu,
                     AfterCaptureTasks.UploadImageToHost,
                     AfterCaptureTasks.AnnotateImage,
                     AfterCaptureTasks.BeautifyImage,

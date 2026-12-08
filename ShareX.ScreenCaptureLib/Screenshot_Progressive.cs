@@ -64,16 +64,27 @@ namespace ShareX.ScreenCaptureLib
             public bool TryEncodeOneReadyBand(ref object? workerState)
             {
                 object state = workerState!;
-                bool encoded = session.TryEncodeOneReadyBand(ref state);
-                workerState = state;
-                return encoded;
+                try
+                {
+                    return session.TryEncodeOneReadyBand(ref state);
+                }
+                finally
+                {
+                    workerState = state;
+                }
             }
 
             public void DrainRemainingBandsAfterReadback(ref object? workerState)
             {
                 object state = workerState!;
-                session.DrainRemainingBandsAfterReadback(ref state);
-                workerState = state;
+                try
+                {
+                    session.DrainRemainingBandsAfterReadback(ref state);
+                }
+                finally
+                {
+                    workerState = state;
+                }
             }
 
             public void ReturnWorkerState(object workerState) => session.ReturnWorkerState(workerState);

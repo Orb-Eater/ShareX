@@ -137,10 +137,24 @@ namespace ShareX.HelpersLib
                 {
                     // Commit directly via the cached persistent service HWND when available to avoid a UI-dispatcher
                     // round-trip on the screenshot critical path (Win32 OpenClipboard accepts any live process HWND).
+                    // Fall back to the UI thread if the cached HWND was destroyed so the copy is never dropped silently.
                     IntPtr cachedWindow = DesktopServices.TryGetCachedServiceWindowHandle();
-                    copied = cachedWindow != IntPtr.Zero
-                        ? WindowsClipboard.Commit(cachedWindow, intent, image)
-                        : Avalonia.Threading.Dispatcher.UIThread.Invoke(() => CommitOnUiThread(intent, image), Avalonia.Threading.DispatcherPriority.Send);
+                    if (cachedWindow != IntPtr.Zero)
+                    {
+                        copied = WindowsClipboard.CommitWithHandleCheck(cachedWindow, intent, image, out bool invalidWindow);
+                        if (!copied && invalidWindow)
+                        {
+                            DesktopServices.InvalidateCachedServiceWindowHandle(cachedWindow);
+                            if (!DesktopServices.IsExiting)
+                            {
+                                copied = Avalonia.Threading.Dispatcher.UIThread.Invoke(() => CommitOnUiThread(intent, image), Avalonia.Threading.DispatcherPriority.Send);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        copied = Avalonia.Threading.Dispatcher.UIThread.Invoke(() => CommitOnUiThread(intent, image), Avalonia.Threading.DispatcherPriority.Send);
+                    }
                 }
                 LogImageCopy(image, copied);
                 return copied;

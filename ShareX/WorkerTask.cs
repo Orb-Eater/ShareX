@@ -642,6 +642,15 @@ namespace ShareX
                 return true;
             }
 
+            if (Info.TaskSettings.AfterCaptureJob.HasFlagAny(
+                AfterCaptureTasks.BeautifyImage,
+                AfterCaptureTasks.AddImageEffects,
+                AfterCaptureTasks.AnnotateImage,
+                AfterCaptureTasks.OpenInPhotoEditor))
+            {
+                Info.Metadata?.DisposeProgressivePng();
+            }
+
             if (Info.TaskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.BeautifyImage))
             {
                 if (Info.Metadata != null) Info.Metadata.ImageIsKnownOpaque = false;
