@@ -93,6 +93,9 @@ namespace ShareX.ImageEditor.Presentation.Views
         private Func<SKBitmap?>? _materializeCpuSource;
         private Action? _onCpuSourceMaterialized;
         private Action? _onBeforeFirstUserEdit;
+        private Canvas? _cachedAnnotationCanvas;
+        private Canvas? _cachedOverlayCanvas;
+        private SpotlightOverlayControl? _cachedSpotlightOverlay;
 
         // Window-level key handler reference (so shortcuts work regardless of focus)
         private Window? _parentWindow;
@@ -991,7 +994,7 @@ namespace ShareX.ImageEditor.Presentation.Views
             get
             {
                 if (_editorCore.Annotations.Count > 0) return true;
-                Canvas? canvas = this.FindControl<Canvas>("AnnotationCanvas");
+                Canvas? canvas = _cachedAnnotationCanvas ??= this.FindControl<Canvas>("AnnotationCanvas");
                 return canvas != null && canvas.Children.Count > 0;
             }
         }
@@ -1312,6 +1315,28 @@ namespace ShareX.ImageEditor.Presentation.Views
             _materializeCpuSource = null;
             _onCpuSourceMaterialized = null;
             _onBeforeFirstUserEdit = null;
+
+            MainViewModel? vm = DataContext as MainViewModel;
+            if (!HasWorkspaceAnnotations &&
+                _editorCore.SourceImage == null &&
+                _pendingAutoExpandAnnotations.Count == 0 &&
+                _editorContextMenu?.IsOpen != true &&
+                _selectionController.SelectedShape == null &&
+                vm is { IsDirty: false, IsModalOpen: false, IsEffectsPanelOpen: false, HasSelectedAnnotation: false, HasAnnotations: false })
+            {
+                _suppressNextHistoryDirtyMark = true;
+                try
+                {
+                    _canvasControl?.ClearSourceImmediate();
+                    _editorCore.ClearForReuse();
+                }
+                finally
+                {
+                    _suppressNextHistoryDirtyMark = false;
+                }
+                return;
+            }
+
             _effectBrowserPanel?.CancelPendingSearchFocus();
             _cancelPendingImageInsertion?.Invoke();
             for (int i = 0; i < 8 && CancelActiveInteractionOrSelection(); i++) { }
@@ -1320,13 +1345,13 @@ namespace ShareX.ImageEditor.Presentation.Views
             ReleaseAnnotationDisplayBitmaps();
             _editorContextMenu?.Close();
 
-            if (this.FindControl<Canvas>("AnnotationCanvas") is { } annotationCanvas)
+            if ((_cachedAnnotationCanvas ??= this.FindControl<Canvas>("AnnotationCanvas")) is { } annotationCanvas)
             {
                 annotationCanvas.Children.Clear();
             }
 
             _selectionController.ClearSelection();
-            this.FindControl<SpotlightOverlayControl>("SpotlightOverlayControl")?.UpdateSpotlights([], null, 1, 1);
+            (_cachedSpotlightOverlay ??= this.FindControl<SpotlightOverlayControl>("SpotlightOverlayControl"))?.UpdateSpotlights([], null, 1, 1);
 
             _suppressNextHistoryDirtyMark = true;
             try
@@ -1339,7 +1364,7 @@ namespace ShareX.ImageEditor.Presentation.Views
                 _suppressNextHistoryDirtyMark = false;
             }
 
-            if (DataContext is MainViewModel vm)
+            if (vm != null)
             {
                 vm.IsDirty = false;
                 vm.HasAnnotations = false;
@@ -1386,8 +1411,8 @@ namespace ShareX.ImageEditor.Presentation.Views
 
         private void ReleaseAnnotationDisplayBitmaps()
         {
-            ReleaseCanvasDisplayBitmaps(this.FindControl<Canvas>("AnnotationCanvas"));
-            ReleaseCanvasDisplayBitmaps(this.FindControl<Canvas>("OverlayCanvas"));
+            ReleaseCanvasDisplayBitmaps(_cachedAnnotationCanvas ??= this.FindControl<Canvas>("AnnotationCanvas"));
+            ReleaseCanvasDisplayBitmaps(_cachedOverlayCanvas ??= this.FindControl<Canvas>("OverlayCanvas"));
         }
 
         internal static void ReleaseCanvasDisplayBitmaps(Panel? canvas)

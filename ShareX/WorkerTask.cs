@@ -396,6 +396,7 @@ namespace ShareX
                 }
 
                 Info?.Metadata?.NotifyFileSaved(null, false);
+                ShareX.ScreenCaptureLib.Presentation.RegionCapture.RegionCaptureIntegration.NotifyPostCaptureSettled();
             }
 
             if (!StopRequested && Info.Result != null && Info.Result.IsURLExpected && !Info.Result.IsError)
@@ -602,6 +603,7 @@ namespace ShareX
                     !Info.TaskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.DeleteFile))
                 {
                     Info.Metadata?.NotifyFileSaved(Info.FilePath, lastClipboardCopied);
+                    ShareX.ScreenCaptureLib.Presentation.RegionCapture.RegionCaptureIntegration.NotifyPostCaptureSettled();
                 }
             }
             else if (Info.Job == TaskJob.TextUpload && !string.IsNullOrEmpty(Text))
