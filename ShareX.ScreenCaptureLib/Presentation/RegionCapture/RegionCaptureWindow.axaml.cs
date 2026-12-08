@@ -1937,7 +1937,6 @@ public partial class RegionCaptureWindow : Window
                         IsActiveSession(vm) && _geometryVerified && !_geometryRejected)
                     {
                         UpdateHud(initialPoint);
-                        req.GpuSnapshot?.PrewarmSubrectStagingAsync();
                     }
                 }, Avalonia.Threading.DispatcherPriority.Background);
             }
@@ -2471,6 +2470,10 @@ public partial class RegionCaptureWindow : Window
             e.Handled = true;
             return;
         }
+
+        // Prewarm reusable subrect staging texture only once the user initiates a region drag, avoiding
+        // eager 1080p staging commit (~8 MB) on ESC-cancelled overlay opens.
+        _request.GpuSnapshot?.PrewarmSubrectStagingAsync();
 
         if (properties.IsXButton1Pressed)
         {
