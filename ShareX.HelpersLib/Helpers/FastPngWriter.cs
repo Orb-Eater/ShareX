@@ -337,10 +337,13 @@ public static unsafe class FastPngWriter
     }
 
     /// <summary>
-    /// Zero-LOH direct PNG writer for local screenshot saves: overlaps FileStream creation with multi-core band encoding,
-    /// assembles the finished PNG once into either a single clipboard GMEM_MOVEABLE handle or one native pooled buffer,
-    /// and writes the complete file to disk in one contiguous Write syscall before closing the FileStream.
+    /// Zero-LOH direct PNG writer for local screenshot saves: streams multi-band encoded PNG chunks through a pooled
+    /// 512 KB native staging buffer directly into a <see cref="SafeFileHandle"/> via <see cref="RandomAccess.Write(SafeFileHandle, ReadOnlySpan{byte}, long)"/>
+    /// while fusing 24-bpp bottom-up <c>CF_DIB</c> conversion into a pre-faulted <c>GMEM_MOVEABLE</c> handle, then
+    /// assembles the exact-size clipboard PNG <c>GMEM_MOVEABLE</c> handle in parallel when requested.
     /// </summary>
+    internal static int TestFailDirectWriteAtBand = -1;
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static bool WriteOpaqueDirectToFile(string filePath, byte* pixels, long byteCount, int rowBytes, int width, int height,
         bool blueFirst, FastPngFilter filter, int level, bool alphaChannel, bool allocClipboardHGlobal, bool allocDibHGlobal,
@@ -376,32 +379,38 @@ public static unsafe class FastPngWriter
 
         if (allocDibHGlobal)
         {
-            dibStride = checked((checked(width * 3) + 3) / 4 * 4);
-            int dibPixelSize = checked(dibStride * height);
-            dibTotalBytes = checked(dibHeaderSize + dibPixelSize);
-            liveDibHandle = WindowsClipboard.TakeOrAllocDibHGlobal(dibTotalBytes);
-            if (liveDibHandle != IntPtr.Zero)
+            long dibStrideLong = (((long)width * 3L) + 3L) / 4L * 4L;
+            long dibPixelSizeLong = dibStrideLong * height;
+            long dibTotalBytesLong = dibHeaderSize + dibPixelSizeLong;
+            if (dibTotalBytesLong <= int.MaxValue)
             {
-                IntPtr dibLockedPtr = NativeMethods.GlobalLock(liveDibHandle);
-                if (dibLockedPtr != IntPtr.Zero)
+                dibStride = (int)dibStrideLong;
+                int dibPixelSize = (int)dibPixelSizeLong;
+                dibTotalBytes = (int)dibTotalBytesLong;
+                liveDibHandle = WindowsClipboard.TakeOrAllocDibHGlobal(dibTotalBytes);
+                if (liveDibHandle != IntPtr.Zero)
                 {
-                    liveDibLocked = true;
-                    Span<byte> dibHeader = new((void*)dibLockedPtr, dibHeaderSize);
-                    dibHeader.Clear();
-                    BitConverter.TryWriteBytes(dibHeader.Slice(0), dibHeaderSize);
-                    BitConverter.TryWriteBytes(dibHeader.Slice(4), width);
-                    BitConverter.TryWriteBytes(dibHeader.Slice(8), height);
-                    BitConverter.TryWriteBytes(dibHeader.Slice(12), (ushort)1);
-                    BitConverter.TryWriteBytes(dibHeader.Slice(14), (ushort)24);
-                    BitConverter.TryWriteBytes(dibHeader.Slice(20), dibPixelSize);
-                    BitConverter.TryWriteBytes(dibHeader.Slice(24), 3780);
-                    BitConverter.TryWriteBytes(dibHeader.Slice(28), 3780);
-                    liveDibPixelsBase = (byte*)dibLockedPtr + dibHeaderSize;
-                }
-                else
-                {
-                    WindowsClipboard.FreeHGlobal(liveDibHandle);
-                    liveDibHandle = IntPtr.Zero;
+                    IntPtr dibLockedPtr = NativeMethods.GlobalLock(liveDibHandle);
+                    if (dibLockedPtr != IntPtr.Zero)
+                    {
+                        liveDibLocked = true;
+                        Span<byte> dibHeader = new((void*)dibLockedPtr, dibHeaderSize);
+                        dibHeader.Clear();
+                        BitConverter.TryWriteBytes(dibHeader.Slice(0), dibHeaderSize);
+                        BitConverter.TryWriteBytes(dibHeader.Slice(4), width);
+                        BitConverter.TryWriteBytes(dibHeader.Slice(8), height);
+                        BitConverter.TryWriteBytes(dibHeader.Slice(12), (ushort)1);
+                        BitConverter.TryWriteBytes(dibHeader.Slice(14), (ushort)24);
+                        BitConverter.TryWriteBytes(dibHeader.Slice(20), dibPixelSize);
+                        BitConverter.TryWriteBytes(dibHeader.Slice(24), 3780);
+                        BitConverter.TryWriteBytes(dibHeader.Slice(28), 3780);
+                        liveDibPixelsBase = (byte*)dibLockedPtr + dibHeaderSize;
+                    }
+                    else
+                    {
+                        WindowsClipboard.FreeHGlobal(liveDibHandle);
+                        liveDibHandle = IntPtr.Zero;
+                    }
                 }
             }
         }
@@ -456,9 +465,9 @@ public static unsafe class FastPngWriter
                         try
                         {
                             FileHelpers.CreateDirectoryFromFilePath(filePath);
-                            fileCreated = true;
                             using (SafeFileHandle singleHandle = File.OpenHandle(filePath, FileMode.Create, FileAccess.Write, FileShare.Read, FileOptions.SequentialScan))
                             {
+                                fileCreated = true;
                                 RandomAccess.Write(singleHandle, new ReadOnlySpan<byte>(dst, singleTotalBytes), fileOffset: 0);
                             }
                             fileCompleted = true;
@@ -496,9 +505,9 @@ public static unsafe class FastPngWriter
                     AssemblePngIntoBuffer(poolDst, singleTotalBytes, results, 1, width, height, alphaChannel);
                     long tsDisk0 = System.Diagnostics.Stopwatch.GetTimestamp();
                     FileHelpers.CreateDirectoryFromFilePath(filePath);
-                    fileCreated = true;
                     using (SafeFileHandle singleHandle = File.OpenHandle(filePath, FileMode.Create, FileAccess.Write, FileShare.Read, FileOptions.SequentialScan))
                     {
+                        fileCreated = true;
                         RandomAccess.Write(singleHandle, new ReadOnlySpan<byte>(poolDst, singleTotalBytes), fileOffset: 0);
                     }
                     fileCompleted = true;
@@ -523,9 +532,9 @@ public static unsafe class FastPngWriter
                 }
             }
 
-            // Multi-band streaming pipeline: spawn N-1 worker threads immediately (fusing non-temporal 24-bpp CF_DIB output),
-            // stream completed bands 0..N-1 straight into both NTFS and (when requested) a pre-faulted GMEM_MOVEABLE PNG buffer
-            // as each band finishes, then finalize IEND + FileStream close.
+            // Multi-band streaming pipeline: spawn worker threads immediately (fusing non-temporal 24-bpp CF_DIB output),
+            // stream completed bands 0..N-1 through a pooled 512 KB native staging buffer into SafeFileHandle as each band
+            // finishes, finalize IEND + handle close, then assemble the exact-size clipboard PNG HGLOBAL in parallel.
             int[] bandReady = new int[bandCount];
             int next = -1;
             int activeHelpers = 0;
@@ -542,7 +551,7 @@ public static unsafe class FastPngWriter
                     int index;
                     while ((index = Interlocked.Increment(ref next)) < bandCount)
                     {
-                        if (Volatile.Read(ref failure) != null) continue;
+                        if (Volatile.Read(ref failure) != null) break;
                         try
                         {
                             int first = checked((int)((long)height * index / bandCount));
@@ -669,8 +678,8 @@ public static unsafe class FastPngWriter
                 }
 
                 FileHelpers.CreateDirectoryFromFilePath(filePath);
-                fileCreated = true;
                 fileHandle = File.OpenHandle(filePath, FileMode.Create, FileAccess.Write, FileShare.Read, FileOptions.SequentialScan);
+                fileCreated = true;
 
                 WriteToDiskStage(Signature);
                 Span<byte> ihdrChunk = stackalloc byte[25];
@@ -694,6 +703,11 @@ public static unsafe class FastPngWriter
                 {
                     WaitBandReady(i);
                     if (Volatile.Read(ref failure) != null) break;
+                    if (i == Volatile.Read(ref TestFailDirectWriteAtBand))
+                    {
+                        FlushIoStage();
+                        throw new IOException("Simulated mid-stream direct write error.");
+                    }
 
                     bool appendTrailer = i == bandCount - 1;
                     if (appendTrailer)

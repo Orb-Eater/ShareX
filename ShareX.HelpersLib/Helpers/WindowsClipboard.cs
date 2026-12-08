@@ -59,15 +59,27 @@ internal static class WindowsClipboard
     private static int dibPrewarmInFlight;
     private static int dibPrewarmTargetBytes;
     private const int MinCachedDibBytes = 1024 * 1024;
+    [ThreadStatic] private static IntPtr lastTakenDibHandle;
+    [ThreadStatic] private static int lastTakenDibEpoch;
 
     internal static int CurrentCacheEpoch
     {
         get { lock (dibCacheLock) { return dibCacheEpoch; } }
     }
 
+    internal static int ResolveCapturedEpochForHandle(IntPtr dibHandle)
+    {
+        if (dibHandle != IntPtr.Zero && dibHandle == lastTakenDibHandle)
+        {
+            return lastTakenDibEpoch;
+        }
+        return CurrentCacheEpoch;
+    }
+
     internal static IntPtr TakeOrAllocDibHGlobal(int exactByteLength)
     {
         if (exactByteLength <= 0) return IntPtr.Zero;
+        int epochSnapshot;
         if (exactByteLength >= MinCachedDibBytes)
         {
             IntPtr stale = IntPtr.Zero;
@@ -81,6 +93,7 @@ internal static class WindowsClipboard
                     Monitor.Wait(dibCacheLock, 15);
                 }
 
+                epochSnapshot = dibCacheEpoch;
                 if (cachedDibHandle != IntPtr.Zero)
                 {
                     if (cachedDibByteLength == exactByteLength)
@@ -88,6 +101,8 @@ internal static class WindowsClipboard
                         IntPtr hit = cachedDibHandle;
                         cachedDibHandle = IntPtr.Zero;
                         cachedDibByteLength = 0;
+                        lastTakenDibHandle = hit;
+                        lastTakenDibEpoch = epochSnapshot;
                         return hit;
                     }
 
@@ -102,8 +117,18 @@ internal static class WindowsClipboard
                 NativeMethods.GlobalFree(stale);
             }
         }
+        else
+        {
+            epochSnapshot = CurrentCacheEpoch;
+        }
 
-        return NativeMethods.GlobalAlloc(GMEM_MOVEABLE, (UIntPtr)exactByteLength);
+        IntPtr allocated = NativeMethods.GlobalAlloc(GMEM_MOVEABLE, (UIntPtr)exactByteLength);
+        if (allocated != IntPtr.Zero)
+        {
+            lastTakenDibHandle = allocated;
+            lastTakenDibEpoch = epochSnapshot;
+        }
+        return allocated;
     }
 
     internal static void ReturnUnusedOrFreeDibHGlobal(IntPtr handle, int exactByteLength, int capturedEpoch)
@@ -315,17 +340,23 @@ internal static class WindowsClipboard
             long totalBytes = (long)committedDibBytes + (long)committedPngBytes +
                 (image.HtmlHandle != IntPtr.Zero ? (long)NativeMethods.GlobalSize(image.HtmlHandle) : 0L);
 
-            bool virtualCommitted;
-            if (image.Png.Array != null && image.Png.Count > 0)
+            // Mirror live Win32 SetClipboardData ownership transfer 1:1 without extra managed LOH copies:
+            // transfer image.PngHandle directly, consume DibHandle + HtmlHandle, and trigger background DIB prewarm.
+            bool virtualCommitted = ShareX.AvaloniaUI.Integration.SimHarnessGuard.TryCommitVirtualClipboardImageHGlobal(
+                intent.Sequence, ref image.PngHandle, committedPngBytes, image.Formats ?? "DIB+PNG", totalBytes);
+            if (virtualCommitted)
             {
-                byte[] pngCopy = image.Png.ToArray();
-                virtualCommitted = ShareX.AvaloniaUI.Integration.SimHarnessGuard.TryCommitVirtualClipboardImage(
-                    intent.Sequence, pngCopy, image.Formats ?? "DIB+PNG", totalBytes);
-            }
-            else
-            {
-                virtualCommitted = ShareX.AvaloniaUI.Integration.SimHarnessGuard.TryCommitVirtualClipboardImageHGlobal(
-                    intent.Sequence, ref image.PngHandle, committedPngBytes, image.Formats ?? "DIB+PNG", totalBytes);
+                FreeHGlobal(image.DibHandle);
+                image.DibHandle = IntPtr.Zero;
+                if (image.HtmlHandle != IntPtr.Zero)
+                {
+                    FreeHGlobal(image.HtmlHandle);
+                    image.HtmlHandle = IntPtr.Zero;
+                }
+                if (committedDibBytes >= MinCachedDibBytes)
+                {
+                    SchedulePrewarmDibHGlobal(committedDibBytes);
+                }
             }
             return virtualCommitted;
         }

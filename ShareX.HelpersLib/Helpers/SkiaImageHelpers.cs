@@ -77,24 +77,35 @@ public static partial class SkiaImageHelpers
             TryGetDirectPixels(source, out byte* srcBase, out int srcStride, out _))
         {
             SKBitmap fast = new(new SKImageInfo(rectangle.Width, rectangle.Height, source.ColorType, source.AlphaType));
-            IntPtr dstAddr = fast.GetPixels();
-            if (dstAddr != IntPtr.Zero)
+            try
             {
-                byte* dstBase = (byte*)dstAddr;
-                int dstStride = fast.RowBytes;
-                long copyRowBytes = (long)rectangle.Width * 4;
-                long srcXOffset = (long)rectangle.X * 4;
-                for (int y = 0; y < rectangle.Height; y++)
+                IntPtr dstAddr = fast.GetPixels();
+                if (dstAddr != IntPtr.Zero)
                 {
-                    byte* sRow = srcBase + ((long)(rectangle.Y + y) * srcStride) + srcXOffset;
-                    byte* dRow = dstBase + ((long)y * dstStride);
-                    Buffer.MemoryCopy(sRow, dRow, dstStride, copyRowBytes);
+                    byte* dstBase = (byte*)dstAddr;
+                    int dstStride = fast.RowBytes;
+                    long copyRowBytes = (long)rectangle.Width * 4;
+                    long srcXOffset = (long)rectangle.X * 4;
+                    for (int y = 0; y < rectangle.Height; y++)
+                    {
+                        byte* sRow = srcBase + ((long)(rectangle.Y + y) * srcStride) + srcXOffset;
+                        byte* dRow = dstBase + ((long)y * dstStride);
+                        Buffer.MemoryCopy(sRow, dRow, dstStride, copyRowBytes);
+                    }
+                    fast.NotifyPixelsChanged();
+                    return fast;
                 }
-                GC.KeepAlive(source);
-                fast.NotifyPixelsChanged();
-                return fast;
+                fast.Dispose();
             }
-            fast.Dispose();
+            catch
+            {
+                fast.Dispose();
+                throw;
+            }
+            finally
+            {
+                GC.KeepAlive(source);
+            }
         }
 
         SKBitmap result = CreateBitmap(rectangle.Width, rectangle.Height);

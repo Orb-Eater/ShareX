@@ -79,14 +79,17 @@ public static class RegionCaptureIntegration
     private static DpiAnchorInfo _cachedAnchorInfo;
     private static string? _cachedScreenSetup;
 
-    // 1-slot cached non-XOR cursor template (invalidated on UserPreferenceChanged, DisplaySettingsChanged, PowerModeChanged, idle trim, and shutdown)
-    // so standard alpha/color system cursors convert in ~1 us without a synchronous D3D11 ReadPixelPatch stall.
+    // 1-slot cached non-XOR cursor template for static Windows stock system cursors (invalidated on UserPreferenceChanged,
+    // DisplaySettingsChanged, PowerModeChanged, idle trim, and shutdown). Animated (.ani, Wait, AppStarting) and custom app
+    // HCURSOR handles bypass the cache so animated frames and recycled app cursor handles are never stale.
     private static readonly object CursorCacheLock = new();
     private static IntPtr _cachedCursorHandle;
     private static Size _cachedCursorSize;
     private static SKBitmap? _cachedNonXorCursorTemplate;
     private static bool _cachedCursorIsXor;
+    private static IntPtr[]? _cacheableStaticStockCursors;
     private static bool _cursorPreferenceHooked;
+    private static bool _cursorEventsHookAttempted;
 
     public static event Action? CaptureStarted;
     public static event Action? CaptureEnded;
@@ -741,8 +744,100 @@ public static class RegionCaptureIntegration
             _cachedCursorHandle = IntPtr.Zero;
             _cachedCursorSize = Size.Empty;
             _cachedCursorIsXor = false;
+            _cacheableStaticStockCursors = null;
         }
         toDispose?.Dispose();
+    }
+
+    private static readonly (int Id, string RegValueName)[] CandidateStaticStockCursorDefs =
+    [
+        (32512, "Arrow"),
+        (32513, "IBeam"),
+        (32515, "Crosshair"),
+        (32516, "UpArrow"),
+        (32642, "SizeNWSE"),
+        (32643, "SizeNESW"),
+        (32644, "SizeWE"),
+        (32645, "SizeNS"),
+        (32646, "SizeAll"),
+        (32648, "No"),
+        (32649, "Hand"),
+        (32651, "Help"),
+        (32671, "Pin"),
+        (32672, "Person")
+    ];
+
+    private static bool IsAnimatedCursorPath(string? rawPath)
+    {
+        if (string.IsNullOrWhiteSpace(rawPath)) return false;
+        string expanded = Environment.ExpandEnvironmentVariables(rawPath.Trim().Trim('"'));
+        if (expanded.EndsWith(".ani", StringComparison.OrdinalIgnoreCase)) return true;
+        try
+        {
+            if (System.IO.File.Exists(expanded))
+            {
+                using var fs = new System.IO.FileStream(expanded, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.ReadWrite);
+                Span<byte> magic = stackalloc byte[4];
+                if (fs.Read(magic) == 4 && magic[0] == (byte)'R' && magic[1] == (byte)'I' && magic[2] == (byte)'F' && magic[3] == (byte)'F')
+                {
+                    return true;
+                }
+            }
+        }
+        catch
+        {
+            // Ignore unreadable cursor path; fall back to extension check.
+        }
+        return false;
+    }
+
+    private static IntPtr[] GetOrBuildCacheableStaticStockCursorsLocked()
+    {
+        if (_cacheableStaticStockCursors != null) return _cacheableStaticStockCursors;
+        if (!OperatingSystem.IsWindows())
+        {
+            _cacheableStaticStockCursors = [];
+            return _cacheableStaticStockCursors;
+        }
+
+        List<IntPtr> handles = new(CandidateStaticStockCursorDefs.Length);
+        Microsoft.Win32.RegistryKey? cursorsKey = null;
+        try
+        {
+            cursorsKey = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Control Panel\Cursors", writable: false);
+            foreach (var (id, regName) in CandidateStaticStockCursorDefs)
+            {
+                string? configuredPath = cursorsKey?.GetValue(regName) as string;
+                if (IsAnimatedCursorPath(configuredPath)) continue;
+                IntPtr stockHandle = NativeMethods.LoadCursor(IntPtr.Zero, id);
+                if (stockHandle != IntPtr.Zero && !handles.Contains(stockHandle))
+                {
+                    handles.Add(stockHandle);
+                }
+            }
+        }
+        catch
+        {
+            handles.Clear();
+        }
+        finally
+        {
+            cursorsKey?.Dispose();
+        }
+
+        _cacheableStaticStockCursors = handles.ToArray();
+        return _cacheableStaticStockCursors;
+    }
+
+    private static bool IsCacheableStaticStockCursorLocked(IntPtr handle)
+    {
+        if (handle == IntPtr.Zero) return false;
+        IntPtr[] allowed = GetOrBuildCacheableStaticStockCursorsLocked();
+        for (int i = 0; i < allowed.Length; i++)
+        {
+            if (allowed[i] == handle) return true;
+        }
+        return false;
     }
 
     private static void OnCursorPreferenceChanged(object sender, Microsoft.Win32.UserPreferenceChangedEventArgs e)
@@ -775,12 +870,20 @@ public static class RegionCaptureIntegration
 
         lock (CursorCacheLock)
         {
-            if (!_cursorPreferenceHooked && Volatile.Read(ref _shutdown) == 0)
+            if (!_cursorPreferenceHooked && !_cursorEventsHookAttempted && Volatile.Read(ref _shutdown) == 0)
             {
-                Microsoft.Win32.SystemEvents.UserPreferenceChanged += OnCursorPreferenceChanged;
-                Microsoft.Win32.SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChangedForCache;
-                Microsoft.Win32.SystemEvents.PowerModeChanged += OnPowerModeChangedForCache;
-                _cursorPreferenceHooked = true;
+                _cursorEventsHookAttempted = true;
+                try
+                {
+                    Microsoft.Win32.SystemEvents.UserPreferenceChanged += OnCursorPreferenceChanged;
+                    Microsoft.Win32.SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChangedForCache;
+                    Microsoft.Win32.SystemEvents.PowerModeChanged += OnPowerModeChangedForCache;
+                    _cursorPreferenceHooked = true;
+                }
+                catch (Exception ex)
+                {
+                    DebugHelper.WriteException(ex, "SystemEvents display/cursor subscription failed.");
+                }
             }
             return _cursorPreferenceHooked;
         }
@@ -793,10 +896,18 @@ public static class RegionCaptureIntegration
         {
             if (_cursorPreferenceHooked)
             {
-                Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnCursorPreferenceChanged;
-                Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChangedForCache;
-                Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChangedForCache;
+                try
+                {
+                    Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnCursorPreferenceChanged;
+                    Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChangedForCache;
+                    Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChangedForCache;
+                }
+                catch (Exception ex)
+                {
+                    DebugHelper.WriteException(ex, "SystemEvents display/cursor unsubscribe failed.");
+                }
                 _cursorPreferenceHooked = false;
+                _cursorEventsHookAttempted = false;
             }
         }
     }
@@ -828,10 +939,11 @@ public static class RegionCaptureIntegration
         }
 
         bool knownXor = false;
-        EnsureDisplayAndCursorEventsHooked();
+        bool canCacheCursor = EnsureDisplayAndCursorEventsHooked();
         lock (CursorCacheLock)
         {
-            if (data.Handle == _cachedCursorHandle && cursorSize == _cachedCursorSize)
+            canCacheCursor = canCacheCursor && IsCacheableStaticStockCursorLocked(data.Handle);
+            if (canCacheCursor && data.Handle == _cachedCursorHandle && cursorSize == _cachedCursorSize)
             {
                 if (!_cachedCursorIsXor && _cachedNonXorCursorTemplate != null)
                 {
@@ -858,32 +970,38 @@ public static class RegionCaptureIntegration
             {
                 if (WindowsImageInterop.TryFromIconWithoutBackground(data.Handle, cursorSize, out SKBitmap? fastCursor) && fastCursor != null)
                 {
-                    SKBitmap? templateCopy = null;
-                    try { templateCopy = fastCursor.Copy(); } catch { }
-                    SKBitmap? oldTemplate = null;
-                    lock (CursorCacheLock)
+                    if (canCacheCursor)
                     {
-                        oldTemplate = _cachedNonXorCursorTemplate;
-                        _cachedNonXorCursorTemplate = templateCopy;
-                        _cachedCursorHandle = data.Handle;
-                        _cachedCursorSize = cursorSize;
-                        _cachedCursorIsXor = false;
+                        SKBitmap? templateCopy = null;
+                        try { templateCopy = fastCursor.Copy(); } catch { }
+                        SKBitmap? oldTemplate = null;
+                        lock (CursorCacheLock)
+                        {
+                            oldTemplate = _cachedNonXorCursorTemplate;
+                            _cachedNonXorCursorTemplate = templateCopy;
+                            _cachedCursorHandle = data.Handle;
+                            _cachedCursorSize = cursorSize;
+                            _cachedCursorIsXor = false;
+                        }
+                        oldTemplate?.Dispose();
                     }
-                    oldTemplate?.Dispose();
                     cursor = fastCursor;
                     return true;
                 }
 
-                SKBitmap? displaced = null;
-                lock (CursorCacheLock)
+                if (canCacheCursor)
                 {
-                    displaced = _cachedNonXorCursorTemplate;
-                    _cachedNonXorCursorTemplate = null;
-                    _cachedCursorHandle = data.Handle;
-                    _cachedCursorSize = cursorSize;
-                    _cachedCursorIsXor = true;
+                    SKBitmap? displaced = null;
+                    lock (CursorCacheLock)
+                    {
+                        displaced = _cachedNonXorCursorTemplate;
+                        _cachedNonXorCursorTemplate = null;
+                        _cachedCursorHandle = data.Handle;
+                        _cachedCursorSize = cursorSize;
+                        _cachedCursorIsXor = true;
+                    }
+                    displaced?.Dispose();
                 }
-                displaced?.Dispose();
             }
             catch (Exception ex)
             {
@@ -957,7 +1075,7 @@ public static class RegionCaptureIntegration
 
         lock (CursorCacheLock)
         {
-            if (data.Handle == _cachedCursorHandle && !_cachedCursorSize.IsEmpty)
+            if (data.Handle == _cachedCursorHandle && !_cachedCursorSize.IsEmpty && IsCacheableStaticStockCursorLocked(data.Handle))
             {
                 return _cachedCursorSize;
             }

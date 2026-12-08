@@ -269,6 +269,7 @@ namespace ShareX.HelpersLib
                 // Cap DIB workers to 4 while FastPngWriter runs concurrently so PNG encoding retains >= 87% of CPU cores.
                 image.DibHandle = CreateDibHGlobalCore(img, isOpaque, out int dibBytes, maxWorkersCap: 4);
                 image.DibByteLength = dibBytes;
+                image.CacheEpoch = WindowsClipboard.ResolveCapturedEpochForHandle(image.DibHandle);
                 string html = CreateImageHtml(fileName);
                 if (html != null) image.HtmlHandle = WindowsClipboard.AllocHGlobal(Encoding.UTF8.GetBytes(html + "\0"));
                 image.Size = $"{img.Width}x{img.Height}";
@@ -288,6 +289,7 @@ namespace ShareX.HelpersLib
             {
                 DibHandle = dibHandle,
                 DibByteLength = dibBytes,
+                CacheEpoch = WindowsClipboard.ResolveCapturedEpochForHandle(dibHandle),
                 PngHandle = pngHandle,
                 PngByteLength = pngBytes,
                 ReusableForDefaultSave = true,
@@ -347,6 +349,7 @@ namespace ShareX.HelpersLib
 
                 image.DibHandle = CreateDibHGlobalCore(img, isOpaque, out int dibBytes);
                 image.DibByteLength = dibBytes;
+                image.CacheEpoch = WindowsClipboard.ResolveCapturedEpochForHandle(image.DibHandle);
                 string html = CreateImageHtml(fileName);
                 if (html != null) image.HtmlHandle = WindowsClipboard.AllocHGlobal(Encoding.UTF8.GetBytes(html + "\0"));
                 image.Size = $"{img.Width}x{img.Height}";
