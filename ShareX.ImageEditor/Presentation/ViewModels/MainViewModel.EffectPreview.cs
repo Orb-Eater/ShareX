@@ -271,7 +271,9 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
                         if (!_isApplyingSmartPadding)
                         {
                             _originalSourceImage?.Dispose();
-                            _originalSourceImage = SafeCopyBitmap(sourceCopy, "UpdatePreviewImageOnly.SyncOriginal");
+                            _originalSourceImage = AreBackgroundEffectsActive && BackgroundSmartPadding
+                                ? SafeCopyBitmap(sourceCopy, "UpdatePreviewImageOnly.SyncOriginal")
+                                : null;
                         }
                     }
                 }
@@ -329,7 +331,9 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
                         if (!_isApplyingSmartPadding)
                         {
                             _originalSourceImage?.Dispose();
-                            _originalSourceImage = SafeCopyBitmap(syncCopy, "CommitEffect.SyncOriginal");
+                            _originalSourceImage = AreBackgroundEffectsActive && BackgroundSmartPadding
+                                ? SafeCopyBitmap(syncCopy, "CommitEffect.SyncOriginal")
+                                : null;
                         }
                     }
                 }

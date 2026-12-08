@@ -71,6 +71,20 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
 
         internal bool IsEffectPreviewActive => _isPreviewingEffect;
 
+        private SkiaSharp.SKBitmap? EnsureOriginalSourceImage()
+        {
+            if (IsBitmapAlive(_originalSourceImage))
+            {
+                return _originalSourceImage;
+            }
+
+            _originalSourceImage?.Dispose();
+            _originalSourceImage = IsBitmapAlive(_currentSourceImage)
+                ? SafeCopyBitmap(_currentSourceImage, "EnsureOriginalSourceImage")
+                : null;
+            return _originalSourceImage;
+        }
+
         internal SkiaSharp.SKBitmap? CreateSourceImageCopyForCore()
         {
             if (IsBitmapAlive(_currentSourceImage))
@@ -118,12 +132,13 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
             }
             _currentSourceImage = image;
 
-            // Update original backup first so smart padding uses the new image during PreviewImage change
+            // Invalidate lazy smart-padding backup unless background smart padding is actively in use.
             if (!_isApplyingSmartPadding)
             {
                 _originalSourceImage?.Dispose();
-                var copy = SafeCopyBitmap(image, "UpdatePreview");
-                _originalSourceImage = copy;
+                _originalSourceImage = AreBackgroundEffectsActive && BackgroundSmartPadding
+                    ? SafeCopyBitmap(image, "UpdatePreview")
+                    : null;
             }
 
             // Store dimensions BEFORE conversion (ToAvaloniBitmap triggers property change that may dispose the bitmap)

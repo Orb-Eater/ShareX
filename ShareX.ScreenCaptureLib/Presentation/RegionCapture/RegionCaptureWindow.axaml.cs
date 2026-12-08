@@ -470,18 +470,9 @@ public partial class RegionCaptureWindow : Window
         bool showMagPanel = showMag || showInfo;
         if (_magnifierPanel.IsVisible != showMagPanel) _magnifierPanel.IsVisible = showMagPanel;
 
-        bool viewModelRecreated = _viewModel == null || !ReferenceEquals(_boundEditorOptions, request.ImageEditorOptions);
+        bool viewModelRecreated = _viewModel == null;
         if (viewModelRecreated)
         {
-            if (_viewModel != null)
-            {
-                _viewModel.PropertyChanged -= OnViewModelPropertyChanged;
-                _viewModel.ToolSelectionRequested -= OnAnnotationToolSelected;
-                _viewModel.HostToolbarItemRequested -= OnHostToolbarItemRequested;
-                _editorWorkspace.DetachHostAnnotationToolbar(_annotationToolbar);
-                _viewModel.Dispose();
-            }
-
             _boundEditorOptions = request.ImageEditorOptions;
             _viewModel = new MainViewModel(request.ImageEditorOptions)
             {
@@ -504,6 +495,17 @@ public partial class RegionCaptureWindow : Window
             _viewModel.DpiScale = scaling;
             _viewModel.Zoom = 1;
             _hostToolbarInDefaultRectangleState = false;
+        }
+        else
+        {
+            if (!ReferenceEquals(_boundEditorOptions, request.ImageEditorOptions))
+            {
+                _boundEditorOptions = request.ImageEditorOptions;
+                _viewModel!.RebindOptions(request.ImageEditorOptions, hostOwnsToolbarItems: true);
+            }
+            double scaling = GetRenderScaling();
+            if (_viewModel!.DpiScale != scaling) _viewModel.DpiScale = scaling;
+            if (_viewModel.Zoom != 1) _viewModel.Zoom = 1;
         }
 
         string toolbarSig = BuildToolbarSignature(request.EnableAnnotations, request.RegionCaptureOptions.ToolbarItems);
