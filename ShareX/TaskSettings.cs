@@ -165,14 +165,14 @@ namespace ShareX
             return taskSettings;
         }
 
-        private static bool CanFastCloneLocalScreenshot(TaskSettings ts)
+        private static bool CanFastCloneLocalScreenshot(TaskSettings ts, HotkeyType effectiveJob)
         {
             if (ts == null || ts.WatchFolderEnabled) return false;
-            switch (ts.Job)
+            switch (effectiveJob)
             {
-                case HotkeyType.None:
                 case HotkeyType.PrintScreen:
                 case HotkeyType.ActiveWindow:
+                case HotkeyType.CustomWindow:
                 case HotkeyType.ActiveMonitor:
                 case HotkeyType.CustomRegion:
                 case HotkeyType.RectangleRegion:
@@ -189,7 +189,10 @@ namespace ShareX
                 : ts.AfterCaptureJob;
 
             const AfterCaptureTasks deepCopyRequiredAfterCapture =
+                AfterCaptureTasks.ShowQuickTaskMenu |
+                AfterCaptureTasks.ShowAfterCaptureWindow |
                 AfterCaptureTasks.AddImageEffects |
+                AfterCaptureTasks.PinToScreen |
                 AfterCaptureTasks.PerformActions |
                 AfterCaptureTasks.UploadImageToHost |
                 AfterCaptureTasks.DoOCR |
@@ -223,11 +226,14 @@ namespace ShareX
             return copy;
         }
 
-        public static TaskSettings GetSafeTaskSettings(TaskSettings taskSettings)
+        public static TaskSettings GetSafeTaskSettings(TaskSettings taskSettings, HotkeyType? effectiveJob = null)
         {
             TaskSettings safeTaskSettings;
+            HotkeyType resolvedJob = (effectiveJob.HasValue && effectiveJob.Value != HotkeyType.None)
+                ? effectiveJob.Value
+                : (taskSettings?.Job ?? HotkeyType.None);
 
-            if (CanFastCloneLocalScreenshot(taskSettings))
+            if (CanFastCloneLocalScreenshot(taskSettings, resolvedJob))
             {
                 if (taskSettings.IsUsingDefaultSettings && ApplicationState.DefaultTaskSettings != null)
                 {

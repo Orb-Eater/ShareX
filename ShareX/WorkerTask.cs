@@ -785,6 +785,11 @@ namespace ShareX
                         Info.TaskSettings.ImageSettings.ImagePNGBitDepth,
                         directPngOptions,
                         knownOpaqueImage);
+                    if (canTryDirectLocalPng)
+                    {
+                        // CanSaveOpaquePngDirect verified zero translucent pixels; avoid redundant re-scans downstream.
+                        knownOpaqueImage = true;
+                    }
                 }
 
                 if (canTryDirectLocalPng)
@@ -796,8 +801,7 @@ namespace ShareX
 
                     if (string.IsNullOrEmpty(directFilePath))
                     {
-                        // FileExistAction.Cancel: restore original filename, commit clipboard if requested, and still create thumbnail if configured.
-                        Info.FileName = prevFileName;
+                        // FileExistAction.Cancel: keep .png filename (matching ImageData fallback path), commit clipboard if requested, and still create thumbnail if configured.
                         if (overlapClipboardWithSave && overlappedClipboardIntent.HasValue)
                         {
                             try

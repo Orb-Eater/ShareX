@@ -1329,6 +1329,11 @@ namespace ShareX.ImageEditor.Presentation.Views
                 _selectionController.SelectedShape == null &&
                 vm is { IsDirty: false, IsModalOpen: false, IsEffectsPanelOpen: false, HasSelectedAnnotation: false, HasAnnotations: false })
             {
+                CancelCanvasResize();
+                _inputController.CancelClone();
+                _inputController.CancelCrop();
+                _zoomController.ResetScrollViewerOffset();
+                _cachedSpotlightOverlay?.UpdateSpotlights([], null, 1, 1);
                 _suppressNextHistoryDirtyMark = true;
                 try
                 {
@@ -1339,6 +1344,7 @@ namespace ShareX.ImageEditor.Presentation.Views
                 {
                     _suppressNextHistoryDirtyMark = false;
                 }
+                vm.SelectedAnnotation = null;
                 vm.UpdateCoreHistoryState(false, false);
                 vm.DismissNotification();
                 return;

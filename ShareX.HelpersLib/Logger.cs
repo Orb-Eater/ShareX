@@ -95,7 +95,14 @@ namespace ShareX.HelpersLib
                             fileBatch.Append(message);
                         }
 
-                        OnMessageAdded(message);
+                        try
+                        {
+                            OnMessageAdded(message);
+                        }
+                        catch (Exception e)
+                        {
+                            Debug.WriteLine(e);
+                        }
                     }
                 }
                 finally
@@ -129,6 +136,13 @@ namespace ShareX.HelpersLib
             catch
             {
                 Interlocked.Exchange(ref asyncDrainScheduled, 0);
+                if (!messageQueue.IsEmpty && Interlocked.CompareExchange(ref asyncDrainScheduled, 1, 0) == 0)
+                {
+                    if (!ThreadPool.UnsafeQueueUserWorkItem(static state => ((Logger)state).DrainMessageQueueWorker(), this, preferLocal: false))
+                    {
+                        Interlocked.Exchange(ref asyncDrainScheduled, 0);
+                    }
+                }
             }
         }
 
