@@ -74,6 +74,27 @@ namespace ShareX
         internal double ClipboardBufferMs { get; set; }
         internal double ClipboardCommitMs { get; set; }
 
+        private FastPngWriter.ProgressiveSession progressivePng;
+
+        internal void SetProgressivePng(FastPngWriter.ProgressiveSession session)
+        {
+            FastPngWriter.ProgressiveSession prev = Interlocked.Exchange(ref progressivePng, session);
+            if (!ReferenceEquals(prev, session))
+            {
+                prev?.Dispose();
+            }
+        }
+
+        internal FastPngWriter.ProgressiveSession TakeProgressivePng()
+        {
+            return Interlocked.Exchange(ref progressivePng, null);
+        }
+
+        internal void DisposeProgressivePng()
+        {
+            Interlocked.Exchange(ref progressivePng, null)?.Dispose();
+        }
+
         private Action<string, bool> fileSavedCallback;
 
         internal Action<string, bool> FileSavedCallback
@@ -106,6 +127,7 @@ namespace ShareX
 
         public void Dispose()
         {
+            DisposeProgressivePng();
             Image?.Dispose();
         }
     }

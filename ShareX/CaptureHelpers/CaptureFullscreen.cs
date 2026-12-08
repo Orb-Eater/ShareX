@@ -24,6 +24,7 @@
 #endregion License Information (GPL v3)
 
 using ShareX.HelpersLib;
+using System;
 using System.Drawing;
 
 namespace ShareX
@@ -32,11 +33,71 @@ namespace ShareX
     {
         protected override TaskMetadata Execute(TaskSettings taskSettings)
         {
-            Rectangle rect = CaptureHelpers.GetScreenWorkingArea();
-            TaskMetadata metadata = CreateMetadata(rect);
-            metadata.Image = TaskHelpers.GetScreenshot(taskSettings).CaptureFullscreen();
-            metadata.ImageIsKnownOpaque = metadata.Image != null;
-            return metadata;
+            bool wantsClipboard = taskSettings != null && taskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.CopyImageToClipboard);
+            bool canFuseDib = wantsClipboard && (!HelpersOptions.UseAlternativeClipboardCopyImage || HelpersOptions.DefaultCopyImageFillBackground);
+            if (OperatingSystem.IsWindows() && canFuseDib)
+            {
+                int vw = NativeMethods.GetSystemMetrics(SystemMetric.SM_CXVIRTUALSCREEN);
+                int vh = NativeMethods.GetSystemMetrics(SystemMetric.SM_CYVIRTUALSCREEN);
+                ClipboardHelpers.PrewarmDibForSize(vw, vh);
+            }
+
+            FastPngWriter.ProgressiveSession progressive = TryCreateProgressiveSession(taskSettings, canFuseDib);
+            try
+            {
+                Rectangle rect = CaptureHelpers.GetScreenWorkingArea();
+                TaskMetadata metadata = CreateMetadata(rect);
+                metadata.Image = TaskHelpers.GetScreenshot(taskSettings).CaptureFullscreenProgressive(progressive);
+                metadata.ImageIsKnownOpaque = metadata.Image != null;
+                if (metadata.Image != null && progressive != null && progressive.IsBound)
+                {
+                    metadata.SetProgressivePng(progressive);
+                    progressive = null;
+                }
+                return metadata;
+            }
+            finally
+            {
+                progressive?.Dispose();
+            }
+        }
+
+        private static FastPngWriter.ProgressiveSession TryCreateProgressiveSession(TaskSettings taskSettings, bool allocDibHGlobal)
+        {
+            if (!OperatingSystem.IsWindows() || taskSettings == null || taskSettings.ImageSettings == null)
+            {
+                return null;
+            }
+            if (!taskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.SaveImageToFile) ||
+                taskSettings.AfterCaptureJob.HasFlagAny(
+                    AfterCaptureTasks.UploadImageToHost,
+                    AfterCaptureTasks.AnnotateImage,
+                    AfterCaptureTasks.BeautifyImage,
+                    AfterCaptureTasks.AddImageEffects,
+                    AfterCaptureTasks.OpenInPhotoEditor,
+                    AfterCaptureTasks.ShowAfterCaptureWindow,
+                    AfterCaptureTasks.SaveImageToFileWithDialog,
+                    AfterCaptureTasks.DoOCR,
+                    AfterCaptureTasks.PerformActions,
+                    AfterCaptureTasks.PinToScreen,
+                    AfterCaptureTasks.SendImageToPrinter))
+            {
+                return null;
+            }
+
+            EImageFormat targetFormat = Enum.IsDefined(taskSettings.ImageSettings.ImageFormat)
+                ? taskSettings.ImageSettings.ImageFormat
+                : EImageFormat.PNG;
+            if (targetFormat != EImageFormat.PNG ||
+                taskSettings.ImageSettings.ImageAutoUseJPEG ||
+                ApplicationState.SettingsOrNull?.PNGStripColorSpaceInformation == true)
+            {
+                return null;
+            }
+
+            SkiaSharp.SKPngEncoderOptions opts = TaskHelpers.GetPNGEncoderOptions(taskSettings.ImageSettings);
+            bool allowContinue = taskSettings.CaptureSettings?.ShowCursor != true;
+            return SkiaImageHelpers.TryCreateProgressiveOpaquePngSession(taskSettings.ImageSettings.ImagePNGBitDepth, opts, allocDibHGlobal, allowContinue);
         }
     }
 }

@@ -719,6 +719,12 @@ namespace ShareX
 
         public static string GetScreenshotsFolder(TaskSettings taskSettings = null, TaskMetadata metadata = null)
         {
+            if (taskSettings != null && taskSettings.OverrideScreenshotsFolder && !string.IsNullOrEmpty(taskSettings.ScreenshotsFolder) &&
+                taskSettings.ScreenshotsFolder.IndexOf('%') < 0)
+            {
+                return FileHelpers.GetAbsolutePath(FileHelpers.SanitizePath(taskSettings.ScreenshotsFolder));
+            }
+
             string screenshotsFolder;
 
             NameParser nameParser = new NameParser(NameParserType.FilePath);
@@ -904,6 +910,11 @@ namespace ShareX
 
         public static string HandleExistsFile(string filePath, TaskSettings taskSettings)
         {
+            if (taskSettings?.ImageSettings?.FileExistAction == FileExistAction.Overwrite)
+            {
+                return filePath;
+            }
+
             if (File.Exists(filePath))
             {
                 switch (taskSettings.ImageSettings.FileExistAction)
