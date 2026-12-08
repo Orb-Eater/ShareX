@@ -164,23 +164,26 @@ namespace ShareX.HelpersLib
 
         public void DrawCursor(SKBitmap image) => DrawCursor(image, Point.Empty);
 
-        public void DrawCursor(SKBitmap image, Point offset)
+        public void DrawCursor(SKBitmap image, Point offset) => _ = DrawCursorWithBounds(image, offset);
+
+        public Rectangle DrawCursorWithBounds(SKBitmap image, Point offset)
         {
-            if (!IsVisible || image == null) return;
+            if (!IsVisible || image == null) return Rectangle.Empty;
             Point position = new(DrawPosition.X - offset.X, DrawPosition.Y - offset.Y);
             const int maxCursorExtent = 512;
             int cw = Size.Width > 0 ? Size.Width : maxCursorExtent;
             int ch = Size.Height > 0 ? Size.Height : maxCursorExtent;
             if (position.X + cw <= 0 || position.Y + ch <= 0 || position.X >= image.Width || position.Y >= image.Height)
             {
-                return;
+                return Rectangle.Empty;
             }
 
             using SKBitmap cursor = ToBitmap(image, offset);
-            if (cursor == null) return;
-            if (position.X + cursor.Width <= 0 || position.Y + cursor.Height <= 0) return;
+            if (cursor == null) return Rectangle.Empty;
+            if (position.X + cursor.Width <= 0 || position.Y + cursor.Height <= 0) return Rectangle.Empty;
             using SKCanvas canvas = new(image);
             canvas.DrawBitmap(cursor, position.X, position.Y);
+            return new Rectangle(position.X, position.Y, cursor.Width, cursor.Height);
         }
 
         public SKBitmap ToBitmap() => WindowsImageInterop.FromIcon(Handle, Size);

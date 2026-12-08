@@ -792,6 +792,11 @@ namespace ShareX
                     }
                 }
 
+                if (!canTryDirectLocalPng)
+                {
+                    Info.Metadata?.DisposeProgressivePng();
+                }
+
                 if (canTryDirectLocalPng)
                 {
                     string prevFileName = Info.FileName;
@@ -801,6 +806,7 @@ namespace ShareX
 
                     if (string.IsNullOrEmpty(directFilePath))
                     {
+                        Info.Metadata?.DisposeProgressivePng();
                         // FileExistAction.Cancel: keep .png filename (matching ImageData fallback path), commit clipboard if requested, and still create thumbnail if configured.
                         if (overlapClipboardWithSave && overlappedClipboardIntent.HasValue)
                         {
@@ -851,9 +857,10 @@ namespace ShareX
                     int fusedDibByteCount = 0;
                     bool directSaved = false;
                     bool directHandled = false;
+                    using FastPngWriter.ProgressiveSession progressiveSession = Info.Metadata?.TakeProgressivePng();
                     try
                     {
-                        directSaved = SkiaImageHelpers.TrySaveOpaquePngDirect(
+                        directSaved = SkiaImageHelpers.TrySaveOpaquePngDirectProgressive(
                             Image,
                             directFilePath,
                             Info.TaskSettings.ImageSettings.ImagePNGBitDepth,
@@ -864,7 +871,8 @@ namespace ShareX
                             out pngByteCount,
                             out dibHGlobal,
                             out fusedDibByteCount,
-                            knownOpaque: knownOpaqueImage);
+                            knownOpaque: knownOpaqueImage,
+                            progressiveSession: progressiveSession);
 
                         if (directSaved)
                         {
@@ -1793,6 +1801,8 @@ namespace ShareX
 
         public void Dispose()
         {
+            Info?.Metadata?.DisposeProgressivePng();
+
             if (Data != null)
             {
                 Data.Dispose();

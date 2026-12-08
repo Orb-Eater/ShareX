@@ -114,7 +114,8 @@ namespace ShareX.ScreenCaptureLib
             return CaptureRectangle(bounds);
         }
 
-        private Bitmap CaptureRectangleNative(IntPtr handle, Rectangle rect, bool captureCursor, bool allowDxgi)
+        internal Bitmap CaptureRectangleNative(IntPtr handle, Rectangle rect, bool captureCursor, bool allowDxgi,
+            IProgressivePngSink progressivePng = null, Func<Bitmap, Point, Rectangle> drawCursorWithBounds = null)
         {
             if (rect.Width <= 0 || rect.Height <= 0)
             {
@@ -140,11 +141,16 @@ namespace ShareX.ScreenCaptureLib
                 bool cancelRequest = false;
                 long dxgiStart = System.Diagnostics.Stopwatch.GetTimestamp();
                 bitmap = allowDxgi && OperatingSystem.IsWindows()
-                    ? DxgiDesktopCapturer.TryCaptureToBitmap(rect, out cancelRequest) : null;
-                if (cancelRequest) return null;
+                    ? DxgiDesktopCapturer.TryCaptureToBitmapProgressive(rect, out cancelRequest, progressivePng) : null;
+                if (cancelRequest)
+                {
+                    progressivePng?.Dispose();
+                    return null;
+                }
                 string dxgiDetail = allowDxgi && OperatingSystem.IsWindows() ? DxgiDesktopCapturer.LastReadDetail : "";
                 if (bitmap == null)
                 {
+                    progressivePng?.Dispose();
                     double dxgiMs = System.Diagnostics.Stopwatch.GetElapsedTime(dxgiStart).TotalMilliseconds;
                     long gdiStart = System.Diagnostics.Stopwatch.GetTimestamp();
                     Bitmap gdiBitmap = CaptureRectangleGDI(handle, rect, captureCursor);
@@ -173,11 +179,24 @@ namespace ShareX.ScreenCaptureLib
             {
                 try
                 {
-                    CursorData cursorData = new CursorData();
-                    cursorData.DrawCursor(bitmap, rect.Location);
+                    if (progressivePng != null && drawCursorWithBounds != null)
+                    {
+                        progressivePng.WaitAllWorkersExited();
+                        Rectangle cursorBounds = drawCursorWithBounds(bitmap, rect.Location);
+                        if (!cursorBounds.IsEmpty)
+                        {
+                            progressivePng.InvalidateRows(cursorBounds.Top, cursorBounds.Bottom);
+                        }
+                    }
+                    else
+                    {
+                        CursorData cursorData = new CursorData();
+                        cursorData.DrawCursor(bitmap, rect.Location);
+                    }
                 }
                 catch (Exception e)
                 {
+                    progressivePng?.Dispose();
                     DebugHelper.WriteException(e, "Cursor capture failed.");
                 }
             }

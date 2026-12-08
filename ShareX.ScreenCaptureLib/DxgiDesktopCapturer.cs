@@ -211,6 +211,9 @@ public static unsafe partial class DxgiDesktopCapturer
     /// up to 8 times bigger, and a screen above twice the system DPI draws it scaled up too. In either case the rule
     /// keeps the 256 px square. Caller holds <see cref="SyncLock"/>.
     /// </summary>
+    private static int _cachedDpiGeneration = -1;
+    private static bool _cachedDpiWithinScale;
+
     private static void ResetCursorExtentLocked()
     {
         _cursorExtentHandle = IntPtr.Zero;
@@ -225,6 +228,13 @@ public static unsafe partial class DxgiDesktopCapturer
         {
             if (CursorData.GetCursorSizeMultiplier() > 1f)
             {
+                return;
+            }
+
+            int gen = Volatile.Read(ref _generation);
+            if (_cachedDpiGeneration == gen)
+            {
+                _cursorImageExtentTrusted = _cachedDpiWithinScale;
                 return;
             }
 
@@ -245,7 +255,13 @@ public static unsafe partial class DxgiDesktopCapturer
                 return true;
             }, IntPtr.Zero);
 
-            _cursorImageExtentTrusted = allRead && systemDpi > 0 && maxDpi > 0 && maxDpi <= systemDpi * CursorImageScale;
+            bool trusted = allRead && systemDpi > 0 && maxDpi > 0 && maxDpi <= systemDpi * CursorImageScale;
+            if (allRead && systemDpi > 0 && maxDpi > 0)
+            {
+                _cachedDpiWithinScale = trusted;
+                _cachedDpiGeneration = gen;
+            }
+            _cursorImageExtentTrusted = trusted;
         }
         catch
         {
@@ -469,7 +485,10 @@ public static unsafe partial class DxgiDesktopCapturer
     /// Returns null on any access loss, unsupported HDR format, desktop switch, UAC, or sandbox restriction so
     /// callers cleanly fall back to GDI BitBlt.
     /// </summary>
-    internal static SKBitmap? TryCaptureToBitmap(Rectangle rect, out bool cancelRequest)
+    internal static SKBitmap? TryCaptureToBitmap(Rectangle rect, out bool cancelRequest) =>
+        TryCaptureToBitmapProgressive(rect, out cancelRequest, progressivePng: null);
+
+    internal static SKBitmap? TryCaptureToBitmapProgressive(Rectangle rect, out bool cancelRequest, IProgressivePngSink? progressivePng)
     {
         long lockStart = Stopwatch.GetTimestamp();
         lock (SyncLock)
@@ -477,7 +496,7 @@ public static unsafe partial class DxgiDesktopCapturer
             LinkWork work = _work = new LinkWork(MsSince(lockStart));
             try
             {
-                return TryCaptureToBitmapCore(rect, out cancelRequest);
+                return TryCaptureToBitmapCore(rect, out cancelRequest, progressivePng);
             }
             finally
             {
@@ -487,7 +506,7 @@ public static unsafe partial class DxgiDesktopCapturer
         }
     }
 
-    private static SKBitmap? TryCaptureToBitmapCore(Rectangle rect, out bool cancelRequest)
+    private static SKBitmap? TryCaptureToBitmapCore(Rectangle rect, out bool cancelRequest, IProgressivePngSink? progressivePng)
     {
         cancelRequest = false;
         if (!OperatingSystem.IsWindows() || rect.Width <= 0 || rect.Height <= 0 ||
@@ -559,7 +578,7 @@ public static unsafe partial class DxgiDesktopCapturer
                     return null;
                 }
 
-                SKBitmap? bitmap = ReadbackOutputsToBitmapLocked(rect, intersecting);
+                SKBitmap? bitmap = ReadbackOutputsToBitmapLocked(rect, intersecting, progressivePng);
                 try
                 {
                     if (!FrozenLayoutMatchesLocked(rect, intersecting, generation))
@@ -575,7 +594,11 @@ public static unsafe partial class DxgiDesktopCapturer
                 }
                 finally
                 {
-                    bitmap?.Dispose();
+                    if (bitmap != null)
+                    {
+                        progressivePng?.CancelAndWait();
+                        bitmap.Dispose();
+                    }
                 }
             }
             catch (Exception ex)
@@ -1940,6 +1963,7 @@ public static unsafe partial class DxgiDesktopCapturer
         lock (SyncLock)
         {
             _shutdown = true;
+            _cachedDpiGeneration = -1;
             ClearBufferPools();
             if (_listening)
             {
@@ -2397,7 +2421,8 @@ public static unsafe partial class DxgiDesktopCapturer
         }
     }
 
-    private static SKBitmap ReadbackOutputsToBitmapLocked(Rectangle captureRect, List<OutputSlot> slots)
+    private static SKBitmap ReadbackOutputsToBitmapLocked(Rectangle captureRect, List<OutputSlot> slots,
+        IProgressivePngSink? progressivePng = null)
     {
         int width = captureRect.Width;
         int height = captureRect.Height;
@@ -2487,13 +2512,19 @@ public static unsafe partial class DxgiDesktopCapturer
             List<Rectangle>? uncoveredRects = coveredPixels < (long)width * height
                 ? ComputeUncoveredRectangles(width, height, coveredRects)
                 : null;
-            ExecuteMappedReadbackJobs(jobs, uncoveredRects, dstBaseInt, stride, byteCount);
+            if (progressivePng != null && jobs.Count > 1)
+            {
+                // Bind AFTER strip Flush() so GPU DMA on strip 0 is already running and any cold DIB prewarm had time to complete.
+                progressivePng.BindBitmap(dstBaseInt, stride, byteCount, width, height, blueFirst: true, pixelOwner: bitmap);
+            }
+            ExecuteMappedReadbackJobs(jobs, uncoveredRects, dstBaseInt, stride, byteCount, progressivePng);
 
             bitmap.NotifyPixelsChanged();
             return bitmap;
         }
         catch
         {
+            progressivePng?.CancelAndWait();
             bitmap.Dispose();
             throw;
         }
@@ -2614,7 +2645,8 @@ public static unsafe partial class DxgiDesktopCapturer
     /// worker pool fills uncovered dead-corner rectangles and copies already-mapped strips concurrently. Never calls
     /// Unmap until every active worker has exited.
     /// </summary>
-    private static void ExecuteMappedReadbackJobs(List<ReadbackJob> jobs, List<Rectangle>? uncoveredRects, IntPtr dstBaseInt, int dstStride, int dstLength)
+    private static void ExecuteMappedReadbackJobs(List<ReadbackJob> jobs, List<Rectangle>? uncoveredRects, IntPtr dstBaseInt, int dstStride, int dstLength,
+        IProgressivePngSink? progressivePng = null)
     {
         bool hasUncovered = uncoveredRects is { Count: > 0 };
         if (jobs.Count == 0 && !hasUncovered) return;
@@ -2670,7 +2702,7 @@ public static unsafe partial class DxgiDesktopCapturer
             int slices = !useParallel ? 1
                 : (job.Rotation is ModeRotation.Rotate90 or ModeRotation.Rotate270)
                     ? Math.Max(1, (srcH + 31) / 32)
-                    : Math.Min(Environment.ProcessorCount, Math.Max(1, srcH / 48));
+                    : Math.Min(Environment.ProcessorCount, Math.Max(1, srcH / 24));
             for (int s = 0; s < slices; s++)
             {
                 sliceList.Add(new ReadbackSlice(j, s, slices));
@@ -2684,12 +2716,24 @@ public static unsafe partial class DxgiDesktopCapturer
         int[] rowPitches = new int[jobCount];
         bool[] isMapped = new bool[jobCount];
 
+        IProgressivePngSink? activeSink = progressivePng != null && progressivePng.IsBound ? progressivePng : null;
+        int callerThreadId = Environment.CurrentManagedThreadId;
         int mappedCount = 0;
         int mappingFinished = jobCount == 0 ? 1 : 0;
         int nextSlice = -1;
         int activeWorkers = 0;
+        int waitingWorkers = 0;
         Exception? failure = null;
         object gate = new();
+
+        void NotifySliceReady(int dstY0, int dstY1, int sliceWidth)
+        {
+            if (activeSink != null && activeSink.OnRectCompleted(dstY0, dstY1, sliceWidth) &&
+                Volatile.Read(ref waitingWorkers) > 0)
+            {
+                lock (gate) Monitor.PulseAll(gate);
+            }
+        }
 
         void ProcessOneSlice(ReadbackSlice slice)
         {
@@ -2699,6 +2743,7 @@ public static unsafe partial class DxgiDesktopCapturer
                 int y0 = rect.Top + (int)((long)rect.Height * slice.SliceIndex / slice.SliceCount);
                 int y1 = rect.Top + (int)((long)rect.Height * (slice.SliceIndex + 1) / slice.SliceCount);
                 FillRectBandOpaqueBlack(dstBaseInt, dstStride, rect.X, rect.Width, y0, y1);
+                NotifySliceReady(y0, y1, rect.Width);
                 return;
             }
 
@@ -2716,6 +2761,7 @@ public static unsafe partial class DxgiDesktopCapturer
                 int y1 = (int)((long)srcH * (slice.SliceIndex + 1) / slice.SliceCount);
                 CopyRotatedSubrect(srcPtr, pitch, srcX0, srcY0 + y0, srcW, y1 - y0,
                     (byte*)dstBaseInt, dstStride, job.DstX, job.DstY + y0, job.Rotation, parallel: false);
+                NotifySliceReady(job.DstY + y0, job.DstY + y1, srcW);
             }
             else if (job.Rotation == ModeRotation.Rotate180)
             {
@@ -2723,11 +2769,13 @@ public static unsafe partial class DxgiDesktopCapturer
                 int y1 = (int)((long)srcH * (slice.SliceIndex + 1) / slice.SliceCount);
                 CopyRotatedSubrect(srcPtr, pitch, srcX0, srcY0 + y0, srcW, y1 - y0,
                     (byte*)dstBaseInt, dstStride, job.DstX, job.DstY + (srcH - y1), job.Rotation, parallel: false);
+                NotifySliceReady(job.DstY + (srcH - y1), job.DstY + (srcH - y0), srcW);
             }
             else if (slice.SliceCount == 1)
             {
                 CopyRotatedSubrect(srcPtr, pitch, srcX0, srcY0, srcW, srcH,
                     (byte*)dstBaseInt, dstStride, job.DstX, job.DstY, job.Rotation, parallel: false);
+                NotifySliceReady(job.DstY, job.DstY + srcW, srcH);
             }
             else
             {
@@ -2738,11 +2786,13 @@ public static unsafe partial class DxgiDesktopCapturer
                 int dstOffX = job.Rotation == ModeRotation.Rotate90 ? (srcH - y1) : y0;
                 CopyRotatedSubrect(srcPtr, pitch, srcX0, srcY0 + y0, srcW, bandH,
                     (byte*)dstBaseInt, dstStride, job.DstX + dstOffX, job.DstY, job.Rotation, parallel: false);
+                NotifySliceReady(job.DstY, job.DstY + srcW, bandH);
             }
         }
 
         void DrainSlices()
         {
+            object? pngWorkerState = null;
             try
             {
                 int idx;
@@ -2752,13 +2802,30 @@ public static unsafe partial class DxgiDesktopCapturer
                     ReadbackSlice slice = allSlices[idx];
                     if (slice.JobIndex >= 0 && Volatile.Read(ref mappedCount) <= slice.JobIndex)
                     {
-                        lock (gate)
+                        while (Volatile.Read(ref mappedCount) <= slice.JobIndex &&
+                               Volatile.Read(ref mappingFinished) == 0 &&
+                               Volatile.Read(ref failure) == null)
                         {
-                            while (Volatile.Read(ref mappedCount) <= slice.JobIndex &&
-                                   Volatile.Read(ref mappingFinished) == 0 &&
-                                   Volatile.Read(ref failure) == null)
+                            // Opportunistically encode completed PNG bands + CF_DIB rows out of L2/L3 while waiting on early GPU PCIe DMA;
+                            // stop before the final strip so slow E-cores never stall Unmap/handoff while still holding activeWorkers.
+                            if (activeSink != null &&
+                                Volatile.Read(ref mappedCount) < jobCount - 1 &&
+                                activeSink.TryEncodeOneReadyBand(ref pngWorkerState))
                             {
-                                Monitor.Wait(gate);
+                                continue;
+                            }
+
+                            lock (gate)
+                            {
+                                if (Volatile.Read(ref mappedCount) <= slice.JobIndex &&
+                                    Volatile.Read(ref mappingFinished) == 0 &&
+                                    Volatile.Read(ref failure) == null &&
+                                    (activeSink == null || Volatile.Read(ref mappedCount) >= jobCount - 1 || !activeSink.HasReadyWork))
+                                {
+                                    Interlocked.Increment(ref waitingWorkers);
+                                    try { Monitor.Wait(gate); }
+                                    finally { Interlocked.Decrement(ref waitingWorkers); }
+                                }
                             }
                         }
                         if (Volatile.Read(ref mappedCount) <= slice.JobIndex || Volatile.Read(ref failure) != null)
@@ -2780,9 +2847,33 @@ public static unsafe partial class DxgiDesktopCapturer
             }
             finally
             {
+                // Hand off hot helper threads directly into continuous PNG+DIB24 draining AFTER detaching from
+                // activeWorkers so the immediate-context thread can Unmap all staging textures immediately without
+                // sleeping/re-waking 31 ThreadPool threads between screen readback and file streaming.
+                bool continuePng = activeSink != null &&
+                    activeSink.AllowContinueAfterReadback &&
+                    Environment.CurrentManagedThreadId != callerThreadId &&
+                    Volatile.Read(ref failure) == null &&
+                    activeSink.TryEnterWorker();
                 if (Interlocked.Decrement(ref activeWorkers) == 0)
                 {
                     lock (gate) Monitor.PulseAll(gate);
+                }
+                if (continuePng)
+                {
+                    try
+                    {
+                        activeSink!.DrainRemainingBandsAfterReadback(ref pngWorkerState);
+                    }
+                    finally
+                    {
+                        activeSink!.ExitWorker();
+                        if (pngWorkerState != null) activeSink.ReturnWorkerState(pngWorkerState);
+                    }
+                }
+                else if (pngWorkerState != null)
+                {
+                    activeSink?.ReturnWorkerState(pngWorkerState);
                 }
             }
         }
@@ -2866,13 +2957,19 @@ public static unsafe partial class DxgiDesktopCapturer
         }
         finally
         {
-            // Wait for every active worker to exit BEFORE unmapping any D3D11 staging texture.
+            // Wait for every active readback worker to finish reading staging memory BEFORE unmapping any D3D11 staging texture.
             lock (gate)
             {
                 while (Volatile.Read(ref activeWorkers) != 0)
                 {
                     Monitor.Wait(gate);
                 }
+            }
+
+            if (activeSink != null)
+            {
+                if (Volatile.Read(ref failure) == null) activeSink.MarkReadbackComplete();
+                else activeSink.CancelAndWait();
             }
 
             for (int j = 0; j < jobCount; j++)
@@ -3744,14 +3841,14 @@ public static unsafe partial class DxgiDesktopCapturer
             desc.DesktopCoordinates.Right == Bounds.Right && desc.DesktopCoordinates.Bottom == Bounds.Bottom;
 
         /// <summary>
-        /// The unrotated output split into horizontal bands of about 240 rows, each in its own staging texture, so the
+        /// The unrotated output split into horizontal bands of about 360 rows, each in its own staging texture, so the
         /// CPU copies band k while the GPU still moves band k+1 over PCIe; with one staging texture Map waits for the
         /// whole transfer first. The bands depend only on the output size, so captures of any size share them, and
         /// together they are no larger than the single full-size staging texture they replace.
         /// </summary>
         public ID3D11Texture2D[]? StagingStrips { get; private set; }
 
-        private const int TargetStripRows = 240;
+        private const int TargetStripRows = 360;
 
         public ID3D11Texture2D[] EnsureStagingStrips(out int stripRows)
         {
@@ -4144,4 +4241,26 @@ public sealed class DxgiGpuDesktopSnapshot : IDisposable
         }
         DxgiDesktopCapturer.DecrementLiveSnapshotCount();
     }
+}
+
+/// <summary>
+/// Decouples DXGI readback from ShareX.HelpersLib.FastPngWriter so standalone regression harnesses
+/// (dxgi-regression, keeper-lock-test) compile DxgiDesktopCapturer.cs + Screenshot.cs without extra stubs.
+/// </summary>
+internal interface IProgressivePngSink : IDisposable
+{
+    bool IsBound { get; }
+    bool AllowContinueAfterReadback { get; }
+    bool HasReadyWork { get; }
+    void BindBitmap(IntPtr pixelsPtr, int rowBytes, long byteCount, int width, int height, bool blueFirst, object? pixelOwner);
+    bool OnRectCompleted(int y0, int y1, int rectWidth);
+    void MarkReadbackComplete();
+    bool TryEnterWorker();
+    void ExitWorker();
+    bool TryEncodeOneReadyBand(ref object? workerState);
+    void DrainRemainingBandsAfterReadback(ref object? workerState);
+    void ReturnWorkerState(object workerState);
+    void WaitAllWorkersExited();
+    void CancelAndWait();
+    void InvalidateRows(int top, int bottom);
 }
