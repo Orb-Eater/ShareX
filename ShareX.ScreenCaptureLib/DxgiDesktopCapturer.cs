@@ -4607,6 +4607,9 @@ public static unsafe partial class DxgiDesktopCapturer
                 Context?.Flush();
                 using IDXGIDevice3? dxgi3 = Device?.QueryInterfaceOrNull<IDXGIDevice3>();
                 dxgi3?.Trim();
+                // A second Flush + Trim immediately retires deferred staging-texture backing slabs queued by the first pass.
+                Context?.Flush();
+                dxgi3?.Trim();
             }
             catch (Exception ex)
             {
@@ -4756,17 +4759,19 @@ public static unsafe partial class DxgiDesktopCapturer
 
         public bool HasDirectRingSlot(int slotIndex, int width, int height) =>
             _ringStagings != null && (uint)slotIndex < (uint)_ringStagings.Length &&
-            _ringW == width && _ringH == height && _ringStagings[slotIndex] != null;
+            _ringW >= width && _ringH >= height && _ringStagings[slotIndex] != null;
 
         public void PrepareDirectRingSlotArray(int width, int height)
         {
             const int slotCount = 3;
-            if (_ringStagings == null || _ringStagings.Length != slotCount || _ringW != width || _ringH != height)
+            if (_ringStagings == null || _ringStagings.Length != slotCount || _ringW < width || _ringH < height)
             {
+                int newW = Math.Max(width, _ringW);
+                int newH = Math.Max(height, _ringH);
                 ReleaseDirectRingStagings();
                 _ringStagings = new ID3D11Texture2D?[slotCount];
-                _ringW = width;
-                _ringH = height;
+                _ringW = newW;
+                _ringH = newH;
             }
         }
 
@@ -4819,7 +4824,7 @@ public static unsafe partial class DxgiDesktopCapturer
                 return existing;
             }
 
-            ID3D11Texture2D tex = CreateDirectRingTextureFreeThreaded(width, height);
+            ID3D11Texture2D tex = CreateDirectRingTextureFreeThreaded(_ringW, _ringH);
             _ringStagings[slotIndex] = tex;
             return tex;
         }
