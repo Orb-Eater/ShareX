@@ -873,7 +873,14 @@ public static class RegionCaptureIntegration
         long epoch;
         lock (CursorCacheLock)
         {
-            if (_cacheableStaticStockCursors != null) return;
+            if (_cacheableStaticStockCursors != null)
+            {
+                if (_cursorPreferenceHooked && Volatile.Read(ref _shutdown) == 0)
+                {
+                    Volatile.Write(ref _stockCursorCacheReady, 1);
+                }
+                return;
+            }
             epoch = _cursorCacheEpoch;
         }
         IntPtr[] built = BuildCacheableStaticStockCursors();
@@ -886,17 +893,6 @@ public static class RegionCaptureIntegration
                 Volatile.Write(ref _stockCursorCacheReady, 1);
             }
         }
-    }
-
-    private static IntPtr[] GetOrBuildCacheableStaticStockCursorsLocked()
-    {
-        if (_cacheableStaticStockCursors != null) return _cacheableStaticStockCursors;
-        _cacheableStaticStockCursors = BuildCacheableStaticStockCursors();
-        if (_cursorPreferenceHooked && Volatile.Read(ref _shutdown) == 0)
-        {
-            Volatile.Write(ref _stockCursorCacheReady, 1);
-        }
-        return _cacheableStaticStockCursors;
     }
 
     public static void WarmUpStockCursorCacheSync()
@@ -971,11 +967,20 @@ public static class RegionCaptureIntegration
         if (!OperatingSystem.IsWindows() || Volatile.Read(ref _shutdown) != 0) return;
         if (Volatile.Read(ref _stockCursorCacheReady) != 0) return;
         if (Interlocked.CompareExchange(ref _stockCursorWarmupQueued, 1, 0) != 0) return;
-        if (!ThreadPool.UnsafeQueueUserWorkItem(static _ =>
+        bool queued = false;
+        try
         {
-            try { WarmUpStockCursorCacheSync(); }
-            finally { Volatile.Write(ref _stockCursorWarmupQueued, 0); }
-        }, (object?)null, preferLocal: false))
+            queued = ThreadPool.UnsafeQueueUserWorkItem(static _ =>
+            {
+                try { WarmUpStockCursorCacheSync(); }
+                finally { Volatile.Write(ref _stockCursorWarmupQueued, 0); }
+            }, (object?)null, preferLocal: false);
+        }
+        catch
+        {
+            queued = false;
+        }
+        if (!queued)
         {
             Volatile.Write(ref _stockCursorWarmupQueued, 0);
         }
@@ -984,7 +989,8 @@ public static class RegionCaptureIntegration
     private static bool IsCacheableStaticStockCursorLocked(IntPtr handle)
     {
         if (handle == IntPtr.Zero) return false;
-        IntPtr[] allowed = GetOrBuildCacheableStaticStockCursorsLocked();
+        IntPtr[]? allowed = _cacheableStaticStockCursors;
+        if (allowed == null) return false;
         for (int i = 0; i < allowed.Length; i++)
         {
             if (allowed[i] == handle) return true;
@@ -1486,7 +1492,6 @@ public static class RegionCaptureIntegration
         if (!data.EffectiveSize.IsEmpty) return data.EffectiveSize;
         if (data.Handle == IntPtr.Zero) return Size.Empty;
 
-        EnsureStockCursorListBuilt();
         lock (CursorCacheLock)
         {
             if (data.Handle == _cachedCursorHandle && !_cachedCursorSize.IsEmpty &&

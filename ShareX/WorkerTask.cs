@@ -2037,38 +2037,60 @@ namespace ShareX
                         else if (!string.IsNullOrEmpty(Info.FilePath))
                         {
                             DebugHelper.WriteLine("Overlapped clipboard PNG/DIB handle unavailable after direct ring save; falling back to saved file.");
-                            long tsFallbackClip0 = System.Diagnostics.Stopwatch.GetTimestamp();
-                            bool fallbackCopied = false;
                             try
                             {
                                 byte[] savedBytes = File.ReadAllBytes(Info.FilePath);
-                                using SkiaSharp.SKBitmap decoded = SkiaSharp.SKBitmap.Decode(savedBytes);
-                                if (decoded != null)
+                                if (dibHGlobal != IntPtr.Zero && savedBytes.Length > 0)
                                 {
-                                    using ClipboardHelpers.PreparedClipboardImage prepared = ClipboardHelpers.PrepareImageHandlesWithSharedPng(
-                                        decoded, savedBytes, Path.GetFileName(Info.FilePath), knownOpaque: true);
-                                    fallbackCopied = ClipboardHelpers.CommitPreparedImageCore(overlappedClipboardIntent.Value, prepared, deferPrewarm: true);
-                                    if (fallbackCopied)
+                                    // Reuse the already-built CF_DIB handle without decoding the saved PNG.
+                                    IntPtr filePngH = WindowsClipboard.AllocHGlobal(savedBytes);
+                                    try
                                     {
-                                        lastClipboardCopied = true;
+                                        if (filePngH != IntPtr.Zero)
+                                        {
+                                            CommitClipboardHandles(overlappedClipboardIntent.Value, ref dibHGlobal, dibByteCount, ref filePngH, savedBytes.Length);
+                                        }
+                                    }
+                                    finally
+                                    {
+                                        if (filePngH != IntPtr.Zero) WindowsClipboard.FreeHGlobal(filePngH);
+                                    }
+                                }
+                                else
+                                {
+                                    long tsFallbackClip0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                                    bool fallbackCopied = false;
+                                    try
+                                    {
+                                        using SkiaSharp.SKBitmap decoded = SkiaSharp.SKBitmap.Decode(savedBytes);
+                                        if (decoded != null)
+                                        {
+                                            using ClipboardHelpers.PreparedClipboardImage prepared = ClipboardHelpers.PrepareImageHandlesWithSharedPng(
+                                                decoded, savedBytes, Path.GetFileName(Info.FilePath), knownOpaque: true);
+                                            fallbackCopied = ClipboardHelpers.CommitPreparedImageCore(overlappedClipboardIntent.Value, prepared, deferPrewarm: true);
+                                            if (fallbackCopied)
+                                            {
+                                                lastClipboardCopied = true;
+                                            }
+                                        }
+                                    }
+                                    finally
+                                    {
+                                        if (Info.Metadata != null)
+                                        {
+                                            Info.Metadata.ClipboardCommitMs = System.Diagnostics.Stopwatch
+                                                .GetElapsedTime(tsFallbackClip0, System.Diagnostics.Stopwatch.GetTimestamp()).TotalMilliseconds;
+                                        }
+                                        if (fallbackCopied)
+                                        {
+                                            DebugHelper.WriteLine("Image copied to clipboard.");
+                                        }
                                     }
                                 }
                             }
                             catch (Exception fbEx)
                             {
                                 DebugHelper.WriteException(fbEx, "Direct ring saved-file clipboard fallback failed.");
-                            }
-                            finally
-                            {
-                                if (Info.Metadata != null)
-                                {
-                                    Info.Metadata.ClipboardCommitMs = System.Diagnostics.Stopwatch
-                                        .GetElapsedTime(tsFallbackClip0, System.Diagnostics.Stopwatch.GetTimestamp()).TotalMilliseconds;
-                                }
-                                if (fallbackCopied)
-                                {
-                                    DebugHelper.WriteLine("Image copied to clipboard.");
-                                }
                             }
                         }
                     }

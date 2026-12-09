@@ -3365,9 +3365,25 @@ public static unsafe partial class DxgiDesktopCapturer
             for (int w = 0; w < helperCount; w++)
             {
                 Interlocked.Increment(ref activeWorkers);
-                if (!ThreadPool.UnsafeQueueUserWorkItem(static state => state(), helperAction, preferLocal: false))
+                bool queued = false;
+                try
                 {
-                    Interlocked.Decrement(ref activeWorkers);
+                    queued = ThreadPool.UnsafeQueueUserWorkItem(static state => state(), helperAction, preferLocal: false);
+                }
+                catch
+                {
+                    if (Interlocked.Decrement(ref activeWorkers) == 0)
+                    {
+                        lock (gate) Monitor.PulseAll(gate);
+                    }
+                    throw;
+                }
+                if (!queued)
+                {
+                    if (Interlocked.Decrement(ref activeWorkers) == 0)
+                    {
+                        lock (gate) Monitor.PulseAll(gate);
+                    }
                     break;
                 }
             }

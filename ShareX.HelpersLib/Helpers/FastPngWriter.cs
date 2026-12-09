@@ -1356,7 +1356,16 @@ public static unsafe class FastPngWriter
                 _bandReady = new int[bc];
                 Volatile.Write(ref _streamStop, 0);
                 Volatile.Write(ref _streamThreadActive, 1);
-                if (!ThreadPool.UnsafeQueueUserWorkItem(static s => ((DirectRingSession)s).StreamWriterLoop(), this, preferLocal: false))
+                bool streamQueued = false;
+                try
+                {
+                    streamQueued = ThreadPool.UnsafeQueueUserWorkItem(static s => ((DirectRingSession)s).StreamWriterLoop(), this, preferLocal: false);
+                }
+                catch
+                {
+                    streamQueued = false;
+                }
+                if (!streamQueued)
                 {
                     Volatile.Write(ref _streamThreadActive, 0);
                     _bandReady = null;
@@ -2389,6 +2398,8 @@ public static unsafe class FastPngWriter
             if (!IsCompleted || _liveDibHandle == IntPtr.Zero) return false;
 
             SignalAndWaitStreamThread(1);
+            IntPtr discardedPng = Interlocked.Exchange(ref _streamClipPngHandle, IntPtr.Zero);
+            if (discardedPng != IntPtr.Zero) WindowsClipboard.FreeHGlobal(discardedPng);
             if (_streamFileCompleted && !_streamFileConsumed && !string.IsNullOrEmpty(_streamFilePath))
             {
                 try { if (File.Exists(_streamFilePath)) File.Delete(_streamFilePath); } catch { }
@@ -3829,7 +3840,17 @@ public static unsafe class FastPngWriter
                 for (int s = 1; s < sliceCount; s++)
                 {
                     Interlocked.Increment(ref pendingSlices);
-                    if (!ThreadPool.UnsafeQueueUserWorkItem(static fn => fn(), sliceWorker, preferLocal: false))
+                    bool queued = false;
+                    try
+                    {
+                        queued = ThreadPool.UnsafeQueueUserWorkItem(static fn => fn(), sliceWorker, preferLocal: false);
+                    }
+                    catch
+                    {
+                        Interlocked.Decrement(ref pendingSlices);
+                        throw;
+                    }
+                    if (!queued)
                     {
                         Interlocked.Decrement(ref pendingSlices);
                         break;
