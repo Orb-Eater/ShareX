@@ -3476,7 +3476,8 @@ public static unsafe partial class DxgiDesktopCapturer
                         {
                             ID3D11Texture2D nextTex = ring[nextS]!;
                             long tMNext0 = Stopwatch.GetTimestamp();
-                            if (ctx.Map(nextTex, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.DoNotWait, out MappedSubresource mNext).Success)
+                            // D3D11_MAP_FLAG_DO_NOT_WAIT = 0x00100000 (numeric cast keeps standalone MockDxgi.cs compiling).
+                            if (ctx.Map(nextTex, 0, MapMode.Read, (Vortice.Direct3D11.MapFlags)0x00100000, out MappedSubresource mNext).Success)
                             {
                                 mapTotalTicks += Stopwatch.GetTimestamp() - tMNext0;
                                 isMapped[nextS] = true;
