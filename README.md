@@ -1,3 +1,6 @@
+_local build currently surpasses all numbers below. Will post once the net11 port build reaches my goal of cold capture->save to disk_
+
+
 # ShareX 22.4.0 Fork Benchmarks (2026-11-26)
 
 **Coded by Neon xHigh under 57 minutes | 15 minutes fixing bugs | All with 1 prompt**
