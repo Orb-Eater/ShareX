@@ -59,8 +59,84 @@ namespace ShareX.HelpersLib
             });
         }
 
-        public static Rectangle GetScreenWorkingArea()
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        private struct WIN32_MONITORINFO
         {
+            public int cbSize;
+            public RECT rcMonitor;
+            public RECT rcWork;
+            public uint dwFlags;
+        }
+
+        private delegate bool MonitorEnumDelegate(IntPtr hMonitor, IntPtr hdcMonitor, IntPtr lprcMonitor, IntPtr dwData);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+        private static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, MonitorEnumDelegate lpfnEnum, IntPtr dwData);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "GetMonitorInfoW")]
+        [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+        private static extern bool GetMonitorInfoBasic(IntPtr hMonitor, ref WIN32_MONITORINFO lpmi);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
+
+        private const uint MONITOR_DEFAULTTOPRIMARY = 1;
+
+        private static bool TryGetWin32MonitorRect(Point point, bool workingArea, out Rectangle rect)
+        {
+            rect = Rectangle.Empty;
+            if (!OperatingSystem.IsWindows()) return false;
+            IntPtr hMon = MonitorFromPoint(new POINT(point.X, point.Y), MONITOR_DEFAULTTOPRIMARY);
+            if (hMon == IntPtr.Zero) return false;
+            WIN32_MONITORINFO mi = new() { cbSize = System.Runtime.CompilerServices.Unsafe.SizeOf<WIN32_MONITORINFO>() };
+            if (!GetMonitorInfoBasic(hMon, ref mi)) return false;
+            RECT r = workingArea ? mi.rcWork : mi.rcMonitor;
+            int w = r.Right - r.Left;
+            int h = r.Bottom - r.Top;
+            if (w <= 0 || h <= 0) return false;
+            rect = new Rectangle(r.Left, r.Top, w, h);
+            return true;
+        }
+
+        public static unsafe Rectangle GetScreenWorkingArea()
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                Rectangle union = Rectangle.Empty;
+                int hasAny = 0;
+                int left = 0, top = 0, right = 0, bottom = 0;
+                bool ok = EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (hMon, _, _, _) =>
+                {
+                    WIN32_MONITORINFO mi = new() { cbSize = System.Runtime.CompilerServices.Unsafe.SizeOf<WIN32_MONITORINFO>() };
+                    if (GetMonitorInfoBasic(hMon, ref mi))
+                    {
+                        RECT w = mi.rcWork;
+                        if (w.Right > w.Left && w.Bottom > w.Top)
+                        {
+                            if (hasAny == 0)
+                            {
+                                left = w.Left; top = w.Top; right = w.Right; bottom = w.Bottom;
+                                hasAny = 1;
+                            }
+                            else
+                            {
+                                if (w.Left < left) left = w.Left;
+                                if (w.Top < top) top = w.Top;
+                                if (w.Right > right) right = w.Right;
+                                if (w.Bottom > bottom) bottom = w.Bottom;
+                            }
+                        }
+                    }
+                    return true;
+                }, IntPtr.Zero);
+                if (ok && hasAny != 0)
+                {
+                    union = new Rectangle(left, top, right - left, bottom - top);
+                    return union;
+                }
+            }
+
             return ShareX.AvaloniaUI.Integration.DesktopServices.Run(() =>
             {
                 var all = ShareX.AvaloniaUI.Integration.DesktopServices.GetWindow().Screens.All;
@@ -83,12 +159,22 @@ namespace ShareX.HelpersLib
 
         public static Rectangle GetActiveScreenBounds()
         {
-            return DesktopScreen.FromPoint(GetCursorPosition()).Bounds;
+            Point pt = GetCursorPosition();
+            if (TryGetWin32MonitorRect(pt, workingArea: false, out Rectangle r))
+            {
+                return r;
+            }
+            return DesktopScreen.FromPoint(pt).Bounds;
         }
 
         public static Rectangle GetActiveScreenWorkingArea()
         {
-            return DesktopScreen.FromPoint(GetCursorPosition()).WorkingArea;
+            Point pt = GetCursorPosition();
+            if (TryGetWin32MonitorRect(pt, workingArea: true, out Rectangle r))
+            {
+                return r;
+            }
+            return DesktopScreen.FromPoint(pt).WorkingArea;
         }
 
         public static Rectangle GetPrimaryScreenBounds()

@@ -1881,6 +1881,9 @@ namespace ShareX
                         ClipboardHelpers.CreateFromDirectDibAndPngHGlobals(
                             directRing.Width, directRing.Height, Info.FileName,
                             takeDib, dibBytes, takePng, pngBytes);
+                    // Preserve the DIB cache epoch captured on the allocating UI thread so idle trim invalidation
+                    // cannot be bypassed if clipboard commit fails on this worker thread.
+                    prepared.CacheEpoch = directRing.DibCacheEpoch;
                     if (ClipboardHelpers.CommitPreparedImage(intent, prepared))
                     {
                         lastClipboardCopied = true;
@@ -1913,7 +1916,7 @@ namespace ShareX
                     finally
                     {
                         if (skipPng != IntPtr.Zero) WindowsClipboard.FreeHGlobal(skipPng);
-                        if (skipDib != IntPtr.Zero) WindowsClipboard.FreeHGlobal(skipDib);
+                        if (skipDib != IntPtr.Zero) WindowsClipboard.ReturnUnusedOrFreeDibHGlobal(skipDib, skipDibBytes, directRing.DibCacheEpoch);
                     }
                 }
                 return true;
@@ -1948,6 +1951,10 @@ namespace ShareX
                     }
                     DebugHelper.WriteLine("Image saved to file: " + Info.FilePath);
                 }
+                else
+                {
+                    DebugHelper.WriteLine("Direct ring image save returned false without writing: " + directFilePath);
+                }
             }
             catch (Exception ex)
             {
@@ -1958,7 +1965,7 @@ namespace ShareX
                 }
                 if (dibHGlobal != IntPtr.Zero)
                 {
-                    WindowsClipboard.FreeHGlobal(dibHGlobal);
+                    WindowsClipboard.ReturnUnusedOrFreeDibHGlobal(dibHGlobal, dibByteCount, directRing.DibCacheEpoch);
                     dibHGlobal = IntPtr.Zero;
                 }
 
@@ -1981,7 +1988,7 @@ namespace ShareX
                     finally
                     {
                         if (fbPng != IntPtr.Zero) WindowsClipboard.FreeHGlobal(fbPng);
-                        if (fbDib != IntPtr.Zero) WindowsClipboard.FreeHGlobal(fbDib);
+                        if (fbDib != IntPtr.Zero) WindowsClipboard.ReturnUnusedOrFreeDibHGlobal(fbDib, fbDibBytes, directRing.DibCacheEpoch);
                     }
                 }
                 return true;
@@ -1989,15 +1996,22 @@ namespace ShareX
 
             try
             {
-                if (directSaved && wantOverlappedClip && dibHGlobal != IntPtr.Zero && pngHGlobal != IntPtr.Zero)
+                if (directSaved && wantOverlappedClip)
                 {
-                    CommitClipboardHandles(overlappedClipboardIntent.Value, ref dibHGlobal, dibByteCount, ref pngHGlobal, pngByteCount);
+                    if (dibHGlobal != IntPtr.Zero && pngHGlobal != IntPtr.Zero)
+                    {
+                        CommitClipboardHandles(overlappedClipboardIntent.Value, ref dibHGlobal, dibByteCount, ref pngHGlobal, pngByteCount);
+                    }
+                    else
+                    {
+                        DebugHelper.WriteLine("Overlapped clipboard PNG/DIB handle unavailable after direct ring save.");
+                    }
                 }
             }
             finally
             {
                 if (pngHGlobal != IntPtr.Zero) WindowsClipboard.FreeHGlobal(pngHGlobal);
-                if (dibHGlobal != IntPtr.Zero) WindowsClipboard.FreeHGlobal(dibHGlobal);
+                if (dibHGlobal != IntPtr.Zero) WindowsClipboard.ReturnUnusedOrFreeDibHGlobal(dibHGlobal, dibByteCount, directRing.DibCacheEpoch);
             }
 
             return true;

@@ -183,11 +183,7 @@ namespace ShareX.ScreenCaptureLib
             private Rectangle[]? _cachedSource;
             private FastPngWriter.PixelRect[]? _cachedMonitors;
 
-            public bool TryBegin(int width, int height, out int bandCount, out int groupSizeBands, out int slotHeight) =>
-                session.TryBegin(width, height, out bandCount, out groupSizeBands, out slotHeight);
-
-            public void EncodeBandFromRingSlot(int bandIndex, IntPtr slotPtr, int slotRowPitch, int slotCopyFirstY, int slotCopyRowCount,
-                Rectangle[] sortedLocalMonitors, ref object? workerState)
+            private FastPngWriter.PixelRect[] GetMonitors(Rectangle[] sortedLocalMonitors)
             {
                 FastPngWriter.PixelRect[]? monitors = System.Threading.Volatile.Read(ref _cachedMonitors);
                 if (monitors == null || !ReferenceEquals(System.Threading.Volatile.Read(ref _cachedSource), sortedLocalMonitors))
@@ -202,7 +198,30 @@ namespace ShareX.ScreenCaptureLib
                     System.Threading.Volatile.Write(ref _cachedMonitors, converted);
                     monitors = converted;
                 }
+                return monitors;
+            }
 
+            public bool TryBegin(int width, int height, out int bandCount, out int groupSizeBands, out int slotHeight) =>
+                session.TryBegin(width, height, out bandCount, out groupSizeBands, out slotHeight);
+
+            public void PrewarmWorkerState(ref object? workerState, int workerIndex, int workerCount, Rectangle[] sortedLocalMonitors, ref int mappedGroupCount)
+            {
+                FastPngWriter.PixelRect[] monitors = GetMonitors(sortedLocalMonitors);
+                object state = workerState!;
+                try
+                {
+                    session.PrewarmWorkerState(ref state, workerIndex, workerCount, monitors, ref mappedGroupCount);
+                }
+                finally
+                {
+                    workerState = state;
+                }
+            }
+
+            public void EncodeBandFromRingSlot(int bandIndex, IntPtr slotPtr, int slotRowPitch, int slotCopyFirstY, int slotCopyRowCount,
+                Rectangle[] sortedLocalMonitors, ref object? workerState)
+            {
+                FastPngWriter.PixelRect[] monitors = GetMonitors(sortedLocalMonitors);
                 object state = workerState!;
                 try
                 {

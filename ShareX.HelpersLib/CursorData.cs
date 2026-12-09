@@ -132,9 +132,16 @@ namespace ShareX.HelpersLib
         private static long _cachedSizeMultiplierUntilTicks;
         private static int _userPrefHooked;
 
-        static CursorData()
+        private static void EnsureUserPreferenceHookAsync()
         {
-            if (OperatingSystem.IsWindows() && Interlocked.Exchange(ref _userPrefHooked, 1) == 0)
+            if (!OperatingSystem.IsWindows() || Interlocked.Exchange(ref _userPrefHooked, 1) != 0)
+            {
+                return;
+            }
+
+            // Subscribe off the capture critical path so the first cold PrintScreen never stalls 2-5 ms
+            // initializing Microsoft.Win32.SystemEvents' hidden broadcast window/thread.
+            ThreadPool.UnsafeQueueUserWorkItem(static _ =>
             {
                 try
                 {
@@ -143,7 +150,7 @@ namespace ShareX.HelpersLib
                 catch
                 {
                 }
-            }
+            }, (object)null, preferLocal: false);
         }
 
         public static float GetCursorSizeMultiplier()
@@ -165,6 +172,7 @@ namespace ShareX.HelpersLib
 
             Volatile.Write(ref _cachedSizeMultiplier, sizeMultiplier);
             Volatile.Write(ref _cachedSizeMultiplierUntilTicks, now + 60000);
+            EnsureUserPreferenceHookAsync();
             return sizeMultiplier;
         }
 

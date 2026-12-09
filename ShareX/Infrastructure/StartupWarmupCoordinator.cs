@@ -210,7 +210,14 @@ internal static class StartupWarmupCoordinator
                 InteropWarmup.Prelink(typeof(IdleMemoryCoordinator), "PrefetchVirtualMemory", "GetCurrentProcess");
                 InteropWarmup.Prelink(typeof(NativeMethods),
                     "GetSystemMetrics", "GlobalAlloc", "GlobalSize", "GlobalLock", "GlobalUnlock", "GlobalFree",
-                    "GetClipboardSequenceNumber", "RegisterClipboardFormat");
+                    "GetClipboardSequenceNumber", "RegisterClipboardFormat",
+                    "OpenClipboardNative", "CloseClipboardNative", "EmptyClipboardNative", "SetClipboardDataNative",
+                    "GetMonitorInfo", "OpenProcess", "QueryFullProcessImageName", "CloseHandle",
+                    "GetWindowThreadProcessId", "CreateDIBSection", "CreateCompatibleDC", "SelectObject", "DeleteDC");
+                InteropWarmup.Prelink(typeof(WindowsImageInterop), "GetBitmapObject", "GetDIBits", "GdiFlush");
+                InteropWarmup.Prelink(typeof(CaptureHelpers), "EnumDisplayMonitors", "GetMonitorInfoBasic", "MonitorFromPoint");
+                _ = HotkeyType.PrintScreen.GetLocalizedDescription();
+                _ = CursorData.GetCursorSizeMultiplier();
             }
             catch (Exception e)
             {

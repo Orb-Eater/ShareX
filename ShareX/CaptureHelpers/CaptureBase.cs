@@ -93,6 +93,7 @@ namespace ShareX
 
             bool toastClosedAndFlushed = false;
             if (taskSettings.GeneralSettings.ToastWindowAutoHide &&
+                NotificationToastState.HasActiveOrPending &&
                 await NotificationWindow.CloseActiveWindowForCaptureAsync() && OperatingSystem.IsWindows())
             {
                 // A live toast was closed (including one excluded via WDA_EXCLUDEFROMCAPTURE, which still causes DWM

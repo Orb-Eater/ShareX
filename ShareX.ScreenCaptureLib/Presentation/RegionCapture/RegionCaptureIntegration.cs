@@ -1722,7 +1722,8 @@ public static class RegionCaptureIntegration
         }
 
         InteropWarmup.Prelink(typeof(NativeMethods),
-            "BringWindowToTop", "SetForegroundWindow", "GetForegroundWindow", "GetCursorPos", "ClipCursor",
+            "BringWindowToTopNative", "SetForegroundWindowNative", "GetForegroundWindow", "GetCursorPos",
+            "ClipCursorRectNative", "ClipCursorPtrNative",
             "GetCursorInfo", "CopyIcon", "GetIconInfo", "DeleteObject", "DestroyIcon", "DrawIconEx",
             "EnumWindows", "EnumChildWindows", "IsWindowVisible", "IsIconic", "IsZoomed",
             "DwmIsCompositionEnabled", "DwmGetWindowAttribute", "GetClassName", "GetClientRect", "ClientToScreen",
