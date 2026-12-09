@@ -300,8 +300,24 @@ public partial class RegionCaptureWindow : Window
 
         Interlocked.Exchange(ref _deferredParkScreenshot, null)?.Dispose();
         DxgiAngleSurfaceSource.DisposePreviewResources(Interlocked.Exchange(ref _deferredParkReplacements, null));
-        Interlocked.Exchange(ref _deferredParkGpuSource, null)?.Dispose();
-        Interlocked.Exchange(ref _deferredParkGpuSnapshot, null)?.Dispose();
+        DxgiAngleSurfaceSource? gpuSource = Interlocked.Exchange(ref _deferredParkGpuSource, null);
+        DxgiGpuDesktopSnapshot? gpuSnapshot = Interlocked.Exchange(ref _deferredParkGpuSnapshot, null);
+        if (gpuSource != null)
+        {
+            if (uiThreadAvailable)
+            {
+                gpuSource.DisposeAsyncAndReleaseSnapshot(gpuSnapshot);
+            }
+            else
+            {
+                gpuSource.Dispose();
+                gpuSnapshot?.Dispose();
+            }
+        }
+        else
+        {
+            gpuSnapshot?.Dispose();
+        }
     }
 
     /// <summary>
