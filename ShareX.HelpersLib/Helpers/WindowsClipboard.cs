@@ -239,7 +239,10 @@ internal static class WindowsClipboard
             dibPrewarmTargetBytes = exactByteLength;
         }
 
-        bool queued = ThreadPool.UnsafeQueueUserWorkItem(static state =>
+        bool prewarmQueued = false;
+        try
+        {
+            prewarmQueued = ThreadPool.UnsafeQueueUserWorkItem(static state =>
         {
             int targetBytes = state.TargetBytes;
             int expectedEpoch = state.ExpectedEpoch;
@@ -400,8 +403,13 @@ internal static class WindowsClipboard
                 }
             }
         }, new PrewarmRequest(exactByteLength, epochSnapshot), preferLocal: false);
+        }
+        catch
+        {
+            prewarmQueued = false;
+        }
 
-        if (!queued)
+        if (!prewarmQueued)
         {
             lock (dibCacheLock)
             {

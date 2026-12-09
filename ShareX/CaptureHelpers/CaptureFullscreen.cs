@@ -70,9 +70,10 @@ namespace ShareX
 
             bool wantsClipboard = taskSettings != null && (taskSettings.AfterCaptureJob & AfterCaptureTasks.CopyImageToClipboard) != 0;
             bool canFuseDib = wantsClipboard && (!HelpersOptions.UseAlternativeClipboardCopyImage || HelpersOptions.DefaultCopyImageFillBackground);
-            FastPngWriter.ProgressiveSession progressive = TryCreateProgressiveSession(taskSettings, canFuseDib);
+            FastPngWriter.ProgressiveSession progressive = null;
             try
             {
+                progressive = TryCreateProgressiveSession(taskSettings, canFuseDib);
                 metadata.Image = screenshot.CaptureFullscreenProgressive(progressive, allowDxgi: !dxgiAcquireFailed);
                 metadata.ImageIsKnownOpaque = metadata.Image != null;
                 if (metadata.Image != null && progressive != null && progressive.IsBound)
