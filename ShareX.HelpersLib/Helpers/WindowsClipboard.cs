@@ -53,10 +53,6 @@ internal static class WindowsClipboard
 
     // 1-slot pre-faulted GMEM_MOVEABLE DIB buffer cache to eliminate serial Windows kernel demand-zero
     // page faults on multi-monitor clipboard writes. Released automatically on idle alongside FastPngWriter.
-    [DllImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool IsWindow(IntPtr hWnd);
-
     private static readonly object commitSync = new();
     private static readonly object dibCacheLock = new();
     private static IntPtr cachedDibHandle;
@@ -71,6 +67,7 @@ internal static class WindowsClipboard
     private const int MinCachedDibBytes = 1024 * 1024;
     [ThreadStatic] private static IntPtr lastTakenDibHandle;
     [ThreadStatic] private static int lastTakenDibEpoch;
+    [ThreadStatic] private static int deferredPrewarmDibBytes;
 
     private sealed class PrewarmRequest(int targetBytes, int expectedEpoch)
     {
@@ -126,11 +123,15 @@ internal static class WindowsClipboard
     }
 
     internal static IntPtr TakeOrAllocDibHGlobal(int exactByteLength) =>
-        TakeOrAllocDibHGlobal(exactByteLength, out _);
+        TakeOrAllocDibHGlobal(exactByteLength, out _, out _);
 
-    internal static IntPtr TakeOrAllocDibHGlobal(int exactByteLength, out bool isKnownZeroed)
+    internal static IntPtr TakeOrAllocDibHGlobal(int exactByteLength, out bool isKnownZeroed) =>
+        TakeOrAllocDibHGlobal(exactByteLength, out isKnownZeroed, out _);
+
+    internal static IntPtr TakeOrAllocDibHGlobal(int exactByteLength, out bool isKnownZeroed, out bool isAlreadyPreFaulted)
     {
         isKnownZeroed = false;
+        isAlreadyPreFaulted = false;
         if (exactByteLength <= 0) return IntPtr.Zero;
         int epochSnapshot;
         if (exactByteLength >= MinCachedDibBytes)
@@ -145,6 +146,7 @@ internal static class WindowsClipboard
                     {
                         IntPtr hit = cachedDibHandle;
                         isKnownZeroed = cachedDibIsKnownZeroed;
+                        isAlreadyPreFaulted = true;
                         cachedDibHandle = IntPtr.Zero;
                         cachedDibByteLength = 0;
                         cachedDibIsKnownZeroed = false;
@@ -263,7 +265,7 @@ internal static class WindowsClipboard
                         if (targetBytes >= 4 * 1024 * 1024)
                         {
                             int pageCount = (int)(((long)targetBytes + 4095L) >> 12);
-                            int faultWorkers = Math.Clamp(FastPngWriter.GetEffectiveProcessorCount() >> 1, 2, 8);
+                            int faultWorkers = Math.Clamp(FastPngWriter.GetEffectiveProcessorCount() >> 2, 2, 4);
                             FaultSliceBatch batch = new(ptr, pageCount, faultWorkers);
                             static void TouchSlice(FaultSliceBatch b)
                             {
@@ -431,10 +433,20 @@ internal static class WindowsClipboard
 
     private const int ErrorInvalidWindowHandle = 1400;
 
-    internal static bool Commit(IntPtr window, Intent intent, ClipboardHelpers.PreparedClipboardImage image) =>
-        CommitWithHandleCheck(window, intent, image, out _);
+    internal static void FlushDeferredPrewarmDib()
+    {
+        int bytes = deferredPrewarmDibBytes;
+        if (bytes >= MinCachedDibBytes)
+        {
+            deferredPrewarmDibBytes = 0;
+            SchedulePrewarmDibHGlobal(bytes);
+        }
+    }
 
-    internal static bool CommitWithHandleCheck(IntPtr window, Intent intent, ClipboardHelpers.PreparedClipboardImage image, out bool invalidWindow)
+    internal static bool Commit(IntPtr window, Intent intent, ClipboardHelpers.PreparedClipboardImage image, bool deferPrewarm = false) =>
+        CommitWithHandleCheck(window, intent, image, out _, deferPrewarm);
+
+    internal static bool CommitWithHandleCheck(IntPtr window, Intent intent, ClipboardHelpers.PreparedClipboardImage image, out bool invalidWindow, bool deferPrewarm = false)
     {
         invalidWindow = false;
         if (image.DibHandle == IntPtr.Zero || image.PngHandle == IntPtr.Zero) return false;
@@ -454,8 +466,10 @@ internal static class WindowsClipboard
                 {
                     return false;
                 }
-                long totalBytes = (long)committedDibBytes + (long)committedPngBytes +
-                    (image.HtmlHandle != IntPtr.Zero ? (long)NativeMethods.GlobalSize(image.HtmlHandle) : 0L);
+                long htmlBytes = image.HtmlByteLength > 0
+                    ? image.HtmlByteLength
+                    : (image.HtmlHandle != IntPtr.Zero ? (long)NativeMethods.GlobalSize(image.HtmlHandle) : 0L);
+                long totalBytes = (long)committedDibBytes + (long)committedPngBytes + htmlBytes;
 
                 // Mirror live Win32 SetClipboardData ownership transfer 1:1 without extra managed LOH copies:
                 // transfer image.PngHandle directly, consume DibHandle + HtmlHandle, and trigger background DIB prewarm.
@@ -473,7 +487,8 @@ internal static class WindowsClipboard
                 }
                 if (committedDibBytes >= MinCachedDibBytes)
                 {
-                    SchedulePrewarmDibHGlobal(committedDibBytes);
+                    if (deferPrewarm) deferredPrewarmDibBytes = committedDibBytes;
+                    else SchedulePrewarmDibHGlobal(committedDibBytes);
                 }
             }
             return virtualCommitted;
@@ -488,11 +503,6 @@ internal static class WindowsClipboard
         bool committed = false;
         lock (commitSync)
         {
-            if (!IsWindow(window))
-            {
-                invalidWindow = true;
-                return false;
-            }
             try
             {
                 Open(window);
@@ -520,7 +530,8 @@ internal static class WindowsClipboard
         }
         if (committed && committedDibBytes >= MinCachedDibBytes)
         {
-            SchedulePrewarmDibHGlobal(committedDibBytes);
+            if (deferPrewarm) deferredPrewarmDibBytes = committedDibBytes;
+            else SchedulePrewarmDibHGlobal(committedDibBytes);
         }
         return committed;
     }

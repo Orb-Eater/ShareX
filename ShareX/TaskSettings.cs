@@ -226,11 +226,14 @@ namespace ShareX
             return copy;
         }
 
-        public static TaskSettings GetSafeTaskSettings(TaskSettings taskSettings, HotkeyType? effectiveJob = null)
+        public static TaskSettings GetSafeTaskSettings(TaskSettings taskSettings, HotkeyType? effectiveJob = null) =>
+            GetSafeTaskSettingsCore(taskSettings, effectiveJob ?? HotkeyType.None);
+
+        internal static TaskSettings GetSafeTaskSettingsCore(TaskSettings taskSettings, HotkeyType effectiveJob)
         {
             TaskSettings safeTaskSettings;
-            HotkeyType resolvedJob = (effectiveJob.HasValue && effectiveJob.Value != HotkeyType.None)
-                ? effectiveJob.Value
+            HotkeyType resolvedJob = effectiveJob != HotkeyType.None
+                ? effectiveJob
                 : (taskSettings?.Job ?? HotkeyType.None);
 
             if (CanFastCloneLocalScreenshot(taskSettings, resolvedJob))

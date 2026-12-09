@@ -99,41 +99,53 @@ namespace ShareX.HelpersLib
             return true;
         }
 
-        public static unsafe Rectangle GetScreenWorkingArea()
+        private struct WorkingAreaUnionState
+        {
+            public int HasAny;
+            public int Left, Top, Right, Bottom;
+        }
+
+        [ThreadStatic]
+        private static WorkingAreaUnionState _workingAreaState;
+
+        private static readonly MonitorEnumDelegate WorkingAreaEnumProc = CollectWorkingAreaMonitor;
+
+        private static bool CollectWorkingAreaMonitor(IntPtr hMon, IntPtr hdcMonitor, IntPtr lprcMonitor, IntPtr dwData)
+        {
+            WIN32_MONITORINFO mi = new() { cbSize = System.Runtime.CompilerServices.Unsafe.SizeOf<WIN32_MONITORINFO>() };
+            if (GetMonitorInfoBasic(hMon, ref mi))
+            {
+                RECT w = mi.rcWork;
+                if (w.Right > w.Left && w.Bottom > w.Top)
+                {
+                    ref WorkingAreaUnionState st = ref _workingAreaState;
+                    if (st.HasAny == 0)
+                    {
+                        st.Left = w.Left; st.Top = w.Top; st.Right = w.Right; st.Bottom = w.Bottom;
+                        st.HasAny = 1;
+                    }
+                    else
+                    {
+                        if (w.Left < st.Left) st.Left = w.Left;
+                        if (w.Top < st.Top) st.Top = w.Top;
+                        if (w.Right > st.Right) st.Right = w.Right;
+                        if (w.Bottom > st.Bottom) st.Bottom = w.Bottom;
+                    }
+                }
+            }
+            return true;
+        }
+
+        public static Rectangle GetScreenWorkingArea()
         {
             if (OperatingSystem.IsWindows())
             {
-                Rectangle union = Rectangle.Empty;
-                int hasAny = 0;
-                int left = 0, top = 0, right = 0, bottom = 0;
-                bool ok = EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (hMon, _, _, _) =>
+                _workingAreaState = default;
+                bool ok = EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, WorkingAreaEnumProc, IntPtr.Zero);
+                WorkingAreaUnionState st = _workingAreaState;
+                if (ok && st.HasAny != 0)
                 {
-                    WIN32_MONITORINFO mi = new() { cbSize = System.Runtime.CompilerServices.Unsafe.SizeOf<WIN32_MONITORINFO>() };
-                    if (GetMonitorInfoBasic(hMon, ref mi))
-                    {
-                        RECT w = mi.rcWork;
-                        if (w.Right > w.Left && w.Bottom > w.Top)
-                        {
-                            if (hasAny == 0)
-                            {
-                                left = w.Left; top = w.Top; right = w.Right; bottom = w.Bottom;
-                                hasAny = 1;
-                            }
-                            else
-                            {
-                                if (w.Left < left) left = w.Left;
-                                if (w.Top < top) top = w.Top;
-                                if (w.Right > right) right = w.Right;
-                                if (w.Bottom > bottom) bottom = w.Bottom;
-                            }
-                        }
-                    }
-                    return true;
-                }, IntPtr.Zero);
-                if (ok && hasAny != 0)
-                {
-                    union = new Rectangle(left, top, right - left, bottom - top);
-                    return union;
+                    return new Rectangle(st.Left, st.Top, st.Right - st.Left, st.Bottom - st.Top);
                 }
             }
 

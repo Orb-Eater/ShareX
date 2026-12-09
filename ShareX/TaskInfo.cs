@@ -155,7 +155,11 @@ namespace ShareX
         // Text recognized from the captured image, which is added to the history item when it finishes.
         public Task<string> HistoryOCRTask { get; set; }
 
-        public TaskInfo(TaskSettings taskSettings)
+        public TaskInfo(TaskSettings taskSettings) : this(taskSettings, null)
+        {
+        }
+
+        public TaskInfo(TaskSettings taskSettings, TaskMetadata metadata)
         {
             if (taskSettings == null)
             {
@@ -163,7 +167,7 @@ namespace ShareX
             }
 
             TaskSettings = taskSettings;
-            Metadata = new TaskMetadata();
+            Metadata = metadata ?? new TaskMetadata();
             Result = new UploadResult();
         }
 

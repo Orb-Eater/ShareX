@@ -15,6 +15,12 @@
     <PublishReadyToRun>true</PublishReadyToRun>
     <TieredPGO>false</TieredPGO>
     <!--
+      Hot capture/PNG/DEFLATE paths already compile at full x86-64-v3+AES+AVX-VNNI optimize-time into shared
+      file-backed R2R pages; disabling TieredCompilation eliminates 16-32-core CallCountingStub cache-line bouncing
+      and promotion contention on the first captures while keeping idle commit compact.
+    -->
+    <TieredCompilation>false</TieredCompilation>
+    <!--
       Target x86-64-v3 + AES/PCLMUL + AVX-VNNI by default for this Win11 x64 build so AVX2/BMI2/PCLMULQDQ/AVX-VNNI
       screenshot readback, PNG filter, DEFLATE, CRC-32, Adler-32, and DIB24 kernels compile into shared file-backed
       R2R pages instead of stalling cold capture on multi-thread Tier-1 JIT. Override with
