@@ -45,7 +45,10 @@ namespace ShareX.ScreenCaptureLib
             return CaptureRectangleNative(NativeMethods.GetDesktopWindow(), bounds, CaptureCursor, allowDxgi: true, sink, cursorDrawer);
         }
 
-        public unsafe bool TryCaptureFullscreenDirectRing(FastPngWriter.DirectRingSession directRing, out bool cancelRequest)
+        public bool TryCaptureFullscreenDirectRing(FastPngWriter.DirectRingSession directRing, out bool cancelRequest) =>
+            TryCaptureRectangleDirectRing(CaptureHelpers.GetScreenBounds(), directRing, out cancelRequest);
+
+        public unsafe bool TryCaptureRectangleDirectRing(Rectangle bounds, FastPngWriter.DirectRingSession directRing, out bool cancelRequest)
         {
             cancelRequest = false;
             if (!OperatingSystem.IsWindows() || HDRScreenshotColorCorrection || directRing == null)
@@ -53,7 +56,6 @@ namespace ShareX.ScreenCaptureLib
                 return false;
             }
 
-            Rectangle bounds = CaptureHelpers.GetScreenBounds();
             if (bounds.Width <= 0 || bounds.Height <= 0)
             {
                 return false;

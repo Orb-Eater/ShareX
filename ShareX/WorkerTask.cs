@@ -150,6 +150,10 @@ namespace ShareX
             {
                 task.Info.FileName = FileHelpers.AppendExtension(customFileName, "bmp");
             }
+            else if (!string.IsNullOrEmpty(metadata?.PreResolvedFileName))
+            {
+                task.Info.FileName = metadata.PreResolvedFileName;
+            }
             else
             {
                 task.Info.FileName = TaskHelpers.GetFileName(taskSettings, "bmp", metadata);
@@ -1853,8 +1857,16 @@ namespace ShareX
             }
 
             Info.FileName = Path.ChangeExtension(Info.FileName, "png");
-            string screenshotsFolder = TaskHelpers.GetScreenshotsFolder(Info.TaskSettings, Info.Metadata);
-            string directFilePath = TaskHelpers.HandleExistsFile(screenshotsFolder, Info.FileName, Info.TaskSettings);
+            string directFilePath;
+            if (Info.Metadata is { HasPreResolvedFilePath: true })
+            {
+                directFilePath = Info.Metadata.PreResolvedFilePath;
+            }
+            else
+            {
+                string screenshotsFolder = TaskHelpers.GetScreenshotsFolder(Info.TaskSettings, Info.Metadata);
+                directFilePath = TaskHelpers.HandleExistsFile(screenshotsFolder, Info.FileName, Info.TaskSettings);
+            }
 
             void CommitClipboardHandles(WindowsClipboard.Intent intent, ref IntPtr dibH, int dibBytes, ref IntPtr pngH, int pngBytes)
             {
