@@ -58,7 +58,8 @@ namespace ShareX
             Rectangle captureBounds = CaptureHelpers.GetScreenBounds();
             var screenshot = TaskHelpers.GetScreenshot(taskSettings);
 
-            if (TryExecuteDirectRing(screenshot, captureBounds, taskSettings, metadata, out bool cancelRequest))
+            if (TryExecuteDirectRing(screenshot, captureBounds, taskSettings, metadata,
+                out bool cancelRequest, out bool dxgiAcquireFailed, out AutoIncRollback autoIncRollback))
             {
                 return metadata;
             }
@@ -72,7 +73,11 @@ namespace ShareX
             FastPngWriter.ProgressiveSession progressive = TryCreateProgressiveSession(taskSettings, canFuseDib);
             try
             {
-                metadata.Image = screenshot.CaptureFullscreenProgressive(progressive);
+                metadata.Image = screenshot.CaptureFullscreenProgressive(progressive, allowDxgi: !dxgiAcquireFailed);
+                if (metadata.Image == null)
+                {
+                    RollbackAutoIncrement(metadata, autoIncRollback);
+                }
                 metadata.ImageIsKnownOpaque = metadata.Image != null;
                 if (metadata.Image != null && progressive != null && progressive.IsBound)
                 {
@@ -87,12 +92,43 @@ namespace ShareX
             }
         }
 
+        internal readonly record struct AutoIncRollback(bool Incremented, int SavedValue, int AfterValue);
+
+        internal static void RollbackAutoIncrement(TaskMetadata metadata, AutoIncRollback rollback)
+        {
+            if (rollback.Incremented)
+            {
+                ApplicationConfig appCfg = ApplicationState.SettingsOrNull;
+                if (appCfg != null && appCfg.NameParserAutoIncrementNumber == rollback.AfterValue)
+                {
+                    appCfg.NameParserAutoIncrementNumber = rollback.SavedValue;
+                }
+            }
+            if (metadata != null)
+            {
+                metadata.PreResolvedFileName = null;
+                metadata.PreResolvedFilePath = null;
+                metadata.HasPreResolvedFilePath = false;
+            }
+        }
+
         internal static bool TryExecuteDirectRing(ShareX.ScreenCaptureLib.Screenshot screenshot, Rectangle captureBounds,
-            TaskSettings taskSettings, TaskMetadata metadata, out bool cancelRequest)
+            TaskSettings taskSettings, TaskMetadata metadata, out bool cancelRequest, out bool dxgiAcquireFailed, out AutoIncRollback autoIncRollback)
         {
             cancelRequest = false;
-            if (screenshot == null || taskSettings == null || metadata == null ||
-                captureBounds.Width <= 0 || captureBounds.Height <= 0)
+            dxgiAcquireFailed = false;
+            autoIncRollback = default;
+            if (screenshot == null || taskSettings == null || metadata == null)
+            {
+                return false;
+            }
+
+            if (screenshot.RemoveOutsideScreenArea)
+            {
+                captureBounds = Rectangle.Intersect(CaptureHelpers.GetScreenBounds(), captureBounds);
+            }
+
+            if (!FastPngWriter.CanUseDirectRingSize(captureBounds.Width, captureBounds.Height))
             {
                 return false;
             }
@@ -132,16 +168,10 @@ namespace ShareX
                     }
                 }
 
-                bool captured = screenshot.TryCaptureRectangleDirectRing(captureBounds, directRing, out cancelRequest);
+                bool captured = screenshot.TryCaptureRectangleDirectRing(captureBounds, directRing, out cancelRequest, out dxgiAcquireFailed);
                 if (cancelRequest)
                 {
-                    if (incrementedAutoInc && appCfg != null && appCfg.NameParserAutoIncrementNumber == afterAutoInc)
-                    {
-                        appCfg.NameParserAutoIncrementNumber = savedAutoInc;
-                    }
-                    metadata.PreResolvedFileName = null;
-                    metadata.PreResolvedFilePath = null;
-                    metadata.HasPreResolvedFilePath = false;
+                    RollbackAutoIncrement(metadata, new AutoIncRollback(incrementedAutoInc, savedAutoInc, afterAutoInc));
                     return false;
                 }
                 if (captured && directRing.IsCompleted)
@@ -153,20 +183,16 @@ namespace ShareX
                     return true;
                 }
 
-                // Clear pre-resolved path on fallback (keep PreResolvedFileName so %i is never incremented twice!).
+                // Clear pre-resolved path on fallback (keep PreResolvedFileName so %i is never incremented twice;
+                // caller rolls back autoIncRollback if the fallback capture itself returns null).
+                autoIncRollback = new AutoIncRollback(incrementedAutoInc, savedAutoInc, afterAutoInc);
                 metadata.PreResolvedFilePath = null;
                 metadata.HasPreResolvedFilePath = false;
                 return false;
             }
             catch
             {
-                if (incrementedAutoInc && appCfg != null && appCfg.NameParserAutoIncrementNumber == afterAutoInc)
-                {
-                    appCfg.NameParserAutoIncrementNumber = savedAutoInc;
-                }
-                metadata.PreResolvedFileName = null;
-                metadata.PreResolvedFilePath = null;
-                metadata.HasPreResolvedFilePath = false;
+                RollbackAutoIncrement(metadata, new AutoIncRollback(incrementedAutoInc, savedAutoInc, afterAutoInc));
                 throw;
             }
             finally

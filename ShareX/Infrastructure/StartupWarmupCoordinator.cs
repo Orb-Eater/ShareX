@@ -209,7 +209,7 @@ internal static class StartupWarmupCoordinator
                 // The bulk prefetch that wakes paged-out memory at the start of every capture after an idle release.
                 InteropWarmup.Prelink(typeof(IdleMemoryCoordinator), "PrefetchVirtualMemory", "GetCurrentProcess");
                 InteropWarmup.Prelink(typeof(NativeMethods),
-                    "GetSystemMetrics", "GlobalAlloc", "GlobalSize", "GlobalLock", "GlobalUnlock", "GlobalFree",
+                    "GetSystemMetrics", "GlobalAlloc", "GlobalReAlloc", "GlobalSize", "GlobalLock", "GlobalUnlock", "GlobalFree",
                     "GetClipboardSequenceNumber", "RegisterClipboardFormat",
                     "OpenClipboardNative", "CloseClipboardNative", "EmptyClipboardNative", "SetClipboardDataNative",
                     "GetMonitorInfo", "OpenProcess", "QueryFullProcessImageName", "CloseHandle",

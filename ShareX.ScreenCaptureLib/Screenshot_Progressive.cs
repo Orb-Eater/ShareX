@@ -34,7 +34,7 @@ namespace ShareX.ScreenCaptureLib
 {
     public partial class Screenshot
     {
-        public Bitmap? CaptureFullscreenProgressive(FastPngWriter.ProgressiveSession? progressivePng)
+        public Bitmap? CaptureFullscreenProgressive(FastPngWriter.ProgressiveSession? progressivePng, bool allowDxgi = true)
         {
             Rectangle bounds = CaptureHelpers.GetScreenBounds();
             IProgressivePngSink? sink = progressivePng != null ? new ProgressivePngSinkAdapter(progressivePng) : null;
@@ -42,18 +42,27 @@ namespace ShareX.ScreenCaptureLib
                 ? static (bmp, origin) => new CursorData().DrawCursorWithBounds(bmp, origin)
                 : null;
 
-            return CaptureRectangleNative(NativeMethods.GetDesktopWindow(), bounds, CaptureCursor, allowDxgi: true, sink, cursorDrawer);
+            return CaptureRectangleNative(NativeMethods.GetDesktopWindow(), bounds, CaptureCursor, allowDxgi, sink, cursorDrawer);
         }
 
         public bool TryCaptureFullscreenDirectRing(FastPngWriter.DirectRingSession directRing, out bool cancelRequest) =>
-            TryCaptureRectangleDirectRing(CaptureHelpers.GetScreenBounds(), directRing, out cancelRequest);
+            TryCaptureRectangleDirectRing(CaptureHelpers.GetScreenBounds(), directRing, out cancelRequest, out _);
 
-        public unsafe bool TryCaptureRectangleDirectRing(Rectangle bounds, FastPngWriter.DirectRingSession directRing, out bool cancelRequest)
+        public bool TryCaptureRectangleDirectRing(Rectangle bounds, FastPngWriter.DirectRingSession directRing, out bool cancelRequest) =>
+            TryCaptureRectangleDirectRing(bounds, directRing, out cancelRequest, out _);
+
+        public unsafe bool TryCaptureRectangleDirectRing(Rectangle bounds, FastPngWriter.DirectRingSession directRing, out bool cancelRequest, out bool dxgiAcquireFailed)
         {
             cancelRequest = false;
+            dxgiAcquireFailed = false;
             if (!OperatingSystem.IsWindows() || HDRScreenshotColorCorrection || directRing == null)
             {
                 return false;
+            }
+
+            if (RemoveOutsideScreenArea)
+            {
+                bounds = Rectangle.Intersect(CaptureHelpers.GetScreenBounds(), bounds);
             }
 
             if (bounds.Width <= 0 || bounds.Height <= 0)
@@ -80,6 +89,10 @@ namespace ShareX.ScreenCaptureLib
 
                             if (cachedCursor != null)
                             {
+                                directRing.ClearCursorOverlay();
+                                if (pinnedCursorHandle.IsAllocated) pinnedCursorHandle.Free();
+                                cursorBmp?.Dispose();
+                                cursorBmp = null;
                                 pinnedCursorHandle = System.Runtime.InteropServices.GCHandle.Alloc(
                                     cachedCursor.Pixels, System.Runtime.InteropServices.GCHandleType.Pinned);
                                 directRing.SetCursorOverlay(
@@ -90,6 +103,9 @@ namespace ShareX.ScreenCaptureLib
                             }
 
                             if (bmp == null) return true;
+                            directRing.ClearCursorOverlay();
+                            if (pinnedCursorHandle.IsAllocated) pinnedCursorHandle.Free();
+                            cursorBmp?.Dispose();
                             cursorBmp = bmp;
                             directRing.SetCursorOverlay(bmp.GetPixels(), bmp.RowBytes, bmp.Width, bmp.Height, pos.X, pos.Y, bmp);
                             return true;
@@ -102,7 +118,7 @@ namespace ShareX.ScreenCaptureLib
                     }
                     : null;
 
-                bool captured = DxgiDesktopCapturer.TryCaptureToDirectRingPng(bounds, out cancelRequest, adapter, prepareCursor);
+                bool captured = DxgiDesktopCapturer.TryCaptureToDirectRingPng(bounds, out cancelRequest, out dxgiAcquireFailed, adapter, prepareCursor);
                 if (captured)
                 {
                     string dxgiDetail = DxgiDesktopCapturer.LastReadDetail;
@@ -125,13 +141,18 @@ namespace ShareX.ScreenCaptureLib
 
         private sealed class DirectRingPngSinkAdapter(FastPngWriter.DirectRingSession session) : IDirectRingPngSink
         {
-            private Rectangle[]? _cachedSource;
-            private FastPngWriter.PixelRect[]? _cachedMonitors;
+            private sealed class CachedMonitorsPair(Rectangle[] source, FastPngWriter.PixelRect[] monitors)
+            {
+                public readonly Rectangle[] Source = source;
+                public readonly FastPngWriter.PixelRect[] Monitors = monitors;
+            }
+
+            private CachedMonitorsPair? _cachedPair;
 
             private FastPngWriter.PixelRect[] GetMonitors(Rectangle[] sortedLocalMonitors)
             {
-                FastPngWriter.PixelRect[]? monitors = System.Threading.Volatile.Read(ref _cachedMonitors);
-                if (monitors == null || !ReferenceEquals(System.Threading.Volatile.Read(ref _cachedSource), sortedLocalMonitors))
+                CachedMonitorsPair? pair = System.Threading.Volatile.Read(ref _cachedPair);
+                if (pair == null || !ReferenceEquals(pair.Source, sortedLocalMonitors))
                 {
                     FastPngWriter.PixelRect[] converted = new FastPngWriter.PixelRect[sortedLocalMonitors.Length];
                     for (int i = 0; i < sortedLocalMonitors.Length; i++)
@@ -139,15 +160,11 @@ namespace ShareX.ScreenCaptureLib
                         Rectangle r = sortedLocalMonitors[i];
                         converted[i] = new FastPngWriter.PixelRect(r.X, r.Y, r.Width, r.Height);
                     }
-                    System.Threading.Volatile.Write(ref _cachedSource, sortedLocalMonitors);
-                    System.Threading.Volatile.Write(ref _cachedMonitors, converted);
-                    monitors = converted;
+                    pair = new CachedMonitorsPair(sortedLocalMonitors, converted);
+                    System.Threading.Volatile.Write(ref _cachedPair, pair);
                 }
-                return monitors;
+                return pair.Monitors;
             }
-
-            public bool TryBegin(int width, int height, out int bandCount, out int groupSizeBands, out int slotHeight) =>
-                session.TryBegin(width, height, out bandCount, out groupSizeBands, out slotHeight);
 
             public bool TryBeginWithLayout(int width, int height, Rectangle[] sortedLocalMonitors, out int[] bandRowStarts, out int[] groupBandStarts, out int slotHeight) =>
                 session.TryBeginWithLayout(width, height, GetMonitors(sortedLocalMonitors), out bandRowStarts, out groupBandStarts, out slotHeight);

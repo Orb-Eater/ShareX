@@ -36,11 +36,16 @@ namespace ShareX
             TaskMetadata metadata = CreateMetadata(rect);
             var screenshot = TaskHelpers.GetScreenshot(taskSettings);
             Rectangle bounds = CaptureHelpers.GetActiveScreenBounds();
-            if (CaptureFullscreen.TryExecuteDirectRing(screenshot, bounds, taskSettings, metadata, out bool cancelRequest) || cancelRequest)
+            if (CaptureFullscreen.TryExecuteDirectRing(screenshot, bounds, taskSettings, metadata,
+                out bool cancelRequest, out bool dxgiAcquireFailed, out CaptureFullscreen.AutoIncRollback autoIncRollback) || cancelRequest)
             {
                 return metadata;
             }
-            metadata.Image = screenshot.CaptureRectangle(bounds);
+            metadata.Image = dxgiAcquireFailed ? screenshot.CaptureRectangleNoDxgi(bounds) : screenshot.CaptureRectangle(bounds);
+            if (metadata.Image == null)
+            {
+                CaptureFullscreen.RollbackAutoIncrement(metadata, autoIncRollback);
+            }
             metadata.ImageIsKnownOpaque = metadata.Image != null;
             return metadata;
         }

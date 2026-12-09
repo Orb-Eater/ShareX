@@ -72,57 +72,67 @@ namespace ShareX.HelpersLib
                 if (IsVisible && Handle != IntPtr.Zero)
                 {
                     IntPtr copiedIcon = IntPtr.Zero;
-                    bool gotInfo = NativeMethods.GetIconInfo(Handle, out IconInfo iconInfo);
-                    if (!gotInfo)
+                    IconInfo iconInfo = default;
+                    bool gotInfo = false;
+                    try
                     {
-                        copiedIcon = NativeMethods.CopyIcon(Handle);
-                        if (copiedIcon != IntPtr.Zero)
+                        gotInfo = NativeMethods.GetIconInfo(Handle, out iconInfo);
+                        if (!gotInfo)
                         {
-                            gotInfo = NativeMethods.GetIconInfo(copiedIcon, out iconInfo);
-                        }
-                    }
-
-                    if (gotInfo)
-                    {
-                        if (IsDefaultSize)
-                        {
-                            Hotspot = new Point(iconInfo.xHotspot, iconInfo.yHotspot);
-                        }
-                        else
-                        {
-                            Hotspot = new Point((int)Math.Round(iconInfo.xHotspot * SizeMultiplier), (int)Math.Round(iconInfo.yHotspot * SizeMultiplier));
-                        }
-
-                        IntPtr sizeBmp = iconInfo.hbmColor != IntPtr.Zero ? iconInfo.hbmColor : iconInfo.hbmMask;
-                        if (sizeBmp != IntPtr.Zero)
-                        {
-                            Size bmpSize = WindowsImageInterop.GetBitmapSize(sizeBmp);
-                            int cursorWidth = bmpSize.Width;
-                            int cursorHeight = iconInfo.hbmColor != IntPtr.Zero ? bmpSize.Height : bmpSize.Height / 2;
-                            if (cursorWidth > 0 && cursorHeight > 0)
+                            copiedIcon = NativeMethods.CopyIcon(Handle);
+                            if (copiedIcon != IntPtr.Zero)
                             {
-                                _nativeSize = new Size(cursorWidth, cursorHeight);
-                                if (!IsDefaultSize)
-                                {
-                                    Size = new Size((int)Math.Round(cursorWidth * SizeMultiplier), (int)Math.Round(cursorHeight * SizeMultiplier));
-                                }
+                                gotInfo = NativeMethods.GetIconInfo(copiedIcon, out iconInfo);
                             }
                         }
 
-                        if (iconInfo.hbmColor != IntPtr.Zero)
+                        if (gotInfo)
                         {
-                            NativeMethods.DeleteObject(iconInfo.hbmColor);
-                        }
+                            if (IsDefaultSize)
+                            {
+                                Hotspot = new Point(iconInfo.xHotspot, iconInfo.yHotspot);
+                            }
+                            else
+                            {
+                                Hotspot = new Point((int)Math.Round(iconInfo.xHotspot * SizeMultiplier), (int)Math.Round(iconInfo.yHotspot * SizeMultiplier));
+                            }
 
-                        if (iconInfo.hbmMask != IntPtr.Zero)
-                        {
-                            NativeMethods.DeleteObject(iconInfo.hbmMask);
+                            IntPtr sizeBmp = iconInfo.hbmColor != IntPtr.Zero ? iconInfo.hbmColor : iconInfo.hbmMask;
+                            if (sizeBmp != IntPtr.Zero)
+                            {
+                                Size bmpSize = WindowsImageInterop.GetBitmapSize(sizeBmp);
+                                int cursorWidth = bmpSize.Width;
+                                int cursorHeight = iconInfo.hbmColor != IntPtr.Zero ? bmpSize.Height : bmpSize.Height / 2;
+                                if (cursorWidth > 0 && cursorHeight > 0)
+                                {
+                                    _nativeSize = new Size(cursorWidth, cursorHeight);
+                                    if (!IsDefaultSize)
+                                    {
+                                        Size = new Size((int)Math.Round(cursorWidth * SizeMultiplier), (int)Math.Round(cursorHeight * SizeMultiplier));
+                                    }
+                                }
+                            }
                         }
                     }
-
-                    if (copiedIcon != IntPtr.Zero)
+                    finally
                     {
-                        NativeMethods.DestroyIcon(copiedIcon);
+                        if (gotInfo)
+                        {
+                            if (iconInfo.hbmColor != IntPtr.Zero)
+                            {
+                                NativeMethods.DeleteObject(iconInfo.hbmColor);
+                            }
+
+                            if (iconInfo.hbmMask != IntPtr.Zero)
+                            {
+                                NativeMethods.DeleteObject(iconInfo.hbmMask);
+                            }
+                        }
+
+                        if (copiedIcon != IntPtr.Zero)
+                        {
+                            NativeMethods.DestroyIcon(copiedIcon);
+                        }
                     }
                 }
             }
@@ -130,27 +140,43 @@ namespace ShareX.HelpersLib
 
         private static float _cachedSizeMultiplier = 1f;
         private static long _cachedSizeMultiplierUntilTicks;
+        // 0 = unstarted, 1 = subscription queued, 2 = subscribed
         private static int _userPrefHooked;
 
         private static void EnsureUserPreferenceHookAsync()
         {
-            if (!OperatingSystem.IsWindows() || Interlocked.Exchange(ref _userPrefHooked, 1) != 0)
+            if (!OperatingSystem.IsWindows() || Interlocked.CompareExchange(ref _userPrefHooked, 1, 0) != 0)
             {
                 return;
             }
 
             // Subscribe off the capture critical path so the first cold PrintScreen never stalls 2-5 ms
             // initializing Microsoft.Win32.SystemEvents' hidden broadcast window/thread.
-            ThreadPool.UnsafeQueueUserWorkItem(static _ =>
+            bool queued = false;
+            try
             {
-                try
+                queued = ThreadPool.UnsafeQueueUserWorkItem(static _ =>
                 {
-                    SystemEvents.UserPreferenceChanged += static (_, _) => Volatile.Write(ref _cachedSizeMultiplierUntilTicks, 0);
-                }
-                catch
-                {
-                }
-            }, (object)null, preferLocal: false);
+                    try
+                    {
+                        SystemEvents.UserPreferenceChanged += static (_, _) => Volatile.Write(ref _cachedSizeMultiplierUntilTicks, 0);
+                        Volatile.Write(ref _userPrefHooked, 2);
+                        Volatile.Write(ref _cachedSizeMultiplierUntilTicks, 0);
+                    }
+                    catch
+                    {
+                        Interlocked.CompareExchange(ref _userPrefHooked, 0, 1);
+                    }
+                }, (object)null, preferLocal: false);
+            }
+            catch
+            {
+                queued = false;
+            }
+            if (!queued)
+            {
+                Interlocked.CompareExchange(ref _userPrefHooked, 0, 1);
+            }
         }
 
         public static float GetCursorSizeMultiplier()
@@ -171,7 +197,8 @@ namespace ShareX.HelpersLib
             }
 
             Volatile.Write(ref _cachedSizeMultiplier, sizeMultiplier);
-            Volatile.Write(ref _cachedSizeMultiplierUntilTicks, now + 60000);
+            long ttlMs = Volatile.Read(ref _userPrefHooked) == 2 ? 60000L : 2000L;
+            Volatile.Write(ref _cachedSizeMultiplierUntilTicks, now + ttlMs);
             EnsureUserPreferenceHookAsync();
             return sizeMultiplier;
         }

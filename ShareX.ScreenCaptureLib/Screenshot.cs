@@ -42,7 +42,7 @@ namespace ShareX.ScreenCaptureLib
 
         public Bitmap CaptureRectangle(Rectangle rect) => CaptureRectangle(rect, allowDxgi: true);
 
-        internal Bitmap CaptureRectangleNoDxgi(Rectangle rect) => CaptureRectangle(rect, allowDxgi: false);
+        public Bitmap CaptureRectangleNoDxgi(Rectangle rect) => CaptureRectangle(rect, allowDxgi: false);
 
         private Bitmap CaptureRectangle(Rectangle rect, bool allowDxgi)
         {

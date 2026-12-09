@@ -15,10 +15,11 @@
     <PublishReadyToRun>true</PublishReadyToRun>
     <TieredPGO>false</TieredPGO>
     <!--
-      Target x86-64-v3 + AES/PCLMUL + AVX-VNNI by default for this Win11 x64 build so AVX2/BMI2/PCLMULQDQ/AVX-VNNI
-      screenshot readback, PNG filter, DEFLATE, CRC-32, Adler-32, and DIB24 kernels compile into shared file-backed
-      R2R pages instead of stalling cold capture on multi-thread Tier-1 JIT. Override with
-      -p:ShareXR2RInstructionSet=base (or x86-64-v3,aes) for portable builds targeting older CPUs.
+      Target x86-64-v3 + AES (which includes PCLMULQDQ in Crossgen2) + AVX-VNNI by default for this Win11 x64 build
+      so AVX2/BMI2/PCLMULQDQ/AVX-VNNI screenshot readback, PNG filter, DEFLATE, CRC-32, Adler-32, and DIB24 kernels
+      compile into shared file-backed R2R pages instead of stalling cold capture on multi-thread Tier-1 JIT.
+      Note: CoreCLR rejects avxvnni R2R images on older CPUs / VMs lacking AVX-VNNI (falling back to JIT); override
+      with -p:ShareXR2RInstructionSet=base (or x86-64-v3,aes) for portable builds targeting older CPUs or weak-vm.
     -->
     <ShareXR2RInstructionSet Condition="'$(ShareXR2RInstructionSet)' == '' and ('$(Platform)' == 'x64' or '$(RuntimeIdentifier)' == 'win-x64')">x86-64-v3,aes,avxvnni</ShareXR2RInstructionSet>
     <PublishReadyToRunCrossgen2ExtraArgs Condition="'$(ShareXR2RInstructionSet)' != '' and '$(ShareXR2RInstructionSet)' != 'base' and ('$(Platform)' == 'x64' or '$(RuntimeIdentifier)' == 'win-x64')">$(PublishReadyToRunCrossgen2ExtraArgs);--instruction-set:$(ShareXR2RInstructionSet);--optimize-time</PublishReadyToRunCrossgen2ExtraArgs>

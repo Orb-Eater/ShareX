@@ -621,7 +621,11 @@ public static unsafe partial class DxgiDesktopCapturer
     }
 
     internal static bool TryCaptureToDirectRingPng(Rectangle rect, out bool cancelRequest, IDirectRingPngSink sink,
-        Func<Rectangle, Func<Rectangle, uint[], bool>, bool>? prepareCursor = null)
+        Func<Rectangle, Func<Rectangle, uint[], bool>, bool>? prepareCursor = null) =>
+        TryCaptureToDirectRingPng(rect, out cancelRequest, out _, sink, prepareCursor);
+
+    internal static bool TryCaptureToDirectRingPng(Rectangle rect, out bool cancelRequest, out bool dxgiAcquireFailed,
+        IDirectRingPngSink sink, Func<Rectangle, Func<Rectangle, uint[], bool>, bool>? prepareCursor = null)
     {
         long lockStart = Stopwatch.GetTimestamp();
         lock (SyncLock)
@@ -629,7 +633,7 @@ public static unsafe partial class DxgiDesktopCapturer
             LinkWork work = _work = new LinkWork(MsSince(lockStart));
             try
             {
-                return TryCaptureToDirectRingPngCore(rect, out cancelRequest, sink, prepareCursor);
+                return TryCaptureToDirectRingPngCore(rect, out cancelRequest, out dxgiAcquireFailed, sink, prepareCursor);
             }
             finally
             {
@@ -651,11 +655,14 @@ public static unsafe partial class DxgiDesktopCapturer
                $"recl={_rtReclaim * f:F2} ucopy={_rtUnmapCopy * f:F2} drain={_rtDrain * f:F2} frz={_rtFrozen * f:F2}";
     }
 
-    private static bool TryCaptureToDirectRingPngCore(Rectangle rect, out bool cancelRequest, IDirectRingPngSink sink,
-        Func<Rectangle, Func<Rectangle, uint[], bool>, bool>? prepareCursor)
+    private static bool TryCaptureToDirectRingPngCore(Rectangle rect, out bool cancelRequest, out bool dxgiAcquireFailed,
+        IDirectRingPngSink sink, Func<Rectangle, Func<Rectangle, uint[], bool>, bool>? prepareCursor)
     {
         long tEntry = Stopwatch.GetTimestamp();
         cancelRequest = false;
+        dxgiAcquireFailed = false;
+        _rtTopo = _rtAcq = _rtBegin = _rtSlot0 = _rtSlot12 = _rtCursor = _rtMap0 = _rtMapTotal = _rtReclaim = _rtUnmapCopy = _rtDrain = _rtFrozen = 0;
+        _rtGroups = _rtBands = _rtSlotH = _rtSlot0Created = 0;
         if (!OperatingSystem.IsWindows() || sink == null ||
             rect.Width <= 0 || rect.Height <= 0 || rect.Width > 16384 ||
             (long)rect.X + rect.Width > int.MaxValue || (long)rect.Y + rect.Height > int.MaxValue)
@@ -714,6 +721,7 @@ public static unsafe partial class DxgiDesktopCapturer
             _rtTopo = tPreAcq - tEntry;
             if (!AcquireOutputsLocked(intersecting, ref anyTileCopied))
             {
+                dxgiAcquireFailed = true;
                 if (anyTileCopied && !FrozenLayoutMatchesLocked(rect, intersecting, generation, allowStaleFactoryGdiFallback: true))
                 {
                     cancelRequest = true;
@@ -738,6 +746,7 @@ public static unsafe partial class DxgiDesktopCapturer
             if (sharedAdapter.Device == null || sharedAdapter.Context == null ||
                 sharedAdapter.Device.DeviceRemovedReason.Failure)
             {
+                DisposeAllLocked();
                 return false;
             }
 
@@ -745,10 +754,14 @@ public static unsafe partial class DxgiDesktopCapturer
             _rtAcq = tPreBegin - tPreAcq;
             Rectangle[] sortedLocalMonitors = BuildSortedLocalMonitors(rect, intersecting);
             if (sortedLocalMonitors.Length == 0 ||
-                !sink.TryBeginWithLayout(rect.Width, rect.Height, sortedLocalMonitors, out int[] bandRowStarts, out int[] groupBandStarts, out int slotHeight) ||
-                bandRowStarts == null || groupBandStarts == null ||
+                !sink.TryBeginWithLayout(rect.Width, rect.Height, sortedLocalMonitors, out int[] bandRowStarts, out int[] groupBandStarts, out int slotHeight))
+            {
+                return false;
+            }
+            if (bandRowStarts == null || groupBandStarts == null ||
                 bandRowStarts.Length <= 2 || groupBandStarts.Length <= 1 || slotHeight <= 0 || slotHeight > 16384)
             {
+                sink.Cancel();
                 return false;
             }
             _rtBegin = Stopwatch.GetTimestamp() - tPreBegin;
@@ -3142,6 +3155,10 @@ public static unsafe partial class DxgiDesktopCapturer
             if (b0 < 0 || b1 <= b0 || b1 > bandCount) return false;
             int firstY = bandRowStarts[b0];
             int endY = bandRowStarts[b1];
+            if (firstY < 0 || endY <= firstY || endY > height)
+            {
+                return false;
+            }
             int copyFirstY = firstY == 0 ? 0 : firstY - 1;
             int copyRowCount = endY - copyFirstY;
             if (copyRowCount <= 0 || copyRowCount > slotHeight)
@@ -3209,9 +3226,9 @@ public static unsafe partial class DxgiDesktopCapturer
             }
             catch (Exception ex)
             {
-                sink.RecordFailure(ex);
                 Interlocked.CompareExchange(ref failure, ex, null);
                 lock (gate) Monitor.PulseAll(gate);
+                try { sink.RecordFailure(ex); } catch { }
             }
             finally
             {
@@ -3266,9 +3283,9 @@ public static unsafe partial class DxgiDesktopCapturer
                     }
                     catch (Exception ex)
                     {
-                        sink.RecordFailure(ex);
                         Interlocked.CompareExchange(ref failure, ex, null);
                         lock (gate) Monitor.PulseAll(gate);
+                        try { sink.RecordFailure(ex); } catch { }
                     }
                 }
 
@@ -3404,7 +3421,7 @@ public static unsafe partial class DxgiDesktopCapturer
                     int pitch = checked((int)mj.RowPitch);
                     int copyRows = groupCopyCount[g];
                     Texture2DDescription sDesc = slotTex.Description;
-                    if (mj.DataPointer == IntPtr.Zero || pitch <= 0 || checked((long)width * 4) > pitch ||
+                    if (mj.DataPointer == IntPtr.Zero || pitch <= 0 || (uint)width > sDesc.Width || checked((long)width * 4) > pitch ||
                         copyRows > sDesc.Height || ((long)copyRows - 1) * pitch + (long)width * 4 > (long)sDesc.Height * pitch)
                     {
                         throw new InvalidOperationException("Invalid D3D11 direct ring staging mapping.");
@@ -3484,7 +3501,7 @@ public static unsafe partial class DxgiDesktopCapturer
                                 int nextPitch = checked((int)mNext.RowPitch);
                                 int nextCopyRows = groupCopyCount[nextG];
                                 Texture2DDescription nDesc = nextTex.Description;
-                                if (mNext.DataPointer == IntPtr.Zero || nextPitch <= 0 || checked((long)width * 4) > nextPitch ||
+                                if (mNext.DataPointer == IntPtr.Zero || nextPitch <= 0 || (uint)width > nDesc.Width || checked((long)width * 4) > nextPitch ||
                                     nextCopyRows > nDesc.Height || ((long)nextCopyRows - 1) * nextPitch + (long)width * 4 > (long)nDesc.Height * nextPitch)
                                 {
                                     throw new InvalidOperationException("Invalid D3D11 direct ring staging mapping.");
@@ -3494,10 +3511,6 @@ public static unsafe partial class DxgiDesktopCapturer
                                 slotCopyFirst[nextS] = groupCopyFirst[nextG];
                                 slotCopyCount[nextS] = nextCopyRows;
                                 Volatile.Write(ref slotRemaining[nextS], groupB1[nextG] - groupB0[nextG]);
-                                if (nextG == 1)
-                                {
-                                    sink.WaitForColdDibPreFault();
-                                }
                                 alreadyMapped[nextS] = true;
                                 Volatile.Write(ref mappedGroupCount, nextG + 1);
                                 Interlocked.MemoryBarrier();
@@ -3561,13 +3574,13 @@ public static unsafe partial class DxgiDesktopCapturer
         }
         catch (Exception ex)
         {
-            sink.RecordFailure(ex);
             Interlocked.CompareExchange(ref failure, ex, null);
             lock (gate)
             {
                 Volatile.Write(ref mappingFinished, 1);
                 Monitor.PulseAll(gate);
             }
+            try { sink.RecordFailure(ex); } catch { }
         }
         finally
         {
@@ -3590,7 +3603,7 @@ public static unsafe partial class DxgiDesktopCapturer
             {
                 if (isMapped[s] && ring[s] != null)
                 {
-                    ctx.Unmap(ring[s]!, 0);
+                    try { ctx.Unmap(ring[s]!, 0); } catch { }
                     isMapped[s] = false;
                 }
             }
@@ -3988,7 +4001,7 @@ public static unsafe partial class DxgiDesktopCapturer
             return;
         }
 
-        int workers = Math.Min(itemCount, Environment.ProcessorCount);
+        int workers = Math.Min(itemCount, GetEffectiveProcessorCount());
         int next = -1, pending = itemCount;
         Exception? failure = null;
         object completion = new();
@@ -4049,7 +4062,7 @@ public static unsafe partial class DxgiDesktopCapturer
 
         if (rotation is ModeRotation.Identity or ModeRotation.Unspecified)
         {
-            int bands = useParallel ? Math.Min(Environment.ProcessorCount, Math.Max(1, srcH / 48)) : 1;
+            int bands = useParallel ? Math.Min(GetEffectiveProcessorCount(), Math.Max(1, srcH / 48)) : 1;
             void CopyBand(int y0, int y1)
             {
                 byte* sb = (byte*)srcBaseInt;
@@ -4114,7 +4127,7 @@ public static unsafe partial class DxgiDesktopCapturer
 
         if (rotation == ModeRotation.Rotate180)
         {
-            int bands = useParallel ? Math.Min(Environment.ProcessorCount, Math.Max(1, srcH / 48)) : 1;
+            int bands = useParallel ? Math.Min(GetEffectiveProcessorCount(), Math.Max(1, srcH / 48)) : 1;
             void CopyBand180(int y0, int y1)
             {
                 byte* sb = (byte*)srcBaseInt;
@@ -4793,17 +4806,6 @@ public static unsafe partial class DxgiDesktopCapturer
             });
         }
 
-        public void AdoptDirectRingSlot(int slotIndex, ID3D11Texture2D texture)
-        {
-            if (_ringStagings == null || (uint)slotIndex >= (uint)_ringStagings.Length)
-            {
-                texture.Dispose();
-                throw new InvalidOperationException("Direct ring slot array was not prepared.");
-            }
-            _ringStagings[slotIndex]?.Dispose();
-            _ringStagings[slotIndex] = texture;
-        }
-
         public ID3D11Texture2D EnsureDirectRingSlot(int slotIndex, int width, int height)
         {
             const int slotCount = 3;
@@ -5336,7 +5338,6 @@ internal interface IProgressivePngSink : IDisposable
 
 internal interface IDirectRingPngSink : IDisposable
 {
-    bool TryBegin(int width, int height, out int bandCount, out int groupSizeBands, out int slotHeight);
     bool TryBeginWithLayout(int width, int height, Rectangle[] sortedLocalMonitors, out int[] bandRowStarts, out int[] groupBandStarts, out int slotHeight);
     void PrewarmWorkerState(ref object? workerState, int workerIndex, int workerCount, Rectangle[] sortedLocalMonitors, ref int mappedGroupCount);
     void WaitForColdDibGroup0PreFault();
