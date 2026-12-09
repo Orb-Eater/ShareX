@@ -88,6 +88,7 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
     private static FieldInfo? _compositorServerField;
     private static FieldInfo? _serverCompositorLockField;
     private static MethodInfo? _compositorInvokeServerJobMethod;
+    private static MethodInfo? _compositorCommitMethod;
 
     private static int _activeBindingCount;
     private static int _gpuImportSuccessCount;
@@ -97,6 +98,7 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
     private static int _renderThreadRetirementCount;
     private static int _lostContextAbandonmentCount;
     private static int _offUiThreadTeardownCount;
+    private static int _compositorThreadTeardownCount;
 
     public static int PendingDeferredCleanupCount => Volatile.Read(ref _pendingDeferredEglCleanupCount);
     internal static int ActiveBindingCount => Volatile.Read(ref _activeBindingCount);
@@ -109,6 +111,9 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
 
     /// <summary>Owner-context teardowns that ran off the UI thread because the UI thread could not take them.</summary>
     internal static int OffUiThreadTeardownCount => Volatile.Read(ref _offUiThreadTeardownCount);
+
+    /// <summary>Owner-context teardowns executed on Avalonia's compositor/render thread via InvokeServerJobAsync.</summary>
+    internal static int CompositorThreadTeardownCount => Volatile.Read(ref _compositorThreadTeardownCount);
 
     private static int _forceGpuFenceTimeoutForTesting;
 
@@ -128,6 +133,7 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         Volatile.Write(ref _renderThreadRetirementCount, 0);
         Volatile.Write(ref _lostContextAbandonmentCount, 0);
         Volatile.Write(ref _offUiThreadTeardownCount, 0);
+        Volatile.Write(ref _compositorThreadTeardownCount, 0);
     }
 
     private readonly object _sync = new();
@@ -296,14 +302,16 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         List<DxgiPreviewResource>? ReplacementResources);
 
     /// <summary>
-    /// One teardown of detached bindings on their owner context. It runs exactly once, on whichever thread claims it
-    /// first: the UI thread it was posted to, or a UI-thread <see cref="Dispose"/> that finds it still queued (so the
-    /// UI thread never waits for work queued to itself).
+    /// One teardown of detached bindings on their owner context. It runs exactly once, preferably on Avalonia's
+    /// compositor/render thread (same thread that owns WinUiCompositorConnection/dcomp, EglContext, and GRContext)
+    /// so the UI thread never calls ANGLE/EGL/D3D11 concurrently with DirectComposition. Falls back to the bounded
+    /// off-render-thread path only when no Avalonia Compositor is available (e.g. headless unit tests or shutdown).
     /// </summary>
     private sealed class OwnerContextTeardown(DetachedBindings bindings, Action? onDone = null)
     {
         private readonly TaskCompletionSource _done = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _claimed;
+        private int _scheduledOnCompositor;
         private volatile bool _gpuWorkFinished;
 
         public Task Completion => _done.Task;
@@ -311,7 +319,37 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         /// <summary>True once ANGLE has provably finished all GPU work on the bindings (their textures may be pooled).</summary>
         public bool GpuWorkFinished => _gpuWorkFinished;
 
-        /// <summary>Runs the teardown unless another thread already claimed it. Returns true if this call ran it.</summary>
+        public bool IsClaimed => Volatile.Read(ref _claimed) != 0;
+
+        public bool TryClaimCompositorSchedule() =>
+            Volatile.Read(ref _claimed) == 0 && Interlocked.Exchange(ref _scheduledOnCompositor, 1) == 0;
+
+        public void ReleaseCompositorScheduleOnFailure() => Volatile.Write(ref _scheduledOnCompositor, 0);
+
+        /// <summary>Runs the teardown on Avalonia's compositor/render thread unless already claimed.</summary>
+        public bool TryRunOnCompositorThread()
+        {
+            if (Interlocked.Exchange(ref _claimed, 1) != 0) return false;
+
+            try
+            {
+                _gpuWorkFinished = TeardownBindingsOnCompositorThread(bindings.Bindings, bindings.OwnerGrContext,
+                    bindings.OwnerDisplay, bindings.OwnerContext, bindings.DisplayCache, bindings.ReplacementResources);
+            }
+            catch (Exception ex)
+            {
+                DebugHelper.WriteException(ex, "ANGLE compositor-thread teardown failed.");
+            }
+            finally
+            {
+                try { onDone?.Invoke(); } catch { }
+                _done.TrySetResult();
+            }
+
+            return true;
+        }
+
+        /// <summary>Runs the teardown via the fallback off-compositor path unless already claimed.</summary>
         public bool TryRun()
         {
             if (Interlocked.Exchange(ref _claimed, 1) != 0) return false;
@@ -352,22 +390,89 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         }
     }
 
-    // ANGLE teardown makes the owner context current, which takes its EGL lock. The render thread must not do that
-    // mid-frame, and a ThreadPool thread doing it is what hung before, so it runs on the UI thread, like a parked
-    // window's teardown. Only if the UI thread cannot be reached does it run elsewhere, still with bounded GPU waits:
-    // on the ThreadPool when posting throws, or on the disposing thread when the UI thread does not start it in time
-    // (see Dispose).
-    private static void StartOnUiThread(OwnerContextTeardown teardown)
+    // Schedule ANGLE teardown on Avalonia's compositor/render thread (WinUiCompositorConnection on Windows) so it runs
+    // serially with both ServerCompositor rendering and DirectComposition (dcomp) on the shared ANGLE D3D11 device.
+    // Running ANGLE/D3D11 calls directly on the UI thread can race dcomp's CoreMessaging callbacks and deadlock the UI
+    // thread (and all WM_HOTKEY processing) inside D3D11's device critical section.
+    private static bool TryScheduleOnCompositorFromUi(OwnerContextTeardown teardown, bool flushCommitNow)
+    {
+        if (teardown.IsClaimed)
+        {
+            return true;
+        }
+
+        EnsureCompositorReflectionInitialized();
+        Compositor? comp = Compositor.TryGetDefaultCompositor();
+        MethodInfo? invokeMethod = _compositorInvokeServerJobMethod;
+        if (comp == null || invokeMethod == null)
+        {
+            return false;
+        }
+
+        bool scheduledNow = false;
+        if (teardown.TryClaimCompositorSchedule())
+        {
+            try
+            {
+                Action serverJob = () => teardown.TryRunOnCompositorThread();
+                if (invokeMethod.Invoke(comp, [serverJob, false]) is Task serverTask)
+                {
+                    _ = serverTask.ContinueWith(
+                        static t => _ = t.Exception,
+                        TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
+                    scheduledNow = true;
+                }
+                else
+                {
+                    teardown.ReleaseCompositorScheduleOnFailure();
+                    return false;
+                }
+            }
+            catch
+            {
+                teardown.ReleaseCompositorScheduleOnFailure();
+                return false;
+            }
+        }
+
+        if (flushCommitNow && !teardown.Completion.IsCompleted)
+        {
+            try
+            {
+                _compositorCommitMethod?.Invoke(comp, null);
+            }
+            catch
+            {
+                if (scheduledNow)
+                {
+                    // Commit threw (e.g. re-entrant commit): the job is still queued on the next batch.
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private static void StartOnUiThread(OwnerContextTeardown teardown, bool flushCommitNow = false)
     {
         if (IsUiThread())
         {
-            teardown.TryRun();
+            if (!TryScheduleOnCompositorFromUi(teardown, flushCommitNow))
+            {
+                teardown.TryRun();
+            }
             return;
         }
 
         try
         {
-            Dispatcher.UIThread.Post(() => teardown.TryRun(), DispatcherPriority.Send);
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (!TryScheduleOnCompositorFromUi(teardown, flushCommitNow))
+                {
+                    teardown.TryRun();
+                }
+            }, DispatcherPriority.Send);
         }
         catch
         {
@@ -464,18 +569,21 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         }
 
         DisposePreviewResources(pendingReplacements);
+        bool onUiThread = IsUiThread();
         if (ownTeardown != null)
         {
-            StartOnUiThread(ownTeardown);
+            StartOnUiThread(ownTeardown, flushCommitNow: onUiThread);
         }
 
-        bool onUiThread = IsUiThread();
         List<Task> waits = [];
         if (teardowns != null)
         {
             foreach (OwnerContextTeardown teardown in teardowns)
             {
-                if (onUiThread) teardown.TryRun();
+                if (onUiThread && !teardown.IsClaimed && !TryScheduleOnCompositorFromUi(teardown, flushCommitNow: true))
+                {
+                    teardown.TryRun();
+                }
                 waits.Add(teardown.Completion);
             }
         }
@@ -525,6 +633,136 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         fallbackImage?.Dispose();
         fallbackBitmap?.Dispose();
         nonSkiaFallback?.Dispose();
+    }
+
+    /// <summary>
+    /// Non-blocking UI-thread disposal for parked <see cref="RegionCaptureWindow"/> cleanup: schedules ANGLE/EGL
+    /// teardown on Avalonia's compositor/render thread and disposes <paramref name="snapshot"/> only after teardown
+    /// finishes (or after <see cref="TeardownWaitTimeoutMs"/> with texture pooling forbidden), so the UI thread never
+    /// touches ANGLE/D3D11 or stalls hotkey dispatch.
+    /// </summary>
+    internal void DisposeAsyncAndReleaseSnapshot(DxgiGpuDesktopSnapshot? snapshot)
+    {
+        OwnerContextTeardown? ownTeardown = null;
+        OwnerContextTeardown[]? teardowns;
+        bool finishedTeardownLeftGpuWork;
+        List<DxgiPreviewResource>? pendingReplacements;
+        Task[]? pendingTeardowns;
+        SKImage? fallbackImage;
+        SKBitmap? fallbackBitmap;
+        Bitmap? nonSkiaFallback;
+
+        lock (_sync)
+        {
+            _retiring = true;
+            _retired = true;
+            if (DetachActiveBindingsLocked() is { } active)
+            {
+                ownTeardown = new OwnerContextTeardown(active);
+                (_ownerContextTeardowns ??= []).Add(ownTeardown);
+            }
+
+            teardowns = _ownerContextTeardowns?.ToArray();
+            finishedTeardownLeftGpuWork = _finishedTeardownLeftGpuWork;
+            pendingReplacements = _pendingReplacementResources;
+            _pendingReplacementResources = null;
+            pendingTeardowns = _pendingCrossContextTeardowns is { Count: > 0 }
+                ? _pendingCrossContextTeardowns.ToArray()
+                : null;
+            fallbackImage = _softwareFallbackImage;
+            _softwareFallbackImage = null;
+            fallbackBitmap = _softwareFallbackBitmap;
+            _softwareFallbackBitmap = null;
+            nonSkiaFallback = _nonSkiaFallbackBitmap;
+            _nonSkiaFallbackBitmap = null;
+        }
+
+        DisposePreviewResources(pendingReplacements);
+        fallbackImage?.Dispose();
+        fallbackBitmap?.Dispose();
+        nonSkiaFallback?.Dispose();
+
+        bool onUiThread = IsUiThread();
+        if (ownTeardown != null)
+        {
+            StartOnUiThread(ownTeardown, flushCommitNow: false);
+        }
+
+        List<Task> waits = [];
+        if (teardowns != null)
+        {
+            foreach (OwnerContextTeardown teardown in teardowns)
+            {
+                if (onUiThread && !teardown.IsClaimed && !TryScheduleOnCompositorFromUi(teardown, flushCommitNow: false))
+                {
+                    teardown.TryRun();
+                }
+                waits.Add(teardown.Completion);
+            }
+        }
+
+        if (pendingTeardowns != null)
+        {
+            waits.AddRange(pendingTeardowns);
+        }
+
+        if (waits.Count == 0)
+        {
+            if (finishedTeardownLeftGpuWork ||
+                Volatile.Read(ref _lostContextAbandonmentCount) != _abandonmentsAtStart)
+            {
+                _snapshot.ForbidTexturePooling();
+            }
+
+            snapshot?.Dispose();
+            return;
+        }
+
+        _ = ReleaseSnapshotAfterTeardownsAsync(waits, teardowns, finishedTeardownLeftGpuWork, snapshot);
+    }
+
+    private async Task ReleaseSnapshotAfterTeardownsAsync(
+        List<Task> waits,
+        OwnerContextTeardown[]? teardowns,
+        bool finishedTeardownLeftGpuWork,
+        DxgiGpuDesktopSnapshot? snapshot)
+    {
+        try
+        {
+            Task all = Task.WhenAll(waits);
+            Task completed = await Task.WhenAny(all, Task.Delay(TeardownWaitTimeoutMs)).ConfigureAwait(false);
+            bool teardownsFinished = ReferenceEquals(completed, all) && all.IsCompletedSuccessfully;
+
+            bool gpuWorkFinished = !finishedTeardownLeftGpuWork;
+            if (teardowns != null)
+            {
+                foreach (OwnerContextTeardown teardown in teardowns)
+                {
+                    gpuWorkFinished &= teardown.Completion.IsCompleted && teardown.GpuWorkFinished;
+                }
+            }
+
+            if (!teardownsFinished || !gpuWorkFinished ||
+                Volatile.Read(ref _lostContextAbandonmentCount) != _abandonmentsAtStart)
+            {
+                _snapshot.ForbidTexturePooling();
+            }
+        }
+        catch
+        {
+            _snapshot.ForbidTexturePooling();
+        }
+        finally
+        {
+            try
+            {
+                snapshot?.Dispose();
+            }
+            catch (Exception ex)
+            {
+                DebugHelper.WriteException(ex, "Deferred DXGI snapshot disposal failed.");
+            }
+        }
     }
 
     public void Render(ImmediateDrawingContext context, BitmapInterpolationMode interpolationMode,
@@ -1375,6 +1613,118 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         return true;
     }
 
+    /// <summary>
+    /// Tears bindings down on Avalonia's compositor/render thread (same thread as WinUiCompositorConnection/dcomp,
+    /// ServerCompositor, EglContext, and GRContext). Returns true only when Skia's GPU work was flushed synchronously.
+    /// </summary>
+    private static bool TeardownBindingsOnCompositorThread(
+        List<TileBinding> bindings,
+        GRContext? ownerGrContext,
+        EglDisplay? ownerDisplay,
+        EglContext? ownerContext,
+        DisplayInteropCache? displayCache,
+        List<DxgiPreviewResource>? replacementResources)
+    {
+        bool eglLost = ownerDisplay == null || ownerDisplay.IsLost ||
+            ownerContext == null || ownerContext.IsLost;
+
+        bool gpuWorkFinished = false;
+        bool skiaDisposed = false;
+        try
+        {
+            if (eglLost || displayCache == null)
+            {
+                AbandonBindingsLocked(bindings);
+            }
+            else
+            {
+                using (ownerContext!.EnsureCurrent())
+                {
+                    bool grLockTaken = false;
+                    try
+                    {
+                        if (ownerGrContext != null)
+                        {
+                            Monitor.Enter(ownerGrContext, ref grLockTaken);
+                        }
+
+                        if (IsGrContextAlive(ownerGrContext))
+                        {
+                            try
+                            {
+                                ownerGrContext.Flush(submit: true, synchronous: true);
+                                gpuWorkFinished = Volatile.Read(ref _forceGpuFenceTimeoutForTesting) == 0;
+                            }
+                            catch
+                            {
+                            }
+                        }
+
+                        foreach (TileBinding b in bindings)
+                        {
+                            b.Image?.Dispose();
+                            b.Image = null;
+                            b.BackendTexture?.Dispose();
+                            b.BackendTexture = null;
+                        }
+                        skiaDisposed = true;
+
+                        if (!ownerContext.IsLost && !ownerDisplay!.IsLost)
+                        {
+                            DestroyEglAndGlObjects(ownerContext, displayCache, bindings);
+                            if (Volatile.Read(ref _pendingDeferredEglCleanupCount) > 0)
+                            {
+                                DrainDeferredCleanupsForCurrentContext(ownerContext);
+                            }
+                        }
+                        else
+                        {
+                            AbandonBindingsLocked(bindings);
+                            gpuWorkFinished = false;
+                        }
+                    }
+                    finally
+                    {
+                        if (IsGrContextAlive(ownerGrContext))
+                        {
+                            try { ownerGrContext.ResetContext(GRGlBackendState.All); } catch { }
+                        }
+
+                        if (grLockTaken)
+                        {
+                            Monitor.Exit(ownerGrContext!);
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            DebugHelper.WriteException(ex, "ANGLE compositor-thread teardown threw; abandoning bindings.");
+            gpuWorkFinished = false;
+            if (ownerContext == null || ownerDisplay == null || ownerContext.IsLost || ownerDisplay.IsLost || skiaDisposed)
+            {
+                AbandonBindingsLocked(bindings);
+            }
+            else
+            {
+                foreach (TileBinding b in bindings)
+                {
+                    b.Pbuffer = IntPtr.Zero;
+                    b.GlTextureId = 0;
+                }
+                Interlocked.Increment(ref _lostContextAbandonmentCount);
+            }
+        }
+        finally
+        {
+            ReleaseNativeOwners(bindings, replacementResources);
+            Interlocked.Increment(ref _compositorThreadTeardownCount);
+        }
+
+        return gpuWorkFinished;
+    }
+
     /// <summary>Returns true only when ANGLE's GPU work on the bindings was seen to finish.</summary>
     private static bool TeardownBindingsOnOwnerOrLostContext(
         List<TileBinding> bindings,
@@ -1753,6 +2103,7 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
                 Type? serverType = _compositorServerField?.FieldType;
                 _serverCompositorLockField = serverType?.GetField("_lock", BindingFlags.Instance | BindingFlags.NonPublic);
                 _compositorInvokeServerJobMethod = ResolveCompositorInvokeServerJobMethod();
+                _compositorCommitMethod = typeof(Compositor).GetMethod("Commit", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, Type.EmptyTypes);
             }
             catch
             {
