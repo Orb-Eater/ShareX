@@ -141,7 +141,9 @@ public static class RegionCaptureIntegration
         ThreadPool.UnsafeQueueUserWorkItem(static d => DebugHelper.WriteLine(d.FormatTimingLine()), diagnostics, preferLocal: false));
 
     /// <summary>A capture hotkey was pressed: the next capture's timing line counts from here.</summary>
-    public static void NoteHotkey() => RegionCaptureDiagnostics.NoteHotkey();
+    public static void NoteHotkey() => RegionCaptureDiagnostics.NoteHotkey(wantMark: true);
+
+    public static void NoteHotkey(bool wantMark) => RegionCaptureDiagnostics.NoteHotkey(wantMark);
     internal static int GeometryRetryCount => Volatile.Read(ref _geometryRetryCount);
     internal static int ReusedWindowCount => Volatile.Read(ref _reusedWindowCount);
 

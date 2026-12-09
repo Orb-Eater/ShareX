@@ -2286,9 +2286,17 @@ internal static class IdleMemoryCoordinator
     {
         if (ranges.Length == 0) return;
         ThreadPool.UnsafeQueueUserWorkItem(
-            static r => PrefetchVirtualMemory(GetCurrentProcess(), (UIntPtr)r.Length, r, 0),
+            static r => PrefetchRanges(r),
             ranges,
             preferLocal: false);
+    }
+
+    private static unsafe void PrefetchRanges(MemoryRange[] ranges)
+    {
+        fixed (MemoryRange* p = ranges)
+        {
+            PrefetchVirtualMemory(GetCurrentProcess(), (UIntPtr)ranges.Length, p, 0);
+        }
     }
 
     /// <summary>
@@ -2646,7 +2654,7 @@ internal static class IdleMemoryCoordinator
     private static extern bool VirtualUnlock(IntPtr address, IntPtr size);
 
     [DllImport("kernel32.dll")]
-    private static extern bool PrefetchVirtualMemory(IntPtr process, UIntPtr count, MemoryRange[] ranges, uint flags);
+    private static unsafe extern int PrefetchVirtualMemory(IntPtr process, UIntPtr count, MemoryRange* ranges, uint flags);
 
     [DllImport("kernel32.dll")]
     private static extern IntPtr GetCurrentProcess();

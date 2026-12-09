@@ -252,6 +252,9 @@ namespace ShareX.HelpersLib
         [DllImport("user32.dll")]
         public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
+        [DllImport("user32.dll", EntryPoint = "GetWindowThreadProcessId")]
+        private static unsafe extern uint GetWindowThreadProcessIdNative(IntPtr hWnd, uint* lpdwProcessId);
+
         /// <summary>Determines the visibility state of the specified window.</summary>
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -636,6 +639,9 @@ namespace ShareX.HelpersLib
         [DllImport("dwmapi.dll")]
         public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
 
+        [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")]
+        private static unsafe extern int DwmGetWindowAttributeRectNative(IntPtr hwnd, int dwAttribute, RECT* pvAttribute, int cbAttribute);
+
         [DllImport("dwmapi.dll")]
         public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out bool pvAttribute, int cbAttribute);
 
@@ -653,6 +659,9 @@ namespace ShareX.HelpersLib
 
         [DllImport("dwmapi.dll", PreserveSig = false)]
         public static extern bool DwmIsCompositionEnabled();
+
+        [DllImport("dwmapi.dll", EntryPoint = "DwmIsCompositionEnabled")]
+        private static unsafe extern int DwmIsCompositionEnabledNative(int* pfEnabled);
 
         [DllImport("dwmapi.dll")]
         public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);

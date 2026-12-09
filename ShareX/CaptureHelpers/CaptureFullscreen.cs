@@ -26,6 +26,9 @@
 using ShareX.HelpersLib;
 using System;
 using System.Drawing;
+using System.Globalization;
+using System.Runtime.ExceptionServices;
+using System.Threading;
 
 namespace ShareX
 {
@@ -51,21 +54,91 @@ namespace ShareX
             AfterCaptureTasks.DeleteFile |
             AfterCaptureTasks.AnalyzeImage;
 
+        private static int _coldPrepUsed;
+        internal static bool? OverlapColdPrepOverrideForTesting { get; set; }
+
+        private static bool ShouldOverlapColdPrep(IntPtr fg)
+        {
+            bool? testOverride = OverlapColdPrepOverrideForTesting;
+            if (testOverride.HasValue)
+            {
+                if (!testOverride.Value) return false;
+            }
+            else if (Volatile.Read(ref _coldPrepUsed) != 0)
+            {
+                return false;
+            }
+
+            if (fg != IntPtr.Zero &&
+                (!NativeMethods.TryGetWindowProcessId(fg, out uint fgPid) || fgPid == (uint)Environment.ProcessId))
+            {
+                return false;
+            }
+
+            if (!testOverride.HasValue)
+            {
+                return Interlocked.Exchange(ref _coldPrepUsed, 1) == 0;
+            }
+
+            return true;
+        }
+
         protected override TaskMetadata Execute(TaskSettings taskSettings)
         {
-            Rectangle workingArea = CaptureHelpers.GetScreenWorkingArea();
-            TaskMetadata metadata = CreateMetadata(workingArea);
+            IntPtr fg = NativeMethods.GetForegroundWindow();
             Rectangle captureBounds = CaptureHelpers.GetScreenBounds();
             var screenshot = TaskHelpers.GetScreenshot(taskSettings);
 
-            if (TryExecuteDirectRing(screenshot, captureBounds, taskSettings, metadata,
-                out bool cancelRequest, out bool dxgiAcquireFailed, out AutoIncRollback autoIncRollback))
+            FastPngWriter.DirectRingSession directRing = TryPrepareDirectRing(screenshot, ref captureBounds, taskSettings, clipToScreenBounds: false);
+            TaskMetadata metadata;
+            bool cancelRequest = false;
+            bool dxgiAcquireFailed = false;
+            AutoIncRollback autoIncRollback = default;
+
+            if (directRing != null && ShouldOverlapColdPrep(fg))
             {
-                return metadata;
+                metadata = new TaskMetadata();
+                if (TryExecuteDirectRingOverlapped(screenshot, fg, captureBounds, taskSettings, metadata, directRing,
+                    out cancelRequest, out dxgiAcquireFailed, out autoIncRollback, out bool needsUiWorkingAreaFallback))
+                {
+                    return metadata;
+                }
+                if (cancelRequest)
+                {
+                    return metadata;
+                }
+                if (needsUiWorkingAreaFallback && fg != IntPtr.Zero)
+                {
+                    PopulateMetadata(metadata, fg, CaptureHelpers.GetScreenWorkingArea(), "explorer");
+                }
             }
-            if (cancelRequest)
+            else if (directRing != null)
             {
-                return metadata;
+                try
+                {
+                    Rectangle workingArea = CaptureHelpers.GetScreenWorkingArea();
+                    metadata = CreateMetadata(fg, workingArea, "explorer");
+                }
+                catch
+                {
+                    directRing.Dispose();
+                    throw;
+                }
+
+                if (TryExecuteDirectRingPrepared(screenshot, captureBounds, taskSettings, metadata, directRing,
+                    out cancelRequest, out dxgiAcquireFailed, out autoIncRollback))
+                {
+                    return metadata;
+                }
+                if (cancelRequest)
+                {
+                    return metadata;
+                }
+            }
+            else
+            {
+                Rectangle workingArea = CaptureHelpers.GetScreenWorkingArea();
+                metadata = CreateMetadata(fg, workingArea, "explorer");
             }
 
             bool wantsClipboard = taskSettings != null && (taskSettings.AfterCaptureJob & AfterCaptureTasks.CopyImageToClipboard) != 0;
@@ -124,55 +197,100 @@ namespace ShareX
                 return false;
             }
 
-            if (screenshot.RemoveOutsideScreenArea)
+            FastPngWriter.DirectRingSession directRing = TryPrepareDirectRing(screenshot, ref captureBounds, taskSettings, clipToScreenBounds: true);
+            if (directRing == null) return false;
+
+            return TryExecuteDirectRingPrepared(screenshot, captureBounds, taskSettings, metadata, directRing,
+                out cancelRequest, out dxgiAcquireFailed, out autoIncRollback);
+        }
+
+        private static FastPngWriter.DirectRingSession TryPrepareDirectRing(
+            ShareX.ScreenCaptureLib.Screenshot screenshot,
+            ref Rectangle captureBounds,
+            TaskSettings taskSettings,
+            bool clipToScreenBounds)
+        {
+            if (screenshot == null || taskSettings == null)
+            {
+                return null;
+            }
+
+            if (clipToScreenBounds && screenshot.RemoveOutsideScreenArea)
             {
                 captureBounds = Rectangle.Intersect(CaptureHelpers.GetScreenBounds(), captureBounds);
             }
 
             if (!FastPngWriter.CanUseDirectRingSize(captureBounds.Width, captureBounds.Height))
             {
-                return false;
+                return null;
             }
 
             bool wantsClipboard = (taskSettings.AfterCaptureJob & AfterCaptureTasks.CopyImageToClipboard) != 0;
             bool canFuseDib = wantsClipboard && (!HelpersOptions.UseAlternativeClipboardCopyImage || HelpersOptions.DefaultCopyImageFillBackground);
-            FastPngWriter.DirectRingSession directRing = TryCreateDirectRingSession(taskSettings, wantsClipboard, canFuseDib);
-            if (directRing == null) return false;
+            return TryCreateDirectRingSession(taskSettings, wantsClipboard, canFuseDib);
+        }
 
-            bool incrementedAutoInc = false;
-            int savedAutoInc = 0;
-            int afterAutoInc = 0;
-            ApplicationConfig appCfg = ApplicationState.SettingsOrNull;
+        private static void ResolveDirectRingPath(
+            FastPngWriter.DirectRingSession directRing,
+            Rectangle captureBounds,
+            TaskSettings taskSettings,
+            TaskMetadata metadata,
+            ApplicationConfig appCfg,
+            out AutoIncRollback autoIncRollback)
+        {
+            autoIncRollback = default;
+
+            // Pre-resolve non-interactive target path so DirectRingSession overlaps CreateFileW + sequential
+            // band writes directly with the 3-slot DXGI staging ring, without ever clobbering an existing file on abort.
+            FileExistAction existAction = taskSettings.ImageSettings.FileExistAction;
+            if (appCfg == null || existAction == FileExistAction.Ask)
+            {
+                return;
+            }
+
+            int savedAutoInc = appCfg.NameParserAutoIncrementNumber;
+            metadata.SetImageDimensions(captureBounds.Width, captureBounds.Height);
+            string resolvedName = TaskHelpers.GetFileName(taskSettings, "png", metadata);
+            int afterAutoInc = appCfg.NameParserAutoIncrementNumber;
+            bool incrementedAutoInc = afterAutoInc != savedAutoInc;
+            autoIncRollback = new AutoIncRollback(incrementedAutoInc, savedAutoInc, afterAutoInc);
+
+            string resolvedFolder = TaskHelpers.GetScreenshotsFolder(taskSettings, metadata);
+            string resolvedPath = TaskHelpers.HandleExistsFile(resolvedFolder, resolvedName, taskSettings);
+            metadata.PreResolvedFileName = resolvedName;
+            metadata.PreResolvedFilePath = resolvedPath;
+            metadata.HasPreResolvedFilePath = true;
+
+            bool safeToPreOpen = !string.IsNullOrEmpty(resolvedPath) &&
+                (existAction != FileExistAction.Overwrite || !System.IO.File.Exists(resolvedPath));
+            if (safeToPreOpen)
+            {
+                directRing.ConfigureStreamingFilePath(resolvedPath);
+            }
+        }
+
+        private static bool TryExecuteDirectRingPrepared(
+            ShareX.ScreenCaptureLib.Screenshot screenshot,
+            Rectangle captureBounds,
+            TaskSettings taskSettings,
+            TaskMetadata metadata,
+            FastPngWriter.DirectRingSession directRing,
+            out bool cancelRequest,
+            out bool dxgiAcquireFailed,
+            out AutoIncRollback autoIncRollback)
+        {
+            cancelRequest = false;
+            dxgiAcquireFailed = false;
+            autoIncRollback = default;
             try
             {
-                // Pre-resolve non-interactive target path so DirectRingSession overlaps CreateFileW + sequential
-                // band writes directly with the 3-slot DXGI staging ring, without ever clobbering an existing file on abort.
-                FileExistAction existAction = taskSettings.ImageSettings.FileExistAction;
-                if (appCfg != null && existAction != FileExistAction.Ask)
-                {
-                    savedAutoInc = appCfg.NameParserAutoIncrementNumber;
-                    metadata.SetImageDimensions(captureBounds.Width, captureBounds.Height);
-                    string resolvedName = TaskHelpers.GetFileName(taskSettings, "png", metadata);
-                    afterAutoInc = appCfg.NameParserAutoIncrementNumber;
-                    incrementedAutoInc = afterAutoInc != savedAutoInc;
-                    string resolvedFolder = TaskHelpers.GetScreenshotsFolder(taskSettings, metadata);
-                    string resolvedPath = TaskHelpers.HandleExistsFile(resolvedFolder, resolvedName, taskSettings);
-                    metadata.PreResolvedFileName = resolvedName;
-                    metadata.PreResolvedFilePath = resolvedPath;
-                    metadata.HasPreResolvedFilePath = true;
+                ResolveDirectRingPath(directRing, captureBounds, taskSettings, metadata, ApplicationState.SettingsOrNull, out autoIncRollback);
 
-                    bool safeToPreOpen = !string.IsNullOrEmpty(resolvedPath) &&
-                        (existAction != FileExistAction.Overwrite || !System.IO.File.Exists(resolvedPath));
-                    if (safeToPreOpen)
-                    {
-                        directRing.ConfigureStreamingFilePath(resolvedPath);
-                    }
-                }
-
-                bool captured = screenshot.TryCaptureRectangleDirectRing(captureBounds, directRing, out cancelRequest, out dxgiAcquireFailed);
+                bool captured = screenshot.TryCaptureRectangleDirectRing(captureBounds, directRing, beforeBegin: null, out cancelRequest, out dxgiAcquireFailed);
                 if (cancelRequest)
                 {
-                    RollbackAutoIncrement(metadata, new AutoIncRollback(incrementedAutoInc, savedAutoInc, afterAutoInc));
+                    RollbackAutoIncrement(metadata, autoIncRollback);
+                    autoIncRollback = default;
                     return false;
                 }
                 if (captured && directRing.IsCompleted)
@@ -186,19 +304,234 @@ namespace ShareX
 
                 // Clear pre-resolved path on fallback (keep PreResolvedFileName so %i is never incremented twice;
                 // caller rolls back autoIncRollback if the fallback capture itself returns null).
-                autoIncRollback = new AutoIncRollback(incrementedAutoInc, savedAutoInc, afterAutoInc);
                 metadata.PreResolvedFilePath = null;
                 metadata.HasPreResolvedFilePath = false;
                 return false;
             }
             catch
             {
-                RollbackAutoIncrement(metadata, new AutoIncRollback(incrementedAutoInc, savedAutoInc, afterAutoInc));
+                RollbackAutoIncrement(metadata, autoIncRollback);
+                autoIncRollback = default;
                 throw;
             }
             finally
             {
                 directRing?.Dispose();
+            }
+        }
+
+        private static bool TryExecuteDirectRingOverlapped(
+            ShareX.ScreenCaptureLib.Screenshot screenshot,
+            IntPtr fg,
+            Rectangle captureBounds,
+            TaskSettings taskSettings,
+            TaskMetadata metadata,
+            FastPngWriter.DirectRingSession directRing,
+            out bool cancelRequest,
+            out bool dxgiAcquireFailed,
+            out AutoIncRollback autoIncRollback,
+            out bool needsUiWorkingAreaFallback)
+        {
+            cancelRequest = false;
+            dxgiAcquireFailed = false;
+            autoIncRollback = default;
+            needsUiWorkingAreaFallback = false;
+
+            ColdPrep prep = new ColdPrep(
+                fg,
+                captureBounds,
+                taskSettings,
+                metadata,
+                directRing,
+                ApplicationState.SettingsOrNull,
+                CultureInfo.CurrentCulture,
+                CultureInfo.CurrentUICulture);
+            ThreadPool.UnsafeQueueUserWorkItem(prep, preferLocal: false);
+
+            bool captured = false;
+            bool rolledBack = false;
+            try
+            {
+                try
+                {
+                    captured = screenshot.TryCaptureRectangleDirectRing(
+                        captureBounds,
+                        directRing,
+                        prep.JoinForBegin,
+                        out cancelRequest,
+                        out dxgiAcquireFailed);
+                }
+                finally
+                {
+                    prep.Join();
+                }
+
+                if (prep.Error != null)
+                {
+                    RollbackAutoIncrement(metadata, prep.AutoIncRollback);
+                    rolledBack = true;
+                    ExceptionDispatchInfo.Capture(prep.Error).Throw();
+                }
+
+                if (cancelRequest)
+                {
+                    RollbackAutoIncrement(metadata, prep.AutoIncRollback);
+                    rolledBack = true;
+                    return false;
+                }
+
+                if (prep.NeedsUiWorkingAreaFallback)
+                {
+                    needsUiWorkingAreaFallback = true;
+                    return false;
+                }
+
+                if (captured && directRing.IsCompleted)
+                {
+                    metadata.ImageIsKnownOpaque = true;
+                    metadata.SetImageDimensions(directRing.Width, directRing.Height);
+                    metadata.SetDirectRingPng(directRing);
+                    directRing = null;
+                    return true;
+                }
+
+                autoIncRollback = prep.AutoIncRollback;
+                metadata.PreResolvedFilePath = null;
+                metadata.HasPreResolvedFilePath = false;
+                return false;
+            }
+            catch
+            {
+                if (!rolledBack)
+                {
+                    RollbackAutoIncrement(metadata, prep.AutoIncRollback);
+                }
+                throw;
+            }
+            finally
+            {
+                directRing?.Dispose();
+            }
+        }
+
+        internal sealed class ColdPrep : IThreadPoolWorkItem
+        {
+            private readonly IntPtr _fg;
+            private readonly Rectangle _captureBounds;
+            private readonly TaskSettings _taskSettings;
+            private readonly TaskMetadata _metadata;
+            private readonly FastPngWriter.DirectRingSession _directRing;
+            private readonly ApplicationConfig _appCfg;
+            private readonly CultureInfo _culture;
+            private readonly CultureInfo _uiCulture;
+            private readonly object _gate = new();
+            private int _state;
+            private AutoIncRollback _autoIncRollback;
+
+            public Exception Error { get; private set; }
+            public bool NeedsUiWorkingAreaFallback { get; private set; }
+            public AutoIncRollback AutoIncRollback => _autoIncRollback;
+
+            public ColdPrep(
+                IntPtr fg,
+                Rectangle captureBounds,
+                TaskSettings taskSettings,
+                TaskMetadata metadata,
+                FastPngWriter.DirectRingSession directRing,
+                ApplicationConfig appCfg,
+                CultureInfo culture,
+                CultureInfo uiCulture)
+            {
+                _fg = fg;
+                _captureBounds = captureBounds;
+                _taskSettings = taskSettings;
+                _metadata = metadata;
+                _directRing = directRing;
+                _appCfg = appCfg;
+                _culture = culture;
+                _uiCulture = uiCulture;
+            }
+
+            void IThreadPoolWorkItem.Execute()
+            {
+                if (Interlocked.CompareExchange(ref _state, 1, 0) == 0)
+                {
+                    RunCore();
+                }
+            }
+
+            public void Join()
+            {
+                if (Volatile.Read(ref _state) == 2)
+                {
+                    return;
+                }
+
+                if (Interlocked.CompareExchange(ref _state, 1, 0) == 0)
+                {
+                    RunCore();
+                    return;
+                }
+
+                lock (_gate)
+                {
+                    while (Volatile.Read(ref _state) != 2)
+                    {
+                        Monitor.Wait(_gate);
+                    }
+                }
+            }
+
+            public bool JoinForBegin()
+            {
+                Join();
+                return Error == null && !NeedsUiWorkingAreaFallback;
+            }
+
+            private void RunCore()
+            {
+                CultureInfo prevCulture = CultureInfo.CurrentCulture;
+                CultureInfo prevUiCulture = CultureInfo.CurrentUICulture;
+                bool swapCulture = !ReferenceEquals(prevCulture, _culture) || !ReferenceEquals(prevUiCulture, _uiCulture);
+                if (swapCulture)
+                {
+                    CultureInfo.CurrentCulture = _culture;
+                    CultureInfo.CurrentUICulture = _uiCulture;
+                }
+
+                try
+                {
+                    if (_fg != IntPtr.Zero)
+                    {
+                        if (!CaptureHelpers.TryGetScreenWorkingAreaWin32(out Rectangle wa))
+                        {
+                            NeedsUiWorkingAreaFallback = true;
+                            return;
+                        }
+
+                        PopulateMetadata(_metadata, _fg, wa, "explorer");
+                    }
+
+                    ResolveDirectRingPath(_directRing, _captureBounds, _taskSettings, _metadata, _appCfg, out _autoIncRollback);
+                }
+                catch (Exception ex)
+                {
+                    Error = ex;
+                }
+                finally
+                {
+                    if (swapCulture)
+                    {
+                        CultureInfo.CurrentCulture = prevCulture;
+                        CultureInfo.CurrentUICulture = prevUiCulture;
+                    }
+
+                    lock (_gate)
+                    {
+                        Volatile.Write(ref _state, 2);
+                        Monitor.PulseAll(_gate);
+                    }
+                }
             }
         }
 

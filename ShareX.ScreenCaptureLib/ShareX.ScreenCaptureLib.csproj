@@ -5,6 +5,9 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="ShareX" />
+  </ItemGroup>
+  <ItemGroup>
     <PackageReference Include="Vortice.Direct3D11" />
   </ItemGroup>
   <ItemGroup>

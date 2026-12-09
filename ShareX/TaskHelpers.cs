@@ -43,6 +43,7 @@ using SkiaSharp;
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -65,271 +66,396 @@ namespace ShareX
 {
     public static class TaskHelpers
     {
-        public static async Task ExecuteJob(HotkeyType job, string filePath = null)
+        public static Task ExecuteJob(HotkeyType job, string filePath = null)
         {
-            await ExecuteJob(ApplicationState.DefaultTaskSettings, job, filePath);
+            try
+            {
+                return ExecuteJob(ApplicationState.DefaultTaskSettings, job, filePath);
+            }
+            catch (Exception ex)
+            {
+                return Task.FromException(ex);
+            }
         }
 
-        public static async Task ExecuteJob(TaskSettings taskSettings)
+        public static Task ExecuteJob(TaskSettings taskSettings)
         {
-            await ExecuteJob(taskSettings, taskSettings.Job);
+            if (taskSettings == null)
+            {
+                return Task.FromException(new NullReferenceException());
+            }
+
+            try
+            {
+                return ExecuteJob(taskSettings, taskSettings.Job);
+            }
+            catch (Exception ex)
+            {
+                return Task.FromException(ex);
+            }
         }
 
-        public static async Task ExecuteJob(TaskSettings taskSettings, HotkeyType job, string filePath = null)
+        public static Task ExecuteJob(TaskSettings taskSettings, HotkeyType job, string filePath = null)
         {
-            if (job == HotkeyType.None) return;
+            if (job == HotkeyType.None) return Task.CompletedTask;
 
-            DebugHelper.WriteLine("Executing: " + job.GetLocalizedDescription());
+            try
+            {
+                HotkeyType capturedJob = job;
+                CultureInfo uiCulture = CultureInfo.CurrentUICulture;
+                DebugHelper.WriteLineDeferred(() => "Executing: " + capturedJob.GetLocalizedDescription(uiCulture));
 
-            TaskSettings safeTaskSettings = TaskSettings.GetSafeTaskSettingsCore(taskSettings, job);
+                TaskSettings safeTaskSettings = TaskSettings.GetSafeTaskSettingsCore(taskSettings, job);
 
+                switch (job)
+                {
+                    // Upload
+                    case HotkeyType.FileUpload:
+                        if (!string.IsNullOrEmpty(filePath))
+                        {
+                            UploadManager.UploadFile(filePath, safeTaskSettings);
+                        }
+                        else
+                        {
+                            UploadManager.UploadFile(safeTaskSettings);
+                        }
+                        break;
+                    case HotkeyType.FolderUpload:
+                        UploadManager.UploadFolder(safeTaskSettings);
+                        break;
+                    case HotkeyType.ClipboardUpload:
+                        UploadManager.ClipboardUpload(safeTaskSettings);
+                        break;
+                    case HotkeyType.ClipboardUploadWithContentViewer:
+                        UploadManager.ClipboardUploadWithContentViewer(safeTaskSettings);
+                        break;
+                    case HotkeyType.UploadText:
+                    case HotkeyType.UploadURL:
+                    case HotkeyType.ShortenURL:
+                    case HotkeyType.ScrollingCapture:
+                    case HotkeyType.PinToScreenFromScreen:
+                    case HotkeyType.OCR:
+                        return ExecuteJobCoreAsync(safeTaskSettings, job, filePath);
+                    case HotkeyType.DragDropUpload:
+                        OpenDropWindow(safeTaskSettings);
+                        break;
+                    case HotkeyType.StopUploads:
+                        TaskManager.StopAllTasks();
+                        break;
+                    // Screen capture
+                    case HotkeyType.PrintScreen:
+                        new CaptureFullscreen().Capture(safeTaskSettings);
+                        break;
+                    case HotkeyType.ActiveWindow:
+                        new CaptureActiveWindow().Capture(safeTaskSettings);
+                        break;
+                    case HotkeyType.ActiveMonitor:
+                        new CaptureActiveMonitor().Capture(safeTaskSettings);
+                        break;
+                    case HotkeyType.RectangleRegion:
+                        new CaptureRegion().Capture(safeTaskSettings);
+                        break;
+                    case HotkeyType.RectangleTransparent:
+                        new CaptureRegionTransparent().Capture(safeTaskSettings);
+                        break;
+                    case HotkeyType.CustomRegion:
+                        new CaptureCustomRegion().Capture(safeTaskSettings);
+                        break;
+                    case HotkeyType.CustomWindow:
+                        new CaptureCustomWindow().Capture(safeTaskSettings);
+                        break;
+                    case HotkeyType.LastRegion:
+                        new CaptureLastRegion().Capture(safeTaskSettings);
+                        break;
+                    case HotkeyType.AutoCapture:
+                        OpenAutoCapture(safeTaskSettings);
+                        break;
+                    case HotkeyType.StartAutoCapture:
+                        StartAutoCapture(safeTaskSettings);
+                        break;
+                    case HotkeyType.StopAutoCapture:
+                        StopAutoCapture();
+                        break;
+                    // Screen record
+                    case HotkeyType.ScreenRecorder:
+                        StartScreenRecording(ScreenRecordOutput.FFmpeg, ScreenRecordStartMethod.Region, safeTaskSettings);
+                        break;
+                    case HotkeyType.ScreenRecorderActiveWindow:
+                        StartScreenRecording(ScreenRecordOutput.FFmpeg, ScreenRecordStartMethod.ActiveWindow, safeTaskSettings);
+                        break;
+                    case HotkeyType.ScreenRecorderCustomRegion:
+                        StartScreenRecording(ScreenRecordOutput.FFmpeg, ScreenRecordStartMethod.CustomRegion, safeTaskSettings);
+                        break;
+                    case HotkeyType.StartScreenRecorder:
+                        StartScreenRecording(ScreenRecordOutput.FFmpeg, ScreenRecordStartMethod.LastRegion, safeTaskSettings);
+                        break;
+                    case HotkeyType.ScreenRecorderGIF:
+                        StartScreenRecording(ScreenRecordOutput.GIF, ScreenRecordStartMethod.Region, safeTaskSettings);
+                        break;
+                    case HotkeyType.ScreenRecorderGIFActiveWindow:
+                        StartScreenRecording(ScreenRecordOutput.GIF, ScreenRecordStartMethod.ActiveWindow, safeTaskSettings);
+                        break;
+                    case HotkeyType.ScreenRecorderGIFCustomRegion:
+                        StartScreenRecording(ScreenRecordOutput.GIF, ScreenRecordStartMethod.CustomRegion, safeTaskSettings);
+                        break;
+                    case HotkeyType.StartScreenRecorderGIF:
+                        StartScreenRecording(ScreenRecordOutput.GIF, ScreenRecordStartMethod.LastRegion, safeTaskSettings);
+                        break;
+                    case HotkeyType.StopScreenRecording:
+                        StopScreenRecording();
+                        break;
+                    case HotkeyType.PauseScreenRecording:
+                        PauseScreenRecording();
+                        break;
+                    case HotkeyType.AbortScreenRecording:
+                        AbortScreenRecording();
+                        break;
+                    // Tools
+                    case HotkeyType.ColorPicker:
+                        ShowColorPickerDialog(safeTaskSettings);
+                        break;
+                    case HotkeyType.ScreenColorPicker:
+                        OpenScreenColorPicker(safeTaskSettings);
+                        break;
+                    case HotkeyType.Ruler:
+                        OpenRuler(safeTaskSettings);
+                        break;
+                    case HotkeyType.ClassicRuler:
+                        OpenClassicRuler(safeTaskSettings);
+                        break;
+                    case HotkeyType.MouseHighlighter:
+                        MouseHighlighterManager.Toggle(safeTaskSettings.ToolsSettingsReference.MouseHighlighterOptions);
+                        break;
+                    case HotkeyType.PinToScreen:
+                        if (!string.IsNullOrEmpty(filePath))
+                        {
+                            PinToScreen(filePath, safeTaskSettings);
+                        }
+                        else
+                        {
+                            PinToScreen(safeTaskSettings);
+                        }
+                        break;
+                    case HotkeyType.PinToScreenFromClipboard:
+                        PinToScreenFromClipboard(safeTaskSettings);
+                        break;
+                    case HotkeyType.PinToScreenFromFile:
+                        if (!string.IsNullOrEmpty(filePath))
+                        {
+                            PinToScreen(filePath, safeTaskSettings);
+                        }
+                        else
+                        {
+                            PinToScreenFromFile(safeTaskSettings);
+                        }
+                        break;
+                    case HotkeyType.PinToScreenCloseAll:
+                        PinToScreenCloseAll(safeTaskSettings);
+                        break;
+                    case HotkeyType.ImageEditor:
+                        if (!string.IsNullOrEmpty(filePath))
+                        {
+                            AnnotateImageFromFile(filePath, safeTaskSettings);
+                        }
+                        else
+                        {
+                            OpenImageEditor(safeTaskSettings);
+                        }
+                        break;
+                    case HotkeyType.PhotoEditor:
+                        OpenPhotoEditor(filePath, safeTaskSettings);
+                        break;
+                    case HotkeyType.PixelEditor:
+                        OpenPixelEditor(filePath, safeTaskSettings);
+                        break;
+                    case HotkeyType.ImageBeautifier:
+                        if (!string.IsNullOrEmpty(filePath))
+                        {
+                            OpenImageBeautifier(filePath, safeTaskSettings);
+                        }
+                        else
+                        {
+                            OpenImageBeautifier(safeTaskSettings);
+                        }
+                        break;
+                    case HotkeyType.ImageEffects:
+                        if (!string.IsNullOrEmpty(filePath))
+                        {
+                            OpenImageEffects(filePath, safeTaskSettings);
+                        }
+                        else
+                        {
+                            OpenImageEffects(safeTaskSettings);
+                        }
+                        break;
+                    case HotkeyType.ImageViewer:
+                        if (!string.IsNullOrEmpty(filePath))
+                        {
+                            OpenImageViewer(filePath);
+                        }
+                        else
+                        {
+                            OpenImageViewer();
+                        }
+                        break;
+                    case HotkeyType.BackgroundRemover:
+                        OpenBackgroundRemover(safeTaskSettings);
+                        break;
+                    case HotkeyType.ImageComparer:
+                        OpenImageComparer();
+                        break;
+                    case HotkeyType.IconConverter:
+                        OpenIconConverter();
+                        break;
+                    case HotkeyType.ImageCombiner:
+                        OpenImageCombiner(null, safeTaskSettings);
+                        break;
+                    case HotkeyType.ImageSplitter:
+                        OpenImageSplitter();
+                        break;
+                    case HotkeyType.ImageResizer:
+                        OpenImageResizer();
+                        break;
+                    case HotkeyType.ImageConverter:
+                        OpenImageConverter();
+                        break;
+                    case HotkeyType.ImageWatermark:
+                        OpenImageWatermark();
+                        break;
+                    case HotkeyType.ImageThumbnailer:
+                        OpenImageThumbnailer();
+                        break;
+                    case HotkeyType.VideoConverter:
+                        if (!string.IsNullOrEmpty(filePath))
+                        {
+                            OpenVideoConverter(filePath, safeTaskSettings);
+                        }
+                        else
+                        {
+                            OpenVideoConverter(safeTaskSettings);
+                        }
+                        break;
+                    case HotkeyType.VideoTrimmer:
+                        OpenVideoTrimmer(safeTaskSettings, filePath);
+                        break;
+                    case HotkeyType.AnimatedGifTrimmer:
+                        OpenAnimatedGifTrimmer(filePath, safeTaskSettings);
+                        break;
+                    case HotkeyType.VideoThumbnailer:
+                        OpenVideoThumbnailer(safeTaskSettings);
+                        break;
+                    case HotkeyType.AnalyzeImage:
+                        AnalyzeImage(safeTaskSettings);
+                        break;
+                    case HotkeyType.QRCode:
+                        if (!string.IsNullOrEmpty(filePath))
+                        {
+                            OpenQRCodeScanFromImageFile(filePath);
+                        }
+                        else
+                        {
+                            OpenQRCode();
+                        }
+                        break;
+                    case HotkeyType.QRCodeDecodeFromScreen:
+                        OpenQRCodeScanScreen();
+                        break;
+                    case HotkeyType.QRCodeScanRegion:
+                        OpenQRCodeScanRegion();
+                        break;
+                    case HotkeyType.HashCheck:
+                        OpenHashCheck(filePath, safeTaskSettings);
+                        break;
+                    case HotkeyType.Metadata:
+                        OpenMetadataWindow(filePath);
+                        break;
+                    case HotkeyType.StripMetadata:
+                        if (!string.IsNullOrEmpty(filePath))
+                        {
+                            StripMetadata(filePath, safeTaskSettings);
+                        }
+                        else
+                        {
+                            StripMetadata(safeTaskSettings);
+                        }
+                        break;
+                    case HotkeyType.IndexFolder:
+                        UploadManager.IndexFolder();
+                        break;
+                    case HotkeyType.ClipboardViewer:
+                        OpenClipboardViewer();
+                        break;
+                    case HotkeyType.BorderlessWindow:
+                        OpenBorderlessWindow(safeTaskSettings);
+                        break;
+                    case HotkeyType.ActiveWindowBorderless:
+                        MakeActiveWindowBorderless(safeTaskSettings);
+                        break;
+                    case HotkeyType.ActiveWindowTopMost:
+                        MakeActiveWindowTopMost(safeTaskSettings);
+                        break;
+                    case HotkeyType.InspectWindow:
+                        OpenInspectWindow();
+                        break;
+                    case HotkeyType.NetworkMonitor:
+                        OpenNetworkMonitor();
+                        break;
+                    case HotkeyType.MonitorTest:
+                        OpenMonitorTest();
+                        break;
+                    // Other
+                    case HotkeyType.DisableHotkeys:
+                        ToggleHotkeys(safeTaskSettings);
+                        break;
+                    case HotkeyType.OpenMainWindow:
+                        MainWindowIntegration.Activate();
+                        break;
+                    case HotkeyType.OpenScreenshotsFolder:
+                        OpenScreenshotsFolder();
+                        break;
+                    case HotkeyType.OpenHistory:
+                        OpenHistory();
+                        break;
+                    case HotkeyType.OpenImageHistory:
+                        OpenImageHistory();
+                        break;
+                    case HotkeyType.ToggleActionsToolbar:
+                        ToggleActionsToolbar();
+                        break;
+                    case HotkeyType.ToggleTrayMenu:
+                        ToggleTrayMenu();
+                        break;
+                    case HotkeyType.ExitShareX:
+                        ApplicationLifecycle.ForceClose();
+                        break;
+                }
+
+                return Task.CompletedTask;
+            }
+            catch (Exception ex)
+            {
+                return Task.FromException(ex);
+            }
+        }
+
+        private static async Task ExecuteJobCoreAsync(TaskSettings safeTaskSettings, HotkeyType job, string filePath)
+        {
             switch (job)
             {
-                // Upload
-                case HotkeyType.FileUpload:
-                    if (!string.IsNullOrEmpty(filePath))
-                    {
-                        UploadManager.UploadFile(filePath, safeTaskSettings);
-                    }
-                    else
-                    {
-                        UploadManager.UploadFile(safeTaskSettings);
-                    }
-                    break;
-                case HotkeyType.FolderUpload:
-                    UploadManager.UploadFolder(safeTaskSettings);
-                    break;
-                case HotkeyType.ClipboardUpload:
-                    UploadManager.ClipboardUpload(safeTaskSettings);
-                    break;
-                case HotkeyType.ClipboardUploadWithContentViewer:
-                    UploadManager.ClipboardUploadWithContentViewer(safeTaskSettings);
-                    break;
                 case HotkeyType.UploadText:
                     await UploadManager.ShowTextUploadDialog(safeTaskSettings);
                     break;
                 case HotkeyType.UploadURL:
                     await UploadManager.UploadURL(safeTaskSettings);
                     break;
-                case HotkeyType.DragDropUpload:
-                    OpenDropWindow(safeTaskSettings);
-                    break;
                 case HotkeyType.ShortenURL:
                     await UploadManager.ShowShortenURLDialog(safeTaskSettings);
-                    break;
-                case HotkeyType.StopUploads:
-                    TaskManager.StopAllTasks();
-                    break;
-                // Screen capture
-                case HotkeyType.PrintScreen:
-                    new CaptureFullscreen().Capture(safeTaskSettings);
-                    break;
-                case HotkeyType.ActiveWindow:
-                    new CaptureActiveWindow().Capture(safeTaskSettings);
-                    break;
-                case HotkeyType.ActiveMonitor:
-                    new CaptureActiveMonitor().Capture(safeTaskSettings);
-                    break;
-                case HotkeyType.RectangleRegion:
-                    new CaptureRegion().Capture(safeTaskSettings);
-                    break;
-                case HotkeyType.RectangleTransparent:
-                    new CaptureRegionTransparent().Capture(safeTaskSettings);
-                    break;
-                case HotkeyType.CustomRegion:
-                    new CaptureCustomRegion().Capture(safeTaskSettings);
-                    break;
-                case HotkeyType.CustomWindow:
-                    new CaptureCustomWindow().Capture(safeTaskSettings);
-                    break;
-                case HotkeyType.LastRegion:
-                    new CaptureLastRegion().Capture(safeTaskSettings);
                     break;
                 case HotkeyType.ScrollingCapture:
                     await OpenScrollingCapture(safeTaskSettings);
                     break;
-                case HotkeyType.AutoCapture:
-                    OpenAutoCapture(safeTaskSettings);
-                    break;
-                case HotkeyType.StartAutoCapture:
-                    StartAutoCapture(safeTaskSettings);
-                    break;
-                case HotkeyType.StopAutoCapture:
-                    StopAutoCapture();
-                    break;
-                // Screen record
-                case HotkeyType.ScreenRecorder:
-                    StartScreenRecording(ScreenRecordOutput.FFmpeg, ScreenRecordStartMethod.Region, safeTaskSettings);
-                    break;
-                case HotkeyType.ScreenRecorderActiveWindow:
-                    StartScreenRecording(ScreenRecordOutput.FFmpeg, ScreenRecordStartMethod.ActiveWindow, safeTaskSettings);
-                    break;
-                case HotkeyType.ScreenRecorderCustomRegion:
-                    StartScreenRecording(ScreenRecordOutput.FFmpeg, ScreenRecordStartMethod.CustomRegion, safeTaskSettings);
-                    break;
-                case HotkeyType.StartScreenRecorder:
-                    StartScreenRecording(ScreenRecordOutput.FFmpeg, ScreenRecordStartMethod.LastRegion, safeTaskSettings);
-                    break;
-                case HotkeyType.ScreenRecorderGIF:
-                    StartScreenRecording(ScreenRecordOutput.GIF, ScreenRecordStartMethod.Region, safeTaskSettings);
-                    break;
-                case HotkeyType.ScreenRecorderGIFActiveWindow:
-                    StartScreenRecording(ScreenRecordOutput.GIF, ScreenRecordStartMethod.ActiveWindow, safeTaskSettings);
-                    break;
-                case HotkeyType.ScreenRecorderGIFCustomRegion:
-                    StartScreenRecording(ScreenRecordOutput.GIF, ScreenRecordStartMethod.CustomRegion, safeTaskSettings);
-                    break;
-                case HotkeyType.StartScreenRecorderGIF:
-                    StartScreenRecording(ScreenRecordOutput.GIF, ScreenRecordStartMethod.LastRegion, safeTaskSettings);
-                    break;
-                case HotkeyType.StopScreenRecording:
-                    StopScreenRecording();
-                    break;
-                case HotkeyType.PauseScreenRecording:
-                    PauseScreenRecording();
-                    break;
-                case HotkeyType.AbortScreenRecording:
-                    AbortScreenRecording();
-                    break;
-                // Tools
-                case HotkeyType.ColorPicker:
-                    ShowColorPickerDialog(safeTaskSettings);
-                    break;
-                case HotkeyType.ScreenColorPicker:
-                    OpenScreenColorPicker(safeTaskSettings);
-                    break;
-                case HotkeyType.Ruler:
-                    OpenRuler(safeTaskSettings);
-                    break;
-                case HotkeyType.ClassicRuler:
-                    OpenClassicRuler(safeTaskSettings);
-                    break;
-                case HotkeyType.MouseHighlighter:
-                    MouseHighlighterManager.Toggle(safeTaskSettings.ToolsSettingsReference.MouseHighlighterOptions);
-                    break;
-                case HotkeyType.PinToScreen:
-                    if (!string.IsNullOrEmpty(filePath))
-                    {
-                        PinToScreen(filePath, safeTaskSettings);
-                    }
-                    else
-                    {
-                        PinToScreen(safeTaskSettings);
-                    }
-                    break;
                 case HotkeyType.PinToScreenFromScreen:
                     await PinToScreenFromScreen(safeTaskSettings);
-                    break;
-                case HotkeyType.PinToScreenFromClipboard:
-                    PinToScreenFromClipboard(safeTaskSettings);
-                    break;
-                case HotkeyType.PinToScreenFromFile:
-                    if (!string.IsNullOrEmpty(filePath))
-                    {
-                        PinToScreen(filePath, safeTaskSettings);
-                    }
-                    else
-                    {
-                        PinToScreenFromFile(safeTaskSettings);
-                    }
-                    break;
-                case HotkeyType.PinToScreenCloseAll:
-                    PinToScreenCloseAll(safeTaskSettings);
-                    break;
-                case HotkeyType.ImageEditor:
-                    if (!string.IsNullOrEmpty(filePath))
-                    {
-                        AnnotateImageFromFile(filePath, safeTaskSettings);
-                    }
-                    else
-                    {
-                        OpenImageEditor(safeTaskSettings);
-                    }
-                    break;
-                case HotkeyType.PhotoEditor:
-                    OpenPhotoEditor(filePath, safeTaskSettings);
-                    break;
-                case HotkeyType.PixelEditor:
-                    OpenPixelEditor(filePath, safeTaskSettings);
-                    break;
-                case HotkeyType.ImageBeautifier:
-                    if (!string.IsNullOrEmpty(filePath))
-                    {
-                        OpenImageBeautifier(filePath, safeTaskSettings);
-                    }
-                    else
-                    {
-                        OpenImageBeautifier(safeTaskSettings);
-                    }
-                    break;
-                case HotkeyType.ImageEffects:
-                    if (!string.IsNullOrEmpty(filePath))
-                    {
-                        OpenImageEffects(filePath, safeTaskSettings);
-                    }
-                    else
-                    {
-                        OpenImageEffects(safeTaskSettings);
-                    }
-                    break;
-                case HotkeyType.ImageViewer:
-                    if (!string.IsNullOrEmpty(filePath))
-                    {
-                        OpenImageViewer(filePath);
-                    }
-                    else
-                    {
-                        OpenImageViewer();
-                    }
-                    break;
-                case HotkeyType.BackgroundRemover:
-                    OpenBackgroundRemover(safeTaskSettings);
-                    break;
-                case HotkeyType.ImageComparer:
-                    OpenImageComparer();
-                    break;
-                case HotkeyType.IconConverter:
-                    OpenIconConverter();
-                    break;
-                case HotkeyType.ImageCombiner:
-                    OpenImageCombiner(null, safeTaskSettings);
-                    break;
-                case HotkeyType.ImageSplitter:
-                    OpenImageSplitter();
-                    break;
-                case HotkeyType.ImageResizer:
-                    OpenImageResizer();
-                    break;
-                case HotkeyType.ImageConverter:
-                    OpenImageConverter();
-                    break;
-                case HotkeyType.ImageWatermark:
-                    OpenImageWatermark();
-                    break;
-                case HotkeyType.ImageThumbnailer:
-                    OpenImageThumbnailer();
-                    break;
-                case HotkeyType.VideoConverter:
-                    if (!string.IsNullOrEmpty(filePath))
-                    {
-                        OpenVideoConverter(filePath, safeTaskSettings);
-                    }
-                    else
-                    {
-                        OpenVideoConverter(safeTaskSettings);
-                    }
-                    break;
-                case HotkeyType.VideoTrimmer:
-                    OpenVideoTrimmer(safeTaskSettings, filePath);
-                    break;
-                case HotkeyType.AnimatedGifTrimmer:
-                    OpenAnimatedGifTrimmer(filePath, safeTaskSettings);
-                    break;
-                case HotkeyType.VideoThumbnailer:
-                    OpenVideoThumbnailer(safeTaskSettings);
-                    break;
-                case HotkeyType.AnalyzeImage:
-                    AnalyzeImage(safeTaskSettings);
                     break;
                 case HotkeyType.OCR:
                     if (!string.IsNullOrEmpty(filePath))
@@ -340,87 +466,6 @@ namespace ShareX
                     {
                         await OCRImage(safeTaskSettings);
                     }
-                    break;
-                case HotkeyType.QRCode:
-                    if (!string.IsNullOrEmpty(filePath))
-                    {
-                        OpenQRCodeScanFromImageFile(filePath);
-                    }
-                    else
-                    {
-                        OpenQRCode();
-                    }
-                    break;
-                case HotkeyType.QRCodeDecodeFromScreen:
-                    OpenQRCodeScanScreen();
-                    break;
-                case HotkeyType.QRCodeScanRegion:
-                    OpenQRCodeScanRegion();
-                    break;
-                case HotkeyType.HashCheck:
-                    OpenHashCheck(filePath, safeTaskSettings);
-                    break;
-                case HotkeyType.Metadata:
-                    OpenMetadataWindow(filePath);
-                    break;
-                case HotkeyType.StripMetadata:
-                    if (!string.IsNullOrEmpty(filePath))
-                    {
-                        StripMetadata(filePath, safeTaskSettings);
-                    }
-                    else
-                    {
-                        StripMetadata(safeTaskSettings);
-                    }
-                    break;
-                case HotkeyType.IndexFolder:
-                    UploadManager.IndexFolder();
-                    break;
-                case HotkeyType.ClipboardViewer:
-                    OpenClipboardViewer();
-                    break;
-                case HotkeyType.BorderlessWindow:
-                    OpenBorderlessWindow(safeTaskSettings);
-                    break;
-                case HotkeyType.ActiveWindowBorderless:
-                    MakeActiveWindowBorderless(safeTaskSettings);
-                    break;
-                case HotkeyType.ActiveWindowTopMost:
-                    MakeActiveWindowTopMost(safeTaskSettings);
-                    break;
-                case HotkeyType.InspectWindow:
-                    OpenInspectWindow();
-                    break;
-                case HotkeyType.NetworkMonitor:
-                    OpenNetworkMonitor();
-                    break;
-                case HotkeyType.MonitorTest:
-                    OpenMonitorTest();
-                    break;
-                // Other
-                case HotkeyType.DisableHotkeys:
-                    ToggleHotkeys(safeTaskSettings);
-                    break;
-                case HotkeyType.OpenMainWindow:
-                    MainWindowIntegration.Activate();
-                    break;
-                case HotkeyType.OpenScreenshotsFolder:
-                    OpenScreenshotsFolder();
-                    break;
-                case HotkeyType.OpenHistory:
-                    OpenHistory();
-                    break;
-                case HotkeyType.OpenImageHistory:
-                    OpenImageHistory();
-                    break;
-                case HotkeyType.ToggleActionsToolbar:
-                    ToggleActionsToolbar();
-                    break;
-                case HotkeyType.ToggleTrayMenu:
-                    ToggleTrayMenu();
-                    break;
-                case HotkeyType.ExitShareX:
-                    ApplicationLifecycle.ForceClose();
                     break;
             }
         }
