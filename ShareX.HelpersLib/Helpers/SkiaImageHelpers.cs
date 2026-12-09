@@ -362,7 +362,6 @@ public static partial class SkiaImageHelpers
         return dib;
     }
 
-    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     internal static unsafe IntPtr TryCreateOpaqueDibHGlobal(SKBitmap bitmap, bool knownOpaque, out int byteCount, int maxWorkersCap = 8)
     {
         byteCount = 0;
@@ -411,7 +410,6 @@ public static partial class SkiaImageHelpers
         }
     }
 
-    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     private static unsafe void WriteOpaqueDibPixels(byte* direct, int rowBytes, int width, int height, bool bgra,
         byte* output, int headerSize, int stride, int pixelSize, int maxWorkersCap = 8)
     {
