@@ -3355,7 +3355,8 @@ public static unsafe partial class DxgiDesktopCapturer
                 }
             }
 
-            // Create ring[1] uncontended + kick off Group 1 DMA before Map(0); defer cold ring[2] creation
+            // Create ring[1] uncontended + kick off Group 1 DMA before Map(0) so CreateTexture2D(ring[1]) runs
+            // in the shadow of cold DMA #0 (~0.5-0.8 ms) and keeps the GPU 2-deep; defer cold ring[2] creation
             // to the caller thread immediately after Map(0) wakes all workers so it runs hidden behind Group 0 encode.
             long tS1 = Stopwatch.GetTimestamp();
             if (numGroups > 1)
@@ -3416,8 +3417,12 @@ public static unsafe partial class DxgiDesktopCapturer
                     Volatile.Write(ref slotRemaining[s], groupB1[g] - groupB0[g]);
                     if (g == 0)
                     {
-                        // Join the 4 early linear DIB pre-fault workers (started at BeginCore) before publishing
-                        // Group 0 so encoders never race with zero-page writes and hit zero DIB page faults.
+                        // Join only Stage A (Group 0's bottom-up pages, ~0.06 ms) so encoders start immediately;
+                        // Stage B (remaining pages) finishes linearly overlapped with Group 0's 15-core encode.
+                        sink.WaitForColdDibGroup0PreFault();
+                    }
+                    else if (g == 1)
+                    {
                         sink.WaitForColdDibPreFault();
                     }
                     Volatile.Write(ref mappedGroupCount, g + 1);
@@ -3488,6 +3493,10 @@ public static unsafe partial class DxgiDesktopCapturer
                                 slotCopyFirst[nextS] = groupCopyFirst[nextG];
                                 slotCopyCount[nextS] = nextCopyRows;
                                 Volatile.Write(ref slotRemaining[nextS], groupB1[nextG] - groupB0[nextG]);
+                                if (nextG == 1)
+                                {
+                                    sink.WaitForColdDibPreFault();
+                                }
                                 alreadyMapped[nextS] = true;
                                 Volatile.Write(ref mappedGroupCount, nextG + 1);
                                 Interlocked.MemoryBarrier();
@@ -5324,6 +5333,7 @@ internal interface IDirectRingPngSink : IDisposable
     bool TryBegin(int width, int height, out int bandCount, out int groupSizeBands, out int slotHeight);
     bool TryBeginWithLayout(int width, int height, Rectangle[] sortedLocalMonitors, out int[] bandRowStarts, out int[] groupBandStarts, out int slotHeight);
     void PrewarmWorkerState(ref object? workerState, int workerIndex, int workerCount, Rectangle[] sortedLocalMonitors, ref int mappedGroupCount);
+    void WaitForColdDibGroup0PreFault();
     void WaitForColdDibPreFault();
     void EncodeBandFromRingSlot(int bandIndex, IntPtr slotPtr, int slotRowPitch, int slotCopyFirstY, int slotCopyRowCount,
         Rectangle[] sortedLocalMonitors, ref object? workerState);

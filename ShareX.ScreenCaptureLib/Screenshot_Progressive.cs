@@ -166,6 +166,8 @@ namespace ShareX.ScreenCaptureLib
                 }
             }
 
+            public void WaitForColdDibGroup0PreFault() => session.WaitForColdDibGroup0PreFault();
+
             public void WaitForColdDibPreFault() => session.WaitForColdDibPreFault();
 
             public void EncodeBandFromRingSlot(int bandIndex, IntPtr slotPtr, int slotRowPitch, int slotCopyFirstY, int slotCopyRowCount,

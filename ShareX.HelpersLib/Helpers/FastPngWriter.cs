@@ -703,6 +703,8 @@ public static unsafe class FastPngWriter
         private int _dibTotalBytes;
         private int _dibCacheEpoch;
         private readonly object _dibFaultGate = new();
+        private int _dibGroup0BandEnd;
+        private int _dibGroup0FaultPending;
         private int _dibFaultPending;
 
         private byte* _cursorPixels;
@@ -737,107 +739,9 @@ public static unsafe class FastPngWriter
         private long _streamTotalBytes;
         private double _streamWriteMs;
         private double _streamCloseMs;
-
-        // Pre-started parallel PNG clipboard HGLOBAL assembly kicked off at MarkCompleted() so it overlaps
-        // StreamWriterLoop's final CloseHandle and WorkerTask handoff on save+clipboard captures.
-        private readonly object _clipGate = new();
-        private int _clipPngActive;
-        private bool _clipPngStarted;
-        private IntPtr _preAssembledPngHandle;
-        private int _preAssembledPngBytes;
-        private double _preAssembledClipMs;
-
-        private void StartPreAssembleClipboardPng()
-        {
-            if (!_allocDibHGlobal || !OperatingSystem.IsWindows()) return;
-            long totalSize = ComputeTotalPngFileSize(_results, _bandCount);
-            if (totalSize <= 0 || totalSize > int.MaxValue) return;
-            int exactBytes = (int)totalSize;
-            lock (_clipGate)
-            {
-                if (_clipPngStarted) return;
-                _clipPngStarted = true;
-                Volatile.Write(ref _clipPngActive, 1);
-            }
-            if (!ThreadPool.UnsafeQueueUserWorkItem(static state =>
-            {
-                DirectRingSession self = state.Session;
-                int bytes = state.Bytes;
-                long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-                IntPtr handle = IntPtr.Zero;
-                bool unlocked = false;
-                try
-                {
-                    handle = WindowsClipboard.AllocLockedHGlobal(bytes, out byte* dst);
-                    AssemblePngIntoBuffer(dst, bytes, self._results, self._bandCount, self._width, self._height, alphaChannel: false);
-                    WindowsClipboard.UnlockHGlobal(handle);
-                    unlocked = true;
-                    lock (self._clipGate)
-                    {
-                        self._preAssembledPngHandle = handle;
-                        self._preAssembledPngBytes = bytes;
-                        self._preAssembledClipMs = System.Diagnostics.Stopwatch.GetElapsedTime(t0, System.Diagnostics.Stopwatch.GetTimestamp()).TotalMilliseconds;
-                        handle = IntPtr.Zero;
-                    }
-                }
-                catch
-                {
-                    if (handle != IntPtr.Zero)
-                    {
-                        if (!unlocked) WindowsClipboard.UnlockHGlobal(handle);
-                        WindowsClipboard.FreeHGlobal(handle);
-                    }
-                }
-                finally
-                {
-                    lock (self._clipGate)
-                    {
-                        Volatile.Write(ref self._clipPngActive, 0);
-                        Monitor.PulseAll(self._clipGate);
-                    }
-                }
-            }, (Session: this, Bytes: exactBytes), preferLocal: false))
-            {
-                lock (_clipGate)
-                {
-                    _clipPngStarted = false;
-                    Volatile.Write(ref _clipPngActive, 0);
-                    Monitor.PulseAll(_clipGate);
-                }
-            }
-        }
-
-        private bool TryTakePreAssembledPng(bool wantHandle, out IntPtr handle, out int bytes, out double clipMs)
-        {
-            handle = IntPtr.Zero;
-            bytes = 0;
-            clipMs = 0.0;
-            if (!_clipPngStarted && Volatile.Read(ref _clipPngActive) == 0) return false;
-            lock (_clipGate)
-            {
-                while (Volatile.Read(ref _clipPngActive) != 0)
-                {
-                    Monitor.Wait(_clipGate);
-                }
-                if (_preAssembledPngHandle != IntPtr.Zero)
-                {
-                    if (wantHandle)
-                    {
-                        handle = _preAssembledPngHandle;
-                        bytes = _preAssembledPngBytes;
-                        clipMs = _preAssembledClipMs;
-                    }
-                    else
-                    {
-                        WindowsClipboard.FreeHGlobal(_preAssembledPngHandle);
-                    }
-                    _preAssembledPngHandle = IntPtr.Zero;
-                    _preAssembledPngBytes = 0;
-                    return wantHandle;
-                }
-            }
-            return false;
-        }
+        // Exact-sized CF_PNG HGLOBAL built directly inside StreamWriterLoop on save+clipboard captures,
+        // eliminating a second 4+ MB PNG assembly pass and its 8-thread contention on E-cores.
+        private IntPtr _streamClipPngHandle;
 
         public void ConfigureStreamingFilePath(string filePath)
         {
@@ -878,14 +782,31 @@ public static unsafe class FastPngWriter
             byte* ioBuf = null;
             int ioCap = 0;
             int ioPos = 0;
+            IntPtr clipPngH = IntPtr.Zero;
+            byte* clipPngBase = null;
+            bool clipPngLocked = false;
+            int clipPngCap = 0;
+            int clipPngPos = 0;
+            int clipFlushedPos = 0;
             long diskOffset = 0;
             long tsStart = System.Diagnostics.Stopwatch.GetTimestamp();
             ThreadPriority origPriority = Thread.CurrentThread.Priority;
             bool bumpedPriority = false;
+            const int IoStageTarget = 524288;
 
             void FlushIoStage()
             {
-                if (ioPos > 0)
+                if (clipPngH != IntPtr.Zero)
+                {
+                    int pending = clipPngPos - clipFlushedPos;
+                    if (pending > 0)
+                    {
+                        RandomAccess.Write(fileHandle, new ReadOnlySpan<byte>(clipPngBase + clipFlushedPos, pending), diskOffset);
+                        diskOffset += pending;
+                        clipFlushedPos = clipPngPos;
+                    }
+                }
+                else if (ioPos > 0)
                 {
                     RandomAccess.Write(fileHandle, new ReadOnlySpan<byte>(ioBuf, ioPos), diskOffset);
                     diskOffset += ioPos;
@@ -896,6 +817,56 @@ public static unsafe class FastPngWriter
             void WriteToDiskStage(ReadOnlySpan<byte> span)
             {
                 if (span.IsEmpty) return;
+                if (clipPngH != IntPtr.Zero)
+                {
+                    if (span.Length > clipPngCap - clipPngPos)
+                    {
+                        FlushIoStage();
+                        long needed = (long)clipPngPos + span.Length;
+                        long newCapLong = Math.Max(needed + IoStageTarget, (long)clipPngCap * 2L);
+                        bool grew = false;
+                        if (newCapLong <= int.MaxValue)
+                        {
+                            if (clipPngLocked)
+                            {
+                                WindowsClipboard.UnlockHGlobal(clipPngH);
+                                clipPngLocked = false;
+                                clipPngBase = null;
+                            }
+                            if (WindowsClipboard.TryReAllocLockedHGlobal(ref clipPngH, (int)newCapLong, out clipPngBase))
+                            {
+                                clipPngLocked = true;
+                                clipPngCap = (int)newCapLong;
+                                grew = true;
+                            }
+                        }
+                        if (!grew)
+                        {
+                            if (clipPngLocked)
+                            {
+                                WindowsClipboard.UnlockHGlobal(clipPngH);
+                                clipPngLocked = false;
+                            }
+                            WindowsClipboard.FreeHGlobal(clipPngH);
+                            clipPngH = IntPtr.Zero;
+                            clipPngBase = null;
+                            clipPngCap = 0;
+                            ioBuf = buffers.Rent(IoStageTarget, out ioCap);
+                        }
+                    }
+
+                    if (clipPngH != IntPtr.Zero)
+                    {
+                        span.CopyTo(new Span<byte>(clipPngBase + clipPngPos, span.Length));
+                        clipPngPos += span.Length;
+                        if (clipPngPos - clipFlushedPos >= IoStageTarget)
+                        {
+                            FlushIoStage();
+                        }
+                        return;
+                    }
+                }
+
                 if (span.Length > ioCap - ioPos)
                 {
                     FlushIoStage();
@@ -925,8 +896,20 @@ public static unsafe class FastPngWriter
                 fileHandle = OpenDirectFileHandle(filePath, 0L);
                 fileCreated = true;
 
-                const int IoStageTarget = 524288;
-                ioBuf = buffers.Rent(IoStageTarget, out ioCap);
+                if (_allocDibHGlobal && OperatingSystem.IsWindows())
+                {
+                    int initCap = (int)Math.Clamp((long)width * height / 2L, 1024L * 1024L, 8L * 1024L * 1024L);
+                    clipPngH = WindowsClipboard.TryAllocLockedHGlobal(initCap, out clipPngBase);
+                    if (clipPngH != IntPtr.Zero)
+                    {
+                        clipPngLocked = true;
+                        clipPngCap = initCap;
+                    }
+                }
+                if (clipPngH == IntPtr.Zero)
+                {
+                    ioBuf = buffers.Rent(IoStageTarget, out ioCap);
+                }
 
                 WriteToDiskStage(Signature);
                 Span<byte> ihdrChunk = stackalloc byte[25];
@@ -1019,6 +1002,23 @@ public static unsafe class FastPngWriter
                 ReadOnlySpan<byte> iendChunk = [0x00, 0x00, 0x00, 0x00, (byte)'I', (byte)'E', (byte)'N', (byte)'D', 0xAE, 0x42, 0x60, 0x82];
                 WriteToDiskStage(iendChunk);
                 FlushIoStage();
+
+                // Shrink the unified CF_PNG HGLOBAL in-place (~10 us) to exact PNG byte size before waiting for MarkCompleted().
+                if (clipPngH != IntPtr.Zero)
+                {
+                    if (clipPngLocked)
+                    {
+                        WindowsClipboard.UnlockHGlobal(clipPngH);
+                        clipPngLocked = false;
+                        clipPngBase = null;
+                    }
+                    if (clipPngPos <= 0 || clipPngPos != diskOffset || !WindowsClipboard.TryShrinkUnlockedHGlobal(ref clipPngH, clipPngPos))
+                    {
+                        WindowsClipboard.FreeHGlobal(clipPngH);
+                        clipPngH = IntPtr.Zero;
+                    }
+                }
+
                 long tsBeforeClose = System.Diagnostics.Stopwatch.GetTimestamp();
 
                 // Wait for MarkCompleted() (post-FrozenLayoutMatchesLocked) or Cancel() before finalizing.
@@ -1045,6 +1045,11 @@ public static unsafe class FastPngWriter
                 _streamTotalBytes = diskOffset;
                 _streamWriteMs = System.Diagnostics.Stopwatch.GetElapsedTime(tsStart, tsBeforeClose).TotalMilliseconds;
                 _streamCloseMs = System.Diagnostics.Stopwatch.GetElapsedTime(tsBeforeClose, tsAfterClose).TotalMilliseconds;
+                if (clipPngH != IntPtr.Zero)
+                {
+                    _streamClipPngHandle = clipPngH;
+                    clipPngH = IntPtr.Zero;
+                }
                 _streamFileCompleted = true;
             }
             catch (Exception ex)
@@ -1057,6 +1062,12 @@ public static unsafe class FastPngWriter
                 if (bumpedPriority)
                 {
                     try { Thread.CurrentThread.Priority = origPriority; } catch { }
+                }
+                if (clipPngH != IntPtr.Zero)
+                {
+                    if (clipPngLocked) WindowsClipboard.UnlockHGlobal(clipPngH);
+                    WindowsClipboard.FreeHGlobal(clipPngH);
+                    clipPngH = IntPtr.Zero;
                 }
                 if (ioBuf != null)
                 {
@@ -1111,6 +1122,18 @@ public static unsafe class FastPngWriter
             }
         }
 
+        public void WaitForColdDibGroup0PreFault()
+        {
+            if (Volatile.Read(ref _dibGroup0FaultPending) <= 0) return;
+            lock (_dibFaultGate)
+            {
+                while (Volatile.Read(ref _dibGroup0FaultPending) > 0)
+                {
+                    Monitor.Wait(_dibFaultGate);
+                }
+            }
+        }
+
         public void WaitForColdDibPreFault()
         {
             if (Volatile.Read(ref _dibFaultPending) <= 0) return;
@@ -1151,7 +1174,7 @@ public static unsafe class FastPngWriter
             int sHeight = Math.Min(height, maxGroupRows + 1); // +1 overlap row so band 0 of each group reads prevRow locally
             if (sHeight <= 0 || sHeight > 16384) return false;
 
-            if (!BeginCore(width, height, bc, bandRowStarts: null, gSize, sHeight)) return false;
+            if (!BeginCore(width, height, bc, bandRowStarts: null, gSize, Math.Min(bc, gSize), sHeight)) return false;
 
             bandCount = bc;
             groupSizeBands = gSize;
@@ -1274,7 +1297,7 @@ public static unsafe class FastPngWriter
                 if (sz > maxGSize) maxGSize = sz;
             }
 
-            if (!BeginCore(width, height, bc, bStarts, maxGSize, sHeight)) return false;
+            if (!BeginCore(width, height, bc, bStarts, maxGSize, gStarts[1], sHeight)) return false;
 
             bandRowStarts = bStarts;
             groupBandStarts = gStarts;
@@ -1282,7 +1305,7 @@ public static unsafe class FastPngWriter
             return true;
         }
 
-        private bool BeginCore(int width, int height, int bc, int[] bandRowStarts, int gSize, int sHeight)
+        private bool BeginCore(int width, int height, int bc, int[] bandRowStarts, int gSize, int g0BandEnd, int sHeight)
         {
             IntPtr dibH = IntPtr.Zero;
             byte* dibPixels = null;
@@ -1326,11 +1349,28 @@ public static unsafe class FastPngWriter
             _dibPadBytes = dibStride > 0 ? (dibStride - width * 3) : 0;
             _dibTotalBytes = dibTotal;
             _dibCacheEpoch = dibEpoch;
+            _dibGroup0BandEnd = g0BandEnd;
             _begun = true;
 
-            // On a fresh cold GMEM_ZEROINIT DIB (not a pre-faulted warm cached handle), immediately launch 4 workers
-            // to fault all 4 KB pages linearly in 4 contiguous PFN runs overlapped with ring[0]/[1] CreateTexture2D
-            // + DMA #0/#1 + Map(0), eliminating scattered 16-thread band faults and GlobalFree PTE-hole penalties.
+            // Queue StreamWriterLoop BEFORE launching DIB pre-fault workers or capture helpers so it claims an idle
+            // ThreadPool thread immediately, elevates to AboveNormal priority, and overlaps NTFS CreateFileW with
+            // ring[0] creation and DIB page-faulting instead of starving behind 15 busy E-core encode workers.
+            if (!string.IsNullOrEmpty(_streamFilePath))
+            {
+                _bandReady = new int[bc];
+                Volatile.Write(ref _streamStop, 0);
+                Volatile.Write(ref _streamThreadActive, 1);
+                if (!ThreadPool.UnsafeQueueUserWorkItem(static s => ((DirectRingSession)s).StreamWriterLoop(), this, preferLocal: false))
+                {
+                    Volatile.Write(ref _streamThreadActive, 0);
+                    _bandReady = null;
+                }
+            }
+
+            // On a fresh cold GMEM_ZEROINIT DIB (not a pre-faulted warm cached handle), launch 4 linear workers in
+            // two contiguous stages: Stage A faults Group 0's bottom-up pages [g0StartPage..pageCount) (~0.06 ms) so
+            // Group 0 can start encoding immediately after Map(0), then Stage B faults [0..g0StartPage) linearly
+            // overlapped with Group 0's 15-core encode — preserving linear PFN contiguity for fast GlobalFree.
             if (_dibNeedsPreFault && dibPixels != null && dibTotal > 40)
             {
                 int pixelBytes = dibTotal - 40;
@@ -1344,42 +1384,82 @@ public static unsafe class FastPngWriter
                 }
                 else
                 {
+                    int g0EndRow = bandRowStarts != null
+                        ? bandRowStarts[Math.Clamp(g0BandEnd, 1, bc)]
+                        : (int)((long)height * Math.Clamp(g0BandEnd, 1, bc) / bc);
+                    long g0MinByte = (long)(height - g0EndRow) * dibStride;
+                    int g0StartPage = Math.Clamp((int)(g0MinByte >> 12), 0, pageCount);
+                    int g0Pages = pageCount - g0StartPage;
+
                     int workers = Math.Clamp(GetEffectiveProcessorCount() >> 2, 2, 4);
+                    Volatile.Write(ref _dibGroup0FaultPending, workers);
                     Volatile.Write(ref _dibFaultPending, workers);
                     for (int w = 0; w < workers; w++)
                     {
-                        int p0 = (int)((long)pageCount * w / workers);
-                        int p1 = (int)((long)pageCount * (w + 1) / workers);
+                        int a0 = g0StartPage + (int)((long)g0Pages * w / workers);
+                        int a1 = g0StartPage + (int)((long)g0Pages * (w + 1) / workers);
+                        int b0 = (int)((long)g0StartPage * w / workers);
+                        int b1 = (int)((long)g0StartPage * (w + 1) / workers);
                         if (!ThreadPool.UnsafeQueueUserWorkItem(static st =>
                         {
+                            bool g0Signaled = false;
                             try
                             {
                                 byte* p = st.Session._liveDibPixelsBase;
-                                for (int pg = st.P0; pg < st.P1; pg++)
+                                for (int pg = st.A0; pg < st.A1; pg++)
                                 {
-                                    if (((pg - st.P0) & 31) == 0 && Volatile.Read(ref st.Session._cancelled) != 0) break;
+                                    if (((pg - st.A0) & 31) == 0 && Volatile.Read(ref st.Session._cancelled) != 0) break;
+                                    p[(long)pg << 12] = 0;
+                                }
+                                g0Signaled = true;
+                                if (Interlocked.Decrement(ref st.Session._dibGroup0FaultPending) == 0)
+                                {
+                                    lock (st.Session._dibFaultGate) Monitor.PulseAll(st.Session._dibFaultGate);
+                                }
+                                for (int pg = st.B0; pg < st.B1; pg++)
+                                {
+                                    if (((pg - st.B0) & 31) == 0 && Volatile.Read(ref st.Session._cancelled) != 0) break;
                                     p[(long)pg << 12] = 0;
                                 }
                             }
                             finally
                             {
+                                if (!g0Signaled && Interlocked.Decrement(ref st.Session._dibGroup0FaultPending) == 0)
+                                {
+                                    lock (st.Session._dibFaultGate) Monitor.PulseAll(st.Session._dibFaultGate);
+                                }
                                 if (Interlocked.Decrement(ref st.Session._dibFaultPending) == 0)
                                 {
                                     lock (st.Session._dibFaultGate) Monitor.PulseAll(st.Session._dibFaultGate);
                                 }
                             }
-                        }, (Session: this, P0: p0, P1: p1), preferLocal: false))
+                        }, (Session: this, A0: a0, A1: a1, B0: b0, B1: b1), preferLocal: false))
                         {
+                            bool g0Signaled = false;
                             try
                             {
-                                for (int pg = p0; pg < p1; pg++)
+                                for (int pg = a0; pg < a1; pg++)
                                 {
-                                    if (((pg - p0) & 31) == 0 && Volatile.Read(ref _cancelled) != 0) break;
+                                    if (((pg - a0) & 31) == 0 && Volatile.Read(ref _cancelled) != 0) break;
+                                    dibPixels[(long)pg << 12] = 0;
+                                }
+                                g0Signaled = true;
+                                if (Interlocked.Decrement(ref _dibGroup0FaultPending) == 0)
+                                {
+                                    lock (_dibFaultGate) Monitor.PulseAll(_dibFaultGate);
+                                }
+                                for (int pg = b0; pg < b1; pg++)
+                                {
+                                    if (((pg - b0) & 31) == 0 && Volatile.Read(ref _cancelled) != 0) break;
                                     dibPixels[(long)pg << 12] = 0;
                                 }
                             }
                             finally
                             {
+                                if (!g0Signaled && Interlocked.Decrement(ref _dibGroup0FaultPending) == 0)
+                                {
+                                    lock (_dibFaultGate) Monitor.PulseAll(_dibFaultGate);
+                                }
                                 if (Interlocked.Decrement(ref _dibFaultPending) == 0)
                                 {
                                     lock (_dibFaultGate) Monitor.PulseAll(_dibFaultGate);
@@ -1387,18 +1467,6 @@ public static unsafe class FastPngWriter
                             }
                         }
                     }
-                }
-            }
-
-            if (!string.IsNullOrEmpty(_streamFilePath))
-            {
-                _bandReady = new int[bc];
-                Volatile.Write(ref _streamStop, 0);
-                Volatile.Write(ref _streamThreadActive, 1);
-                if (!ThreadPool.UnsafeQueueUserWorkItem(static s => ((DirectRingSession)s).StreamWriterLoop(), this, preferLocal: false))
-                {
-                    Volatile.Write(ref _streamThreadActive, 0);
-                    _bandReady = null;
                 }
             }
 
@@ -1456,10 +1524,13 @@ public static unsafe class FastPngWriter
             _completed = false;
             WaitForColdDibPreFault();
             SignalAndWaitStreamThread(1);
+            IntPtr leftoverPng = Interlocked.Exchange(ref _streamClipPngHandle, IntPtr.Zero);
+            if (leftoverPng != IntPtr.Zero) WindowsClipboard.FreeHGlobal(leftoverPng);
         }
 
         public void MarkCompleted()
         {
+            WaitForColdDibPreFault();
             if (_begun && Volatile.Read(ref _cancelled) == 0 && Volatile.Read(ref _failure) == null)
             {
                 _completed = true;
@@ -1470,10 +1541,6 @@ public static unsafe class FastPngWriter
                         if (_streamStop == 0) Volatile.Write(ref _streamStop, 2);
                         Monitor.PulseAll(_streamGate);
                     }
-                }
-                if (_allocDibHGlobal)
-                {
-                    StartPreAssembleClipboardPng();
                 }
             }
             else
@@ -1504,7 +1571,7 @@ public static unsafe class FastPngWriter
             NativeMemory.Clear(ptr, (nuint)count);
         }
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
         private static void StreamCopySpanToRow(byte* stagingRow, int spanX, int spanW, byte* dstRgb, byte* dstDib)
         {
             uint* srcSpan = (uint*)stagingRow + spanX;
@@ -1659,6 +1726,7 @@ public static unsafe class FastPngWriter
             }
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         private void PrepareRowFromSlot(int y, byte* slotBase, int slotRowPitch, int slotCopyFirstY,
             PixelRect[] sortedMonitors, byte* dstRgb, byte* dstDib, out int coveredEndPx)
         {
@@ -1753,7 +1821,14 @@ public static unsafe class FastPngWriter
             int slotCopyFirstY, int slotCopyRowCount, PixelRect[] sortedMonitors, ref object workerState)
         {
             if (!_begun || Volatile.Read(ref _cancelled) != 0) return;
-            if (Volatile.Read(ref _dibFaultPending) > 0) WaitForColdDibPreFault();
+            if (bandIndex < _dibGroup0BandEnd)
+            {
+                if (Volatile.Read(ref _dibGroup0FaultPending) > 0) WaitForColdDibGroup0PreFault();
+            }
+            else if (Volatile.Read(ref _dibFaultPending) > 0)
+            {
+                WaitForColdDibPreFault();
+            }
 
             WorkerState ws = workerState as WorkerState;
             if (ws == null)
@@ -1952,17 +2027,31 @@ public static unsafe class FastPngWriter
             {
                 if (string.Equals(_streamFilePath, filePath, StringComparison.OrdinalIgnoreCase))
                 {
-                    IntPtr streamedPngHandle = IntPtr.Zero;
-                    double streamedClipMs = 0.0;
-                    if (allocClipboardHGlobal && Volatile.Read(ref _streamFailure) == null)
+                    SignalAndWaitStreamThread(2);
+                    IntPtr streamedPngHandle = Interlocked.Exchange(ref _streamClipPngHandle, IntPtr.Zero);
+
+                    Exception streamEx = Volatile.Read(ref _streamFailure);
+                    if (streamEx != null)
                     {
-                        long tClipWait0 = System.Diagnostics.Stopwatch.GetTimestamp();
-                        if (TryTakePreAssembledPng(wantHandle: true, out streamedPngHandle, out _, out _))
+                        if (streamedPngHandle != IntPtr.Zero) WindowsClipboard.FreeHGlobal(streamedPngHandle);
+                        ExceptionDispatchInfo.Throw(streamEx);
+                    }
+
+                    if (_streamFileCompleted)
+                    {
+                        double streamedClipMs = 0.0;
+                        if (!allocClipboardHGlobal)
                         {
-                            streamedClipMs = System.Diagnostics.Stopwatch.GetElapsedTime(tClipWait0, System.Diagnostics.Stopwatch.GetTimestamp()).TotalMilliseconds;
+                            if (streamedPngHandle != IntPtr.Zero)
+                            {
+                                WindowsClipboard.FreeHGlobal(streamedPngHandle);
+                                streamedPngHandle = IntPtr.Zero;
+                            }
                         }
-                        else
+                        else if (streamedPngHandle == IntPtr.Zero)
                         {
+                            // Fallback only if StreamWriterLoop's HGLOBAL alloc/grow/shrink failed.
+                            long tClipWait0 = System.Diagnostics.Stopwatch.GetTimestamp();
                             long totalStreamSize = ComputeTotalPngFileSize(results, bc);
                             if (totalStreamSize <= int.MaxValue)
                             {
@@ -1990,23 +2079,7 @@ public static unsafe class FastPngWriter
                                 streamedClipMs = System.Diagnostics.Stopwatch.GetElapsedTime(tClipWait0, System.Diagnostics.Stopwatch.GetTimestamp()).TotalMilliseconds;
                             }
                         }
-                    }
-                    else
-                    {
-                        TryTakePreAssembledPng(wantHandle: false, out _, out _, out _);
-                    }
 
-                    SignalAndWaitStreamThread(2);
-
-                    Exception streamEx = Volatile.Read(ref _streamFailure);
-                    if (streamEx != null)
-                    {
-                        if (streamedPngHandle != IntPtr.Zero) WindowsClipboard.FreeHGlobal(streamedPngHandle);
-                        ExceptionDispatchInfo.Throw(streamEx);
-                    }
-
-                    if (_streamFileCompleted)
-                    {
                         if (_liveDibLocked && _liveDibHandle != IntPtr.Zero)
                         {
                             WindowsClipboard.UnlockHGlobal(_liveDibHandle);
@@ -2086,11 +2159,8 @@ public static unsafe class FastPngWriter
                 fileHandle = OpenDirectFileHandle(filePath, 0L);
                 fileCreated = true;
 
-                // All bands are already immutable: reuse pre-started clipboard PNG HGLOBAL or overlap assembly with disk stream.
-                if (allocClipboardHGlobal && TryTakePreAssembledPng(wantHandle: true, out finalizedPngHandle, out _, out clipMs))
-                {
-                }
-                else if (allocClipboardHGlobal && totalFileSize <= int.MaxValue)
+                // All bands are already immutable: overlap clipboard PNG HGLOBAL assembly with disk stream.
+                if (allocClipboardHGlobal && totalFileSize <= int.MaxValue)
                 {
                     int exactBytes = (int)totalFileSize;
                     clipDone = new ManualResetEventSlim(false);
@@ -2283,22 +2353,6 @@ public static unsafe class FastPngWriter
             dibByteCount = 0;
             if (!IsCompleted || _liveDibHandle == IntPtr.Zero) return false;
 
-            if (TryTakePreAssembledPng(wantHandle: true, out IntPtr preHandle, out int preBytes, out _))
-            {
-                if (_liveDibLocked)
-                {
-                    WindowsClipboard.UnlockHGlobal(_liveDibHandle);
-                    _liveDibLocked = false;
-                }
-                pngHGlobal = preHandle;
-                pngByteCount = preBytes;
-                dibHGlobal = _liveDibHandle;
-                dibByteCount = _dibTotalBytes;
-                _liveDibHandle = IntPtr.Zero;
-                _liveDibPixelsBase = null;
-                return true;
-            }
-
             long totalFileSize = ComputeTotalPngFileSize(_results, _bandCount);
             if (totalFileSize <= 0 || totalFileSize > int.MaxValue) return false;
 
@@ -2343,7 +2397,8 @@ public static unsafe class FastPngWriter
             Interlocked.Exchange(ref _cancelled, 1);
             WaitForColdDibPreFault();
             SignalAndWaitStreamThread(1);
-            TryTakePreAssembledPng(wantHandle: false, out _, out _, out _);
+            IntPtr leftoverPng = Interlocked.Exchange(ref _streamClipPngHandle, IntPtr.Zero);
+            if (leftoverPng != IntPtr.Zero) WindowsClipboard.FreeHGlobal(leftoverPng);
             ClearCursorOverlay();
             if (_liveDibLocked && _liveDibHandle != IntPtr.Zero)
             {
@@ -2640,7 +2695,7 @@ public static unsafe class FastPngWriter
                 }
             }
             PixelRect[] mons = [new PixelRect(4, 0, rw - 4, rh)];
-            for (int pass = 0; pass < 16; pass++)
+            for (int pass = 0; pass < 2; pass++)
             {
                 using DirectRingSession ringWarm = new(FastPngFilter.Adaptive, 2, allocDibHGlobal: pass == 0);
                 if (ringWarm.TryBeginWithLayout(rw, rh, mons, out int[] rBands, out _, out _))
@@ -4739,6 +4794,7 @@ public static unsafe class FastPngWriter
 
     // Writes the filtered row directly to target while simultaneously updating (adlerA, adlerB) over
     // [filterByte, target[0..stride-1]] in the same SIMD pass, eliminating separate post-filter Adler reloads.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static int FilterRowWithAdler(byte* current, byte* previous, int stride, int bpp, FastPngFilter filter,
         byte* target, long upFastLimit, bool predictNonUp, ref uint adlerA, ref uint adlerB, out bool allZeroPayload)
     {
@@ -4855,6 +4911,7 @@ public static unsafe class FastPngWriter
     }
 
     // Single-pass Up filter + residual score + AVX2/AVX-VNNI Adler-32 over target[0..stride-1].
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static long ApplyUpScoreAndAdler(byte* current, byte* previous, int stride, byte* target, ref uint a, ref uint b)
     {
         const uint modulus = 65521;
@@ -4934,6 +4991,7 @@ public static unsafe class FastPngWriter
     }
 
     // Single-pass PNG filter write + AVX2/AVX-VNNI Adler-32 over target[0..stride-1] for any filter ID 0..4.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void ApplyWithAdler(int filter, byte* current, byte* previous, int stride, int bpp, byte* target, ref uint adlerA, ref uint adlerB)
     {
         const uint modulus = 65521;
@@ -5238,6 +5296,7 @@ public static unsafe class FastPngWriter
 
     // Store-free 5-filter fused AVX2 scorer used on dense scanlines when the previous row strongly rejected Up.
     // Checks s2 <= upFastLimit first to stay 100% bit-exact with FilterRow's Up-first fast path.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static int ChooseBestAll5FilterFusedAvx2(byte* current, byte* previous, int stride, int bpp, long upFastLimit, out long upSum)
     {
         Vector256<byte> zero = Vector256<byte>.Zero;
@@ -5319,6 +5378,7 @@ public static unsafe class FastPngWriter
 
     // Scores None (0), Sub (1), Average (3), and Paeth (4) in a single fused AVX2 pass over (x, a, b, c) with zero stores
     // and exact libpng tie-breaking (lowest filter ID wins ties).
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static int ChooseBestOtherFilterFusedAvx2(byte* current, byte* previous, int stride, int bpp, long upSum)
     {
         Vector256<byte> zero = Vector256<byte>.Zero;

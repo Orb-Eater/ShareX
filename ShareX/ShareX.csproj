@@ -94,11 +94,5 @@
       worker, 1 with two).
     -->
     <RuntimeHostConfigurationOption Include="System.Threading.ThreadPool.ThreadsToKeepAlive" Value="2" />
-    <!--
-      Start tiered call counting immediately instead of deferring stubs past startup warmup and the first captures,
-      so hot R2R PNG/DEFLATE/DirectRing methods retire CallCountingStubs before idle without disabling QuickJIT
-      for cold Avalonia UI/overlay/editor paths.
-    -->
-    <RuntimeHostConfigurationOption Include="System.Runtime.TieredCompilation.CallCountingDelayMs" Value="0" />
   </ItemGroup>
 </Project>

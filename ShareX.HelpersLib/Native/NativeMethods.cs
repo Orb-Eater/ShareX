@@ -505,6 +505,9 @@ namespace ShareX.HelpersLib
         public static extern IntPtr GlobalAlloc(uint uFlags, UIntPtr dwBytes);
 
         [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr GlobalReAlloc(IntPtr hMem, UIntPtr dwBytes, uint uFlags);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
         public static extern UIntPtr GlobalSize(IntPtr hMem);
 
         [DllImport("kernel32.dll", SetLastError = true)]

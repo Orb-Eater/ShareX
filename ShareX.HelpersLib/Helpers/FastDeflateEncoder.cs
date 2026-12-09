@@ -370,7 +370,7 @@ internal static unsafe class FastDeflateEncoder
 
     // Isolated AVX2 leaf helpers keep the main encoder methods free of AVX2 types so crossgen2
     // precompiles them into portable ReadyToRun native code with near-zero cold first-capture JIT.
-    [MethodImpl(MethodImplOptions.NoInlining)]
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
     private static int ScanByteRunAvx2(byte* p, byte b0, int maxL, int startOffset)
     {
         int rlen = startOffset;
