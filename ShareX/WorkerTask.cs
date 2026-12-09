@@ -1880,16 +1880,12 @@ namespace ShareX
                 bool copiedNow = false;
                 try
                 {
-                    IntPtr takeDib = dibH;
-                    IntPtr takePng = pngH;
-                    dibH = IntPtr.Zero;
-                    pngH = IntPtr.Zero;
                     // Pass the DIB cache epoch captured on the allocating UI thread directly so PreparedClipboardImage
                     // skips two redundant dibCacheLock acquisitions and preserves idle-trim invalidation on failure.
                     using ClipboardHelpers.PreparedClipboardImage prepared =
                         ClipboardHelpers.CreateFromDirectDibAndPngHGlobalsWithEpoch(
                             directRing.Width, directRing.Height, Info.FileName,
-                            takeDib, dibBytes, takePng, pngBytes, directRing.DibCacheEpoch);
+                            ref dibH, dibBytes, ref pngH, pngBytes, directRing.DibCacheEpoch);
                     if (ClipboardHelpers.CommitPreparedImageCore(intent, prepared, deferPrewarm: true))
                     {
                         lastClipboardCopied = true;
