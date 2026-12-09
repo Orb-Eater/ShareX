@@ -880,6 +880,8 @@ public static unsafe class FastPngWriter
             int ioPos = 0;
             long diskOffset = 0;
             long tsStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            ThreadPriority origPriority = Thread.CurrentThread.Priority;
+            bool bumpedPriority = false;
 
             void FlushIoStage()
             {
@@ -910,6 +912,16 @@ public static unsafe class FastPngWriter
 
             try
             {
+                if (origPriority < ThreadPriority.AboveNormal)
+                {
+                    try
+                    {
+                        Thread.CurrentThread.Priority = ThreadPriority.AboveNormal;
+                        bumpedPriority = true;
+                    }
+                    catch { }
+                }
+
                 fileHandle = OpenDirectFileHandle(filePath, 0L);
                 fileCreated = true;
 
@@ -1042,6 +1054,10 @@ public static unsafe class FastPngWriter
             }
             finally
             {
+                if (bumpedPriority)
+                {
+                    try { Thread.CurrentThread.Priority = origPriority; } catch { }
+                }
                 if (ioBuf != null)
                 {
                     buffers.Return(ioBuf, ioCap);
@@ -2589,8 +2605,9 @@ public static unsafe class FastPngWriter
             if (hDib != IntPtr.Zero) WindowsClipboard.FreeHGlobal(hDib);
 
             // Warm DirectRingSession R2R/metadata path inertly in memory (no disk touch) with >= 384 KB
-            // (512x256 -> bc=2) so TryBegin succeeds and warms EncodeBandFromRingSlot, FilterRowWithAdler,
-            // CompressSingleBlockDirect, CompactArena, and both 0/16-mod-32 StreamCopySpanToRow paths.
+            // (512x256 -> bc=2). Run enough band calls (>= 32) across mixed gradient + flat rows so CoreCLR
+            // TieredCompilation retires CallCountingStubs on hot per-band/per-row PNG/DEFLATE kernels during
+            // background startup warmup rather than contending on shared counters across 16-32 cores on cold capture.
             const int rw = 512, rh = 256;
             using SkiaSharp.SKBitmap ringBmp = new(new SkiaSharp.SKImageInfo(rw, rh, SkiaSharp.SKColorType.Bgra8888, SkiaSharp.SKAlphaType.Premul));
             byte* rPtr = (byte*)ringBmp.GetPixels();
@@ -2598,33 +2615,54 @@ public static unsafe class FastPngWriter
             for (int y = 0; y < rh; y++)
             {
                 byte* row = rPtr + (long)y * rRowBytes;
+                if (y >= 160 && y < 224)
+                {
+                    NativeMemory.Clear(row, (nuint)rRowBytes);
+                    continue;
+                }
                 for (int x = 0; x < rw; x++)
                 {
                     int o = x * 4;
-                    row[o] = (byte)((x * 3 + y * 7) & 0xFF);
-                    row[o + 1] = (byte)((x * 5 + y * 11) & 0xFF);
-                    row[o + 2] = (byte)((x * 13 + y * 3) & 0xFF);
-                    row[o + 3] = 255;
+                    if ((x & 63) < 24)
+                    {
+                        row[o] = 42;
+                        row[o + 1] = 84;
+                        row[o + 2] = 126;
+                        row[o + 3] = 255;
+                    }
+                    else
+                    {
+                        row[o] = (byte)((x * 3 + y * 7) & 0xFF);
+                        row[o + 1] = (byte)((x * 5 + y * 11) & 0xFF);
+                        row[o + 2] = (byte)((x * 13 + y * 3) & 0xFF);
+                        row[o + 3] = 255;
+                    }
                 }
             }
             PixelRect[] mons = [new PixelRect(4, 0, rw - 4, rh)];
-            using DirectRingSession ringWarm = new(FastPngFilter.Adaptive, 2, allocDibHGlobal: false);
-            if (ringWarm.TryBeginWithLayout(rw, rh, mons, out int[] rBands, out _, out _))
+            for (int pass = 0; pass < 16; pass++)
             {
-                int rbc = rBands.Length - 1;
-                object ws = null;
-                try
+                using DirectRingSession ringWarm = new(FastPngFilter.Adaptive, 2, allocDibHGlobal: pass == 0);
+                if (ringWarm.TryBeginWithLayout(rw, rh, mons, out int[] rBands, out _, out _))
                 {
-                    for (int b = 0; b < rbc; b++)
+                    int rbc = rBands.Length - 1;
+                    object ws = null;
+                    try
                     {
-                        ringWarm.EncodeBandFromRingSlot(b, (IntPtr)rPtr, rRowBytes, 0, rh, mons, ref ws);
+                        for (int b = 0; b < rbc; b++)
+                        {
+                            ringWarm.EncodeBandFromRingSlot(b, (IntPtr)rPtr, rRowBytes, 0, rh, mons, ref ws);
+                        }
+                    }
+                    finally
+                    {
+                        if (ws != null) ringWarm.ReturnWorkerState(ws);
+                    }
+                    if (pass == 0)
+                    {
+                        ringWarm.MarkCompleted();
                     }
                 }
-                finally
-                {
-                    if (ws != null) ringWarm.ReturnWorkerState(ws);
-                }
-                ringWarm.MarkCompleted();
             }
             GC.KeepAlive(ringBmp);
         }
