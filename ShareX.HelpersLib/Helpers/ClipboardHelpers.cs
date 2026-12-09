@@ -322,19 +322,19 @@ namespace ShareX.HelpersLib
         }
 
         internal static PreparedClipboardImage CreateFromDirectDibAndPngHGlobalsWithEpoch(
-            int width, int height, string fileName, IntPtr dibHandle, int dibBytes, IntPtr pngHandle, int pngBytes, int cacheEpoch)
+            int width, int height, string fileName, ref IntPtr dibHandle, int dibBytes, ref IntPtr pngHandle, int pngBytes, int cacheEpoch)
         {
-            PreparedClipboardImage image = new(cacheEpoch)
-            {
-                DibHandle = dibHandle,
-                DibByteLength = dibBytes,
-                PngHandle = pngHandle,
-                PngByteLength = pngBytes,
-                ReusableForDefaultSave = true,
-                Size = $"{width}x{height}"
-            };
+            PreparedClipboardImage image = new(cacheEpoch);
+            image.DibHandle = dibHandle;
+            image.DibByteLength = dibBytes;
+            dibHandle = IntPtr.Zero;
+            image.PngHandle = pngHandle;
+            image.PngByteLength = pngBytes;
+            pngHandle = IntPtr.Zero;
+            image.ReusableForDefaultSave = true;
             try
             {
+                image.Size = $"{width}x{height}";
                 string html = CreateImageHtml(fileName);
                 if (html != null)
                 {
@@ -354,9 +354,11 @@ namespace ShareX.HelpersLib
         }
 
         internal static PreparedClipboardImage CreateFromDirectDibAndPngHGlobals(
-            int width, int height, string fileName, IntPtr dibHandle, int dibBytes, IntPtr pngHandle, int pngBytes) =>
-            CreateFromDirectDibAndPngHGlobalsWithEpoch(width, height, fileName, dibHandle, dibBytes, pngHandle, pngBytes,
-                WindowsClipboard.ResolveCapturedEpochForHandle(dibHandle));
+            int width, int height, string fileName, IntPtr dibHandle, int dibBytes, IntPtr pngHandle, int pngBytes)
+        {
+            int epoch = WindowsClipboard.ResolveCapturedEpochForHandle(dibHandle);
+            return CreateFromDirectDibAndPngHGlobalsWithEpoch(width, height, fileName, ref dibHandle, dibBytes, ref pngHandle, pngBytes, epoch);
+        }
 
         public static void PrewarmDibForSize(int width, int height)
         {

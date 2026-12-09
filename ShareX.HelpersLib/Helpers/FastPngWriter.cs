@@ -2209,42 +2209,53 @@ public static unsafe class FastPngWriter
                 if (allocClipboardHGlobal && totalFileSize <= int.MaxValue)
                 {
                     int exactBytes = (int)totalFileSize;
-                    clipDone = new ManualResetEventSlim(false);
+                    ManualResetEventSlim clipEvent = new(false);
                     int w = _width, h = _height;
-                    bool queuedClip = ThreadPool.UnsafeQueueUserWorkItem(_ =>
+                    bool queuedClip = false;
+                    try
                     {
-                        long tClip0 = System.Diagnostics.Stopwatch.GetTimestamp();
-                        IntPtr handle = IntPtr.Zero;
-                        bool unlocked = false;
-                        try
+                        queuedClip = ThreadPool.UnsafeQueueUserWorkItem(_ =>
                         {
-                            handle = WindowsClipboard.AllocLockedHGlobal(exactBytes, out byte* dst);
-                            AssemblePngIntoBuffer(dst, exactBytes, results, bc, w, h, alphaChannel: false);
-                            WindowsClipboard.UnlockHGlobal(handle);
-                            unlocked = true;
-                            finalizedPngHandle = handle;
-                            handle = IntPtr.Zero;
-                        }
-                        catch
-                        {
-                            if (handle != IntPtr.Zero)
+                            long tClip0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                            IntPtr handle = IntPtr.Zero;
+                            bool unlocked = false;
+                            try
                             {
-                                if (!unlocked) WindowsClipboard.UnlockHGlobal(handle);
-                                WindowsClipboard.FreeHGlobal(handle);
+                                handle = WindowsClipboard.AllocLockedHGlobal(exactBytes, out byte* dst);
+                                AssemblePngIntoBuffer(dst, exactBytes, results, bc, w, h, alphaChannel: false);
+                                WindowsClipboard.UnlockHGlobal(handle);
+                                unlocked = true;
+                                finalizedPngHandle = handle;
+                                handle = IntPtr.Zero;
                             }
-                            finalizedPngHandle = IntPtr.Zero;
-                        }
-                        finally
-                        {
-                            clipMs = System.Diagnostics.Stopwatch.GetElapsedTime(tClip0, System.Diagnostics.Stopwatch.GetTimestamp()).TotalMilliseconds;
-                            clipDone.Set();
-                        }
-                    }, (object)null, preferLocal: false);
-
-                    if (!queuedClip)
+                            catch
+                            {
+                                if (handle != IntPtr.Zero)
+                                {
+                                    if (!unlocked) WindowsClipboard.UnlockHGlobal(handle);
+                                    WindowsClipboard.FreeHGlobal(handle);
+                                }
+                                finalizedPngHandle = IntPtr.Zero;
+                            }
+                            finally
+                            {
+                                clipMs = System.Diagnostics.Stopwatch.GetElapsedTime(tClip0, System.Diagnostics.Stopwatch.GetTimestamp()).TotalMilliseconds;
+                                clipEvent.Set();
+                            }
+                        }, (object)null, preferLocal: false);
+                    }
+                    catch
                     {
-                        clipDone.Dispose();
-                        clipDone = null;
+                        queuedClip = false;
+                    }
+
+                    if (queuedClip)
+                    {
+                        clipDone = clipEvent;
+                    }
+                    else
+                    {
+                        clipEvent.Dispose();
                     }
                 }
 
