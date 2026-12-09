@@ -137,6 +137,7 @@ public partial class RegionCaptureWindow : Window
     private bool _hostToolbarInDefaultRectangleState;
     private DxgiAngleSurfaceSource? _deferredParkGpuSource;
     private DxgiGpuDesktopSnapshot? _deferredParkGpuSnapshot;
+    private Task? _inFlightAsyncParkCleanup;
     private List<DxgiPreviewResource>? _deferredParkReplacements;
     private SKBitmap? _deferredParkScreenshot;
     private int _deferredParkNeedsWorkspaceReset;
@@ -306,7 +307,15 @@ public partial class RegionCaptureWindow : Window
         {
             if (uiThreadAvailable && !waitForTeardown)
             {
-                gpuSource.DisposeAsyncAndReleaseSnapshot(gpuSnapshot);
+                Task cleanupTask = gpuSource.DisposeAsyncAndReleaseSnapshot(gpuSnapshot);
+                if (!cleanupTask.IsCompleted)
+                {
+                    Task? prior = Interlocked.Exchange(ref _inFlightAsyncParkCleanup, null);
+                    Task combined = (prior != null && !prior.IsCompleted)
+                        ? Task.WhenAll(prior, cleanupTask)
+                        : cleanupTask;
+                    Interlocked.Exchange(ref _inFlightAsyncParkCleanup, combined);
+                }
             }
             else
             {
@@ -317,6 +326,12 @@ public partial class RegionCaptureWindow : Window
         else
         {
             gpuSnapshot?.Dispose();
+        }
+
+        if (waitForTeardown)
+        {
+            Task? inFlight = Interlocked.Exchange(ref _inFlightAsyncParkCleanup, null);
+            DxgiAngleSurfaceSource.WaitForAsyncParkCleanup(inFlight, uiThreadAvailable);
         }
     }
 

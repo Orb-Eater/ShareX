@@ -1368,27 +1368,41 @@ namespace ShareX.ScreenCaptureLib
                 {
                     CandidateMetrics rawCand = fadeShortlist[i];
 
-                    bool fadeMatched = TryEvaluateFadeEdgeShift(prev, curr, xLeft, xRight, yTop, yBottom, rawCand.Dy,
-                        MaxFadeEdgeHeight, out CandidateMetrics fadeMetrics, out int usedFadeEdge);
-                    bool fullValid = fadeMatched && IsFullFadeValid(fadeMetrics);
-
-                    if (!fullValid && rawCand.OverlapHeight >= MinTallFadeVerifyOverlap)
+                    // Try the shortlisted shift first; if it fails (e.g. a weak raw frame let a +/-1 neighbor win
+                    // shortlist dedup), also probe +/-1 px before discarding this valley.
+                    for (int delta = 0; delta < 3; delta++)
                     {
-                        if (TryEvaluateFadeEdgeShift(prev, curr, xLeft, xRight, yTop, yBottom, rawCand.Dy,
-                            MaxTallFadeEdgeHeight, out CandidateMetrics tallFadeMetrics, out int tallFadeEdge)
-                            && IsFullFadeValid(tallFadeMetrics))
+                        int probeDy = delta == 0 ? rawCand.Dy : (delta == 1 ? rawCand.Dy - 1 : rawCand.Dy + 1);
+                        if (probeDy < 1 || probeDy > maxDy) continue;
+                        int probeOverlap = (yBottom - yTop) - probeDy;
+                        if (probeOverlap < MinFadeVerifyOverlap) continue;
+
+                        bool fadeMatched = TryEvaluateFadeEdgeShift(prev, curr, xLeft, xRight, yTop, yBottom, probeDy,
+                            MaxFadeEdgeHeight, out CandidateMetrics fadeMetrics, out int usedFadeEdge);
+                        bool fullValid = fadeMatched && IsFullFadeValid(fadeMetrics);
+
+                        if (!fullValid && probeOverlap >= MinTallFadeVerifyOverlap)
                         {
-                            fadeMetrics = tallFadeMetrics;
-                            usedFadeEdge = tallFadeEdge;
-                            fullValid = true;
+                            if (TryEvaluateFadeEdgeShift(prev, curr, xLeft, xRight, yTop, yBottom, probeDy,
+                                MaxTallFadeEdgeHeight, out CandidateMetrics tallFadeMetrics, out int tallFadeEdge)
+                                && IsFullFadeValid(tallFadeMetrics))
+                            {
+                                fadeMetrics = tallFadeMetrics;
+                                usedFadeEdge = tallFadeEdge;
+                                fullValid = true;
+                            }
                         }
-                    }
 
-                    if (fullValid && (!hasFadeValid || IsBetterValidCandidate(fadeMetrics, bestFade, fallbackDy)))
-                    {
-                        bestFade = fadeMetrics;
-                        bestFadeEdge = usedFadeEdge;
-                        hasFadeValid = true;
+                        if (fullValid)
+                        {
+                            if (!hasFadeValid || IsBetterValidCandidate(fadeMetrics, bestFade, fallbackDy))
+                            {
+                                bestFade = fadeMetrics;
+                                bestFadeEdge = usedFadeEdge;
+                                hasFadeValid = true;
+                            }
+                            if (delta == 0) break;
+                        }
                     }
                 }
 
@@ -1401,20 +1415,14 @@ namespace ShareX.ScreenCaptureLib
                 // If neither normal matching nor linear fade verification succeeded, check whether a localized non-scrolling
                 // or state-changing band (e.g. a sticky header/card, focus-ring/dimming transition, or tall non-linear edge
                 // overlay) left a dominant, near-exact contiguous interior core that genuinely shifted by dy.
-                // Collect all passing candidates first, collapse +/- 4 px neighbors to their highest-scoring peak, and then
-                // check every remaining distinct shift for near-ties so evaluation order can never clear ambiguity.
+                // Collect all passing candidates first, collapse +/- 4 px neighbors to their highest-scoring peak, select
+                // transitively from the top 0.008 band, and reject if any distinct peak is within 0.008 of the winner.
                 var corePeaks = new List<(CandidateMetrics Metrics, int StartOffset, int EndOffset, double Score)>(fadeShortlistCount);
 
-                for (int i = 0; i < fadeShortlistCount; i++)
+                void RecordCleanCorePeak(CandidateMetrics coreMetrics, int coreStartOffset, int coreEndOffset)
                 {
-                    CandidateMetrics rawCand = fadeShortlist[i];
-                    if (!TryEvaluateCleanCoreShift(prev, curr, xLeft, xRight, yTop, yBottom, rawCand,
-                        out CandidateMetrics coreMetrics, out int coreStartOffset, out int coreEndOffset))
-                    {
-                        continue;
-                    }
-
                     double score = ComputeCandidateScore(coreMetrics);
+                    // First-match +/-4 px cluster merge: keeps the highest-scoring peak per local valley.
                     int mergedIdx = -1;
                     for (int p = 0; p < corePeaks.Count; p++)
                     {
@@ -1441,50 +1449,70 @@ namespace ShareX.ScreenCaptureLib
                     }
                 }
 
+                for (int i = 0; i < fadeShortlistCount; i++)
+                {
+                    CandidateMetrics rawCand = fadeShortlist[i];
+                    if (TryEvaluateCleanCoreShift(prev, curr, xLeft, xRight, yTop, yBottom, rawCand,
+                        out CandidateMetrics coreMetrics, out int coreStartOffset, out int coreEndOffset))
+                    {
+                        RecordCleanCorePeak(coreMetrics, coreStartOffset, coreEndOffset);
+                        continue;
+                    }
+
+                    // If rawCand.Dy failed (e.g. a +/-1 neighbor beat it on weak raw full-overlap score in shortlist dedup),
+                    // probe +/-1 px before discarding this valley.
+                    for (int d = -1; d <= 1; d += 2)
+                    {
+                        int probeDy = rawCand.Dy + d;
+                        if (probeDy < 1 || probeDy > maxDy) continue;
+                        if ((yBottom - yTop) - probeDy < MinCleanCoreOverlap) continue;
+                        CandidateMetrics neighborRaw = EvaluateShift(prev, curr, xLeft, xRight, yTop, yBottom, probeDy);
+                        if (TryEvaluateCleanCoreShift(prev, curr, xLeft, xRight, yTop, yBottom, neighborRaw,
+                            out CandidateMetrics nbCore, out int nbStart, out int nbEnd))
+                        {
+                            RecordCleanCorePeak(nbCore, nbStart, nbEnd);
+                        }
+                    }
+                }
+
                 if (corePeaks.Count > 0)
                 {
                     int maxFallbackTolerance = fallbackDy > 0 ? Math.Max(16, fallbackDy / 3) : 0;
 
+                    // Transitive winner selection: anchor on the global max score, then pick within the [maxScore - 0.008]
+                    // contender band (preferring a genuinely close fallbackDy when one exists, otherwise highest score).
+                    double maxCoreScore = double.NegativeInfinity;
                     int bestIdx = 0;
-                    for (int p = 1; p < corePeaks.Count; p++)
+                    for (int p = 0; p < corePeaks.Count; p++)
                     {
-                        var cur = corePeaks[p];
-                        var best = corePeaks[bestIdx];
-                        bool better;
-                        if (Math.Abs(cur.Score - best.Score) <= 0.008)
+                        if (corePeaks[p].Score > maxCoreScore)
                         {
-                            if (fallbackDy > 0)
-                            {
-                                int curDist = Math.Abs(cur.Metrics.Dy - fallbackDy);
-                                int bestDist = Math.Abs(best.Metrics.Dy - fallbackDy);
-                                bool curClose = curDist <= maxFallbackTolerance;
-                                bool bestClose = bestDist <= maxFallbackTolerance;
-                                if (curClose && (!bestClose || curDist + 4 < bestDist))
-                                {
-                                    better = true;
-                                }
-                                else if (bestClose && (!curClose || bestDist + 4 < curDist))
-                                {
-                                    better = false;
-                                }
-                                else
-                                {
-                                    better = cur.Score > best.Score;
-                                }
-                            }
-                            else
-                            {
-                                better = cur.Score > best.Score;
-                            }
+                            maxCoreScore = corePeaks[p].Score;
+                            bestIdx = p;
                         }
-                        else
+                    }
+
+                    if (fallbackDy > 0)
+                    {
+                        int closestBandIdx = -1;
+                        int closestBandDist = int.MaxValue;
+                        double closestBandScore = double.NegativeInfinity;
+                        for (int p = 0; p < corePeaks.Count; p++)
                         {
-                            better = cur.Score > best.Score;
+                            if (corePeaks[p].Score < maxCoreScore - 0.008) continue;
+                            int dist = Math.Abs(corePeaks[p].Metrics.Dy - fallbackDy);
+                            if (dist > maxFallbackTolerance) continue;
+                            if (dist < closestBandDist || (dist == closestBandDist && corePeaks[p].Score > closestBandScore))
+                            {
+                                closestBandIdx = p;
+                                closestBandDist = dist;
+                                closestBandScore = corePeaks[p].Score;
+                            }
                         }
 
-                        if (better)
+                        if (closestBandIdx >= 0)
                         {
-                            bestIdx = p;
+                            bestIdx = closestBandIdx;
                         }
                     }
 
@@ -1495,7 +1523,7 @@ namespace ShareX.ScreenCaptureLib
                         if (p == bestIdx) continue;
                         var other = corePeaks[p];
                         if (Math.Abs(other.Metrics.Dy - winner.Metrics.Dy) <= 4) continue;
-                        if (Math.Abs(other.Score - winner.Score) <= 0.008)
+                        if (other.Score >= winner.Score - 0.008)
                         {
                             bool resolvedByFallback = false;
                             if (fallbackDy > 0)
@@ -1911,8 +1939,8 @@ namespace ShareX.ScreenCaptureLib
         private static void InsertFadeShortlist(
             CandidateMetrics[] items, double[] scores, ref int count, CandidateMetrics candidate, double score)
         {
-            // Deduplicate +/- 2 px neighbors from Stage-2 refinement so 1-2 valleys cannot fill all 8 slots
-            // and crowd out either the true shift or a competing periodic shift.
+            // First-match +/- 2 px cluster merge for Stage-2 refinement so 1-2 valleys cannot fill all 8 slots
+            // and crowd out either the true shift or a competing periodic shift; fade/core loops probe +/- 1 on miss.
             for (int i = 0; i < count; i++)
             {
                 if (Math.Abs(items[i].Dy - candidate.Dy) <= 2)
