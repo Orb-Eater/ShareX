@@ -338,7 +338,7 @@ namespace ShareX
         {
             if (taskSettings == null) taskSettings = TaskSettings.GetDefaultTaskSettings();
 
-            if (metadata != null && metadata.Image != null && taskSettings != null)
+            if (metadata != null && metadata.HasImagePayload && taskSettings != null)
             {
                 if (!skipQuickTaskMenu && taskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.ShowQuickTaskMenu))
                 {
@@ -361,6 +361,7 @@ namespace ShareX
                         }
                         else
                         {
+                            metadata.DisposeDirectRingPng();
                             metadata.DisposeProgressivePng();
                             metadata.NotifyFileSaved(null, false);
                         }
@@ -370,6 +371,7 @@ namespace ShareX
                     {
                         if (!taskSelected)
                         {
+                            metadata.DisposeDirectRingPng();
                             metadata.DisposeProgressivePng();
                             metadata.NotifyFileSaved(null, false);
                         }
@@ -396,6 +398,7 @@ namespace ShareX
                         }
                         else
                         {
+                            metadata.DisposeDirectRingPng();
                             metadata.DisposeProgressivePng();
                             metadata.NotifyFileSaved(null, false);
                         }
@@ -408,6 +411,7 @@ namespace ShareX
             }
             else
             {
+                metadata?.DisposeDirectRingPng();
                 metadata?.DisposeProgressivePng();
                 metadata?.NotifyFileSaved(null, false);
             }
