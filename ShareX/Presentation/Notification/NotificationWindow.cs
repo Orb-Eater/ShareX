@@ -123,11 +123,49 @@ public partial class NotificationWindow : Window
             return;
         }
 
-        // Only image files get a preview: a video or other file (a screen recording) failed to decode and logged an error
-        // twice per toast.
+        // Decode saved image files off the UI thread so live toast previews for zero-SKBitmap DirectRing captures
+        // never freeze the UI dispatcher for 40-70 ms decoding a full 5124x2520 PNG.
+        int showGen = Volatile.Read(ref _closeGeneration);
         if (config.Image == null && !string.IsNullOrEmpty(config.FilePath) && FileHelpers.IsImageFile(config.FilePath))
         {
-            config.Image = SkiaImageHelpers.LoadImage(config.FilePath);
+            Interlocked.Increment(ref _pendingShows);
+            NotificationToastState.IncrementPending();
+            if (!ThreadPool.UnsafeQueueUserWorkItem(static state =>
+            {
+                var (cfg, gen) = ((NotificationWindowConfig, int))state!;
+                try
+                {
+                    if (gen != Volatile.Read(ref _closeGeneration))
+                    {
+                        cfg.Dispose();
+                        Interlocked.Decrement(ref _pendingShows);
+                        NotificationToastState.DecrementPending();
+                        return;
+                    }
+                    cfg.Image = SkiaImageHelpers.LoadImage(cfg.FilePath);
+                    if (gen != Volatile.Read(ref _closeGeneration) || (cfg.Image == null && string.IsNullOrEmpty(cfg.Text)))
+                    {
+                        cfg.Dispose();
+                        Interlocked.Decrement(ref _pendingShows);
+                        NotificationToastState.DecrementPending();
+                        return;
+                    }
+                    PostShowAlreadyCounted(cfg, gen);
+                }
+                catch (Exception ex)
+                {
+                    DebugHelper.WriteException(ex, "Toast preview image decode failed.");
+                    cfg.Dispose();
+                    Interlocked.Decrement(ref _pendingShows);
+                    NotificationToastState.DecrementPending();
+                }
+            }, (config, showGen), preferLocal: false))
+            {
+                Interlocked.Decrement(ref _pendingShows);
+                NotificationToastState.DecrementPending();
+                config.Dispose();
+            }
+            return;
         }
 
         if (config.Image == null && string.IsNullOrEmpty(config.Text))
@@ -137,29 +175,50 @@ public partial class NotificationWindow : Window
         }
 
         Interlocked.Increment(ref _pendingShows);
+        NotificationToastState.IncrementPending();
+        PostShowAlreadyCounted(config, showGen);
+    }
+
+    private static int _closeGeneration;
+
+    private static void PostShowAlreadyCounted(NotificationWindowConfig config, int showGen)
+    {
         try
         {
             Dispatcher.UIThread.Post(() =>
             {
                 try
                 {
+                    if (showGen != Volatile.Read(ref _closeGeneration))
+                    {
+                        config.Dispose();
+                        return;
+                    }
                     _instance ??= new NotificationWindow();
                     _instance.LoadConfig(config);
                     _instance.ApplyCaptureExclusion(config.ExcludeFromCapture);
+                    NotificationToastState.SetHasInstance(true);
                     if (!_instance.IsVisible) _instance.Show();
                 }
-                finally { Interlocked.Decrement(ref _pendingShows); }
+                finally
+                {
+                    Interlocked.Decrement(ref _pendingShows);
+                    NotificationToastState.DecrementPending();
+                }
             });
         }
         catch
         {
             Interlocked.Decrement(ref _pendingShows);
+            NotificationToastState.DecrementPending();
+            config.Dispose();
             throw;
         }
     }
 
     public static Task CloseActiveWindowAsync()
     {
+        Interlocked.Increment(ref _closeGeneration);
         if (Application.Current == null)
         {
             return Task.CompletedTask;
@@ -182,6 +241,7 @@ public partial class NotificationWindow : Window
     /// </summary>
     public static async Task<bool> CloseActiveWindowForCaptureAsync()
     {
+        Interlocked.Increment(ref _closeGeneration);
         if (Application.Current == null)
         {
             return false;
@@ -849,6 +909,24 @@ public partial class NotificationWindow : Window
         if (ReferenceEquals(_instance, this))
         {
             _instance = null;
+            NotificationToastState.SetHasInstance(false);
         }
     }
+}
+
+/// <summary>
+/// Tiny Avalonia-free tracker so CaptureBase skips loading NotificationWindow and allocating an async frame
+/// on the first cold PrintScreen when no toast has ever been shown or queued.
+/// </summary>
+internal static class NotificationToastState
+{
+    private static int _pending;
+    private static int _hasInstance;
+
+    public static bool HasActiveOrPending =>
+        Volatile.Read(ref _hasInstance) != 0 || Volatile.Read(ref _pending) > 0;
+
+    public static void IncrementPending() => Interlocked.Increment(ref _pending);
+    public static void DecrementPending() => Interlocked.Decrement(ref _pending);
+    public static void SetHasInstance(bool value) => Volatile.Write(ref _hasInstance, value ? 1 : 0);
 }

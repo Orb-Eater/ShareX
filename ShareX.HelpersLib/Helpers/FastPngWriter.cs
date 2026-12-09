@@ -874,6 +874,15 @@ public static unsafe class FastPngWriter
                         BinaryPrimitives.WriteUInt32BigEndian(trailerAndCrc.Slice(0, 4), band.IdatCrc ^ 0xFFFFFFFFu);
                         WriteToDiskStage(trailerAndCrc.Slice(0, 4));
                     }
+
+                    // On disk-only saves, immediately recycle large (>32 KB) per-band buffers once copied to ioBuf
+                    // so dense desktop captures never pin 9+ MB of compressed bands simultaneously.
+                    if (!_allocDibHGlobal && band.Data != null && band.DataCapacity > 0)
+                    {
+                        buffers.Return(band.Data, band.DataCapacity);
+                        results[i].Data = null;
+                        results[i].DataCapacity = 0;
+                    }
                 }
 
                 ReadOnlySpan<byte> iendChunk = [0x00, 0x00, 0x00, 0x00, (byte)'I', (byte)'E', (byte)'N', (byte)'D', 0xAE, 0x42, 0x60, 0x82];
@@ -948,8 +957,55 @@ public static unsafe class FastPngWriter
         public int Width => _width;
         public int Height => _height;
         public int BandCount => _bandCount;
+        public int DibCacheEpoch => _dibCacheEpoch;
         public bool IsCompleted => _completed && Volatile.Read(ref _state) == StateActive && Volatile.Read(ref _cancelled) == 0 && Volatile.Read(ref _failure) == null;
         public Exception Failure => Volatile.Read(ref _failure);
+
+        public void PrewarmWorkerState(ref object workerState, int workerIndex, int workerCount, PixelRect[] sortedMonitors, ref int mappedGroupCount)
+        {
+            if (!_begun || Volatile.Read(ref _cancelled) != 0) return;
+
+            WorkerState ws = workerState as WorkerState;
+            if (ws == null)
+            {
+                ws = new WorkerState(_ctxPool.Rent(_buffers));
+                workerState = ws;
+                // Touch the fresh slab's Rows/Filtered/TempOut pages (0x00 preserved) so cold demand-zero faults happen
+                // while GPU DMA #0 is in flight instead of stalling band 0 encoding.
+                ws.Ctx.PreFaultSlabIfCold(ref mappedGroupCount);
+            }
+
+            // On a cold GMEM_ZEROINIT DIB (not a warm pre-faulted cached handle), pre-fault disjoint active monitor rows
+            // with 0x00 writes (preserving _dibIsKnownZeroed) while skipping the ~10.4 MB dead corner completely.
+            byte* dibBase = _liveDibPixelsBase;
+            if (dibBase == null || !_dibIsKnownZeroed || workerCount <= 0 || sortedMonitors == null) return;
+            if (Volatile.Read(ref mappedGroupCount) > 0 || Volatile.Read(ref _cancelled) != 0) return;
+
+            int h = _height;
+            int dibStride = _dibStride;
+            int stepWorkers = Math.Max(1, workerCount);
+            for (int m = 0; m < sortedMonitors.Length; m++)
+            {
+                PixelRect r = sortedMonitors[m];
+                int startOff = r.X * 3;
+                int endOff = (r.X + r.Width) * 3;
+                int yEnd = Math.Min(h, r.Y + r.Height);
+                int touched = 0;
+                for (int y = r.Y + workerIndex; y < yEnd; y += stepWorkers)
+                {
+                    if ((++touched & 3) == 0 && (Volatile.Read(ref mappedGroupCount) > 0 || Volatile.Read(ref _cancelled) != 0))
+                    {
+                        return;
+                    }
+                    byte* row = dibBase + (long)(h - 1 - y) * dibStride;
+                    for (int off = startOff; off < endOff; off += 4096)
+                    {
+                        row[off] = 0;
+                    }
+                    if (endOff > startOff) row[endOff - 1] = 0;
+                }
+            }
+        }
 
         public bool TryBegin(int width, int height, out int bandCount, out int groupSizeBands, out int slotHeight)
         {
@@ -1699,6 +1755,8 @@ public static unsafe class FastPngWriter
                         BinaryPrimitives.WriteUInt32BigEndian(trailerAndCrc.Slice(0, 4), band.IdatCrc ^ 0xFFFFFFFFu);
                         WriteToDiskStage(trailerAndCrc.Slice(0, 4));
                     }
+
+                    // On disk-only saves, wait for clipDone safety: only recycle in StreamWriterLoop (above).
                 }
 
                 long tsBeforeClose = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -2096,6 +2154,26 @@ public static unsafe class FastPngWriter
         {
             IntPtr hDib = SkiaImageHelpers.TryCreateOpaqueDibHGlobal(bmp, knownOpaque: true, out _);
             if (hDib != IntPtr.Zero) WindowsClipboard.FreeHGlobal(hDib);
+
+            // Warm DirectRingSession R2R/metadata path inertly in memory (no disk touch).
+            using DirectRingSession ringWarm = new(FastPngFilter.Adaptive, 2, allocDibHGlobal: false);
+            if (ringWarm.TryBegin(w, h, out int rbc, out _, out _))
+            {
+                PixelRect[] mons = [new PixelRect(0, 0, w, h)];
+                object ws = null;
+                try
+                {
+                    for (int b = 0; b < rbc; b++)
+                    {
+                        ringWarm.EncodeBandFromRingSlot(b, (IntPtr)ptr, rowBytes, 0, h, mons, ref ws);
+                    }
+                }
+                finally
+                {
+                    if (ws != null) ringWarm.ReturnWorkerState(ws);
+                }
+                ringWarm.MarkCompleted();
+            }
         }
 
         GC.KeepAlive(bmp);
@@ -3511,7 +3589,22 @@ public static unsafe class FastPngWriter
         private byte* _tempOut;
         private int _tempOutCap;
         private FastDeflateEncoder.WorkerScratch _deflateScratch;
+        private int _slabPreFaulted;
         private int _disposed;
+
+        public void PreFaultSlabIfCold(ref int stopSignal)
+        {
+            if (Volatile.Read(ref _slabPreFaulted) != 0 || _slabBase == null) return;
+            byte* p = _slabBase;
+            // Write 0 at every 4 KB page boundary across the fresh AllocZeroed slab (keeps Hash2/Rows 0x00)
+            // while yielding early the moment DXGI group 0 maps.
+            for (int off = 0; off < SlabTotalBytes; off += 4096)
+            {
+                if ((off & 0x7FFF) == 0 && Volatile.Read(ref stopSignal) > 0) return;
+                p[off] = 0;
+            }
+            Volatile.Write(ref _slabPreFaulted, 1);
+        }
 
         public WorkerBandContext(NativeBufferPool pool)
         {

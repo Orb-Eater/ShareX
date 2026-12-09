@@ -104,18 +104,20 @@ namespace ShareX
 
             bool incrementedAutoInc = false;
             int savedAutoInc = 0;
+            int afterAutoInc = 0;
+            ApplicationConfig appCfg = ApplicationState.SettingsOrNull;
             try
             {
                 // Pre-resolve non-interactive target path so DirectRingSession overlaps CreateFileW + sequential
                 // band writes directly with the 3-slot DXGI staging ring, without ever clobbering an existing file on abort.
-                ApplicationConfig appCfg = ApplicationState.SettingsOrNull;
                 FileExistAction existAction = taskSettings.ImageSettings.FileExistAction;
                 if (appCfg != null && existAction != FileExistAction.Ask)
                 {
                     savedAutoInc = appCfg.NameParserAutoIncrementNumber;
                     metadata.SetImageDimensions(captureBounds.Width, captureBounds.Height);
                     string resolvedName = TaskHelpers.GetFileName(taskSettings, "png", metadata);
-                    incrementedAutoInc = appCfg.NameParserAutoIncrementNumber == savedAutoInc + 1;
+                    afterAutoInc = appCfg.NameParserAutoIncrementNumber;
+                    incrementedAutoInc = afterAutoInc != savedAutoInc;
                     string resolvedFolder = TaskHelpers.GetScreenshotsFolder(taskSettings, metadata);
                     string resolvedPath = TaskHelpers.HandleExistsFile(resolvedFolder, resolvedName, taskSettings);
                     metadata.PreResolvedFileName = resolvedName;
@@ -133,7 +135,7 @@ namespace ShareX
                 bool captured = screenshot.TryCaptureRectangleDirectRing(captureBounds, directRing, out cancelRequest);
                 if (cancelRequest)
                 {
-                    if (incrementedAutoInc && appCfg != null && appCfg.NameParserAutoIncrementNumber == savedAutoInc + 1)
+                    if (incrementedAutoInc && appCfg != null && appCfg.NameParserAutoIncrementNumber == afterAutoInc)
                     {
                         appCfg.NameParserAutoIncrementNumber = savedAutoInc;
                     }
@@ -155,6 +157,17 @@ namespace ShareX
                 metadata.PreResolvedFilePath = null;
                 metadata.HasPreResolvedFilePath = false;
                 return false;
+            }
+            catch
+            {
+                if (incrementedAutoInc && appCfg != null && appCfg.NameParserAutoIncrementNumber == afterAutoInc)
+                {
+                    appCfg.NameParserAutoIncrementNumber = savedAutoInc;
+                }
+                metadata.PreResolvedFileName = null;
+                metadata.PreResolvedFilePath = null;
+                metadata.HasPreResolvedFilePath = false;
+                throw;
             }
             finally
             {
@@ -181,6 +194,10 @@ namespace ShareX
                 return null;
             }
             AfterCaptureTasks job = taskSettings.AfterCaptureJob;
+            if (taskSettings.ImageSettings.ImageEffectOnlyRegionCapture)
+            {
+                job &= ~AfterCaptureTasks.AddImageEffects;
+            }
             if ((job & AfterCaptureTasks.SaveImageToFile) == 0 ||
                 (job & DisallowedDirectRingTasks) != 0)
             {
@@ -209,6 +226,10 @@ namespace ShareX
                 return null;
             }
             AfterCaptureTasks job = taskSettings.AfterCaptureJob;
+            if (taskSettings.ImageSettings.ImageEffectOnlyRegionCapture)
+            {
+                job &= ~AfterCaptureTasks.AddImageEffects;
+            }
             if ((job & AfterCaptureTasks.SaveImageToFile) == 0 ||
                 (job & DisallowedProgressiveTasks) != 0)
             {
