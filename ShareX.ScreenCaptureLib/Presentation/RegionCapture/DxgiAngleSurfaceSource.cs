@@ -394,8 +394,9 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
     // serially with both ServerCompositor rendering and DirectComposition (dcomp) on the shared ANGLE D3D11 device.
     // Running ANGLE/D3D11 calls directly on the UI thread can race dcomp's CoreMessaging callbacks and deadlock the UI
     // thread (and all WM_HOTKEY processing) inside D3D11's device critical section.
-    private static bool TryScheduleOnCompositorFromUi(OwnerContextTeardown teardown, bool flushCommitNow)
+    private static bool TryScheduleOnCompositorFromUi(OwnerContextTeardown teardown, out Compositor? compositor)
     {
+        compositor = null;
         if (teardown.IsClaimed)
         {
             return true;
@@ -409,7 +410,7 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
             return false;
         }
 
-        bool scheduledNow = false;
+        compositor = comp;
         if (teardown.TryClaimCompositorSchedule())
         {
             try
@@ -420,44 +421,63 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
                     _ = serverTask.ContinueWith(
                         static t => _ = t.Exception,
                         TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
-                    scheduledNow = true;
                 }
                 else
                 {
                     teardown.ReleaseCompositorScheduleOnFailure();
+                    compositor = null;
                     return false;
                 }
             }
             catch
             {
                 teardown.ReleaseCompositorScheduleOnFailure();
+                compositor = null;
                 return false;
-            }
-        }
-
-        if (flushCommitNow && !teardown.Completion.IsCompleted)
-        {
-            try
-            {
-                _compositorCommitMethod?.Invoke(comp, null);
-            }
-            catch
-            {
-                if (scheduledNow)
-                {
-                    // Commit threw (e.g. re-entrant commit): the job is still queued on the next batch.
-                }
             }
         }
 
         return true;
     }
 
+    private static bool TryFlushCompositorCommit(Compositor? comp)
+    {
+        if (comp == null)
+        {
+            return false;
+        }
+
+        MethodInfo? commitMethod = _compositorCommitMethod;
+        if (commitMethod == null)
+        {
+            DebugHelper.WriteLine("ANGLE teardown: Compositor.Commit() reflection handle missing; skipping synchronous UI wait.");
+            return false;
+        }
+
+        try
+        {
+            commitMethod.Invoke(comp, null);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            DebugHelper.WriteException(ex, "ANGLE teardown: Compositor.Commit() failed; skipping synchronous UI wait.");
+            return false;
+        }
+    }
+
     private static void StartOnUiThread(OwnerContextTeardown teardown, bool flushCommitNow = false)
     {
         if (IsUiThread())
         {
-            if (!TryScheduleOnCompositorFromUi(teardown, flushCommitNow))
+            if (TryScheduleOnCompositorFromUi(teardown, out Compositor? comp))
+            {
+                if (flushCommitNow && !teardown.Completion.IsCompleted)
+                {
+                    _ = TryFlushCompositorCommit(comp);
+                }
+            }
+            else
             {
                 teardown.TryRun();
             }
@@ -468,7 +488,14 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         {
             Dispatcher.UIThread.Post(() =>
             {
-                if (!TryScheduleOnCompositorFromUi(teardown, flushCommitNow))
+                if (TryScheduleOnCompositorFromUi(teardown, out Compositor? comp))
+                {
+                    if (flushCommitNow && !teardown.Completion.IsCompleted)
+                    {
+                        _ = TryFlushCompositorCommit(comp);
+                    }
+                }
+                else
                 {
                     teardown.TryRun();
                 }
@@ -570,20 +597,37 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
 
         DisposePreviewResources(pendingReplacements);
         bool onUiThread = IsUiThread();
-        if (ownTeardown != null)
-        {
-            StartOnUiThread(ownTeardown, flushCommitNow: onUiThread);
-        }
-
         List<Task> waits = [];
+        Compositor? compositorToFlush = null;
+        bool hasPendingCompositorWork = false;
+
         if (teardowns != null)
         {
             foreach (OwnerContextTeardown teardown in teardowns)
             {
-                if (onUiThread && !teardown.IsClaimed && !TryScheduleOnCompositorFromUi(teardown, flushCommitNow: true))
+                if (onUiThread)
                 {
-                    teardown.TryRun();
+                    if (!teardown.IsClaimed)
+                    {
+                        if (TryScheduleOnCompositorFromUi(teardown, out Compositor? comp))
+                        {
+                            compositorToFlush ??= comp;
+                            if (!teardown.Completion.IsCompleted)
+                            {
+                                hasPendingCompositorWork = true;
+                            }
+                        }
+                        else
+                        {
+                            teardown.TryRun();
+                        }
+                    }
                 }
+                else if (ReferenceEquals(teardown, ownTeardown))
+                {
+                    StartOnUiThread(ownTeardown, flushCommitNow: false);
+                }
+
                 waits.Add(teardown.Completion);
             }
         }
@@ -593,7 +637,21 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
             waits.AddRange(pendingTeardowns);
         }
 
-        bool teardownsFinished = WaitAll(waits, TeardownWaitTimeoutMs);
+        bool commitFlushed = true;
+        if (onUiThread && hasPendingCompositorWork)
+        {
+            commitFlushed = TryFlushCompositorCommit(compositorToFlush);
+        }
+
+        bool teardownsFinished = (onUiThread && hasPendingCompositorWork && !commitFlushed)
+            ? WaitAll(waits, 0)
+            : WaitAll(waits, TeardownWaitTimeoutMs);
+
+        if (onUiThread && !teardownsFinished && commitFlushed)
+        {
+            DebugHelper.WriteLine($"ANGLE teardown: UI-thread Dispose timed out after {TeardownWaitTimeoutMs} ms waiting on compositor teardown; forbidding texture pooling.");
+        }
+
         if (!teardownsFinished && !onUiThread && teardowns != null)
         {
             // The UI thread did not start them in time: it is blocked, or its dispatcher no longer runs work (app
@@ -683,20 +741,23 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         nonSkiaFallback?.Dispose();
 
         bool onUiThread = IsUiThread();
-        if (ownTeardown != null)
-        {
-            StartOnUiThread(ownTeardown, flushCommitNow: false);
-        }
-
         List<Task> waits = [];
         if (teardowns != null)
         {
             foreach (OwnerContextTeardown teardown in teardowns)
             {
-                if (onUiThread && !teardown.IsClaimed && !TryScheduleOnCompositorFromUi(teardown, flushCommitNow: false))
+                if (onUiThread)
                 {
-                    teardown.TryRun();
+                    if (!teardown.IsClaimed && !TryScheduleOnCompositorFromUi(teardown, out _))
+                    {
+                        teardown.TryRun();
+                    }
                 }
+                else if (ReferenceEquals(teardown, ownTeardown))
+                {
+                    StartOnUiThread(ownTeardown, flushCommitNow: false);
+                }
+
                 waits.Add(teardown.Completion);
             }
         }
@@ -730,8 +791,19 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
         try
         {
             Task all = Task.WhenAll(waits);
-            Task completed = await Task.WhenAny(all, Task.Delay(TeardownWaitTimeoutMs)).ConfigureAwait(false);
+            using CancellationTokenSource delayCts = new();
+            Task timeoutTask = Task.Delay(TeardownWaitTimeoutMs, delayCts.Token);
+            Task completed = await Task.WhenAny(all, timeoutTask).ConfigureAwait(false);
+            if (ReferenceEquals(completed, all))
+            {
+                delayCts.Cancel();
+            }
+
             bool teardownsFinished = ReferenceEquals(completed, all) && all.IsCompletedSuccessfully;
+            if (!teardownsFinished)
+            {
+                DebugHelper.WriteLine($"ANGLE teardown: async parked cleanup reached {TeardownWaitTimeoutMs} ms deadline before compositor teardown completed; forbidding texture pooling.");
+            }
 
             bool gpuWorkFinished = !finishedTeardownLeftGpuWork;
             if (teardowns != null)
@@ -1708,6 +1780,9 @@ public sealed class DxgiAngleSurfaceSource : IDirectSurfaceSource
             }
             else
             {
+                // Matches DeferFullTeardownToCompositor: if EnsureCurrent threw on a live context, do not dispose
+                // Skia wrappers without a current GL context (risking native EGL/Skia faults); zero handles and
+                // bump abandonment so the snapshot's textures cannot be pooled.
                 foreach (TileBinding b in bindings)
                 {
                     b.Pbuffer = IntPtr.Zero;
