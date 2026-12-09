@@ -20,8 +20,8 @@
       R2R pages instead of stalling cold capture on multi-thread Tier-1 JIT. Override with
       -p:ShareXR2RInstructionSet=base (or x86-64-v3,aes) for portable builds targeting older CPUs.
     -->
-    <ShareXR2RInstructionSet Condition="'$(ShareXR2RInstructionSet)' == ''">x86-64-v3,aes,avxvnni</ShareXR2RInstructionSet>
-    <PublishReadyToRunCrossgen2ExtraArgs Condition="'$(ShareXR2RInstructionSet)' != '' and '$(ShareXR2RInstructionSet)' != 'base'">$(PublishReadyToRunCrossgen2ExtraArgs);--instruction-set:$(ShareXR2RInstructionSet);--optimize-time</PublishReadyToRunCrossgen2ExtraArgs>
+    <ShareXR2RInstructionSet Condition="'$(ShareXR2RInstructionSet)' == '' and ('$(Platform)' == 'x64' or '$(RuntimeIdentifier)' == 'win-x64')">x86-64-v3,aes,avxvnni</ShareXR2RInstructionSet>
+    <PublishReadyToRunCrossgen2ExtraArgs Condition="'$(ShareXR2RInstructionSet)' != '' and '$(ShareXR2RInstructionSet)' != 'base' and ('$(Platform)' == 'x64' or '$(RuntimeIdentifier)' == 'win-x64')">$(PublishReadyToRunCrossgen2ExtraArgs);--instruction-set:$(ShareXR2RInstructionSet);--optimize-time</PublishReadyToRunCrossgen2ExtraArgs>
   </PropertyGroup>
   <ItemGroup>
     <!-- Large or non-Windows assemblies that are not on the startup or capture path, kept as IL to limit size. -->

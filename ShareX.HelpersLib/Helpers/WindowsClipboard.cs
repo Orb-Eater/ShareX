@@ -44,6 +44,7 @@ internal static class WindowsClipboard
     private const uint DROPEFFECT_COPY = 1;
     private const string PreferredDropEffectFormat = "Preferred DropEffect";
     private const uint GMEM_MOVEABLE = 0x0002;
+    private const uint GMEM_ZEROINIT = 0x0040;
     private const int OpenRetryTimeoutMs = 650; // what 10 x Sleep(50) really waited (15.6 ms timer ticks)
     private const int OpenFastRetryMs = 20;
 
@@ -60,6 +61,7 @@ internal static class WindowsClipboard
     private static readonly object dibCacheLock = new();
     private static IntPtr cachedDibHandle;
     private static int cachedDibByteLength;
+    private static bool cachedDibIsKnownZeroed;
     private static int dibCacheEpoch;
     private static int dibPrewarmInFlight;
     private static int dibPrewarmTargetBytes;
@@ -123,8 +125,12 @@ internal static class WindowsClipboard
         }
     }
 
-    internal static IntPtr TakeOrAllocDibHGlobal(int exactByteLength)
+    internal static IntPtr TakeOrAllocDibHGlobal(int exactByteLength) =>
+        TakeOrAllocDibHGlobal(exactByteLength, out _);
+
+    internal static IntPtr TakeOrAllocDibHGlobal(int exactByteLength, out bool isKnownZeroed)
     {
+        isKnownZeroed = false;
         if (exactByteLength <= 0) return IntPtr.Zero;
         int epochSnapshot;
         if (exactByteLength >= MinCachedDibBytes)
@@ -138,8 +144,10 @@ internal static class WindowsClipboard
                     if (cachedDibByteLength == exactByteLength)
                     {
                         IntPtr hit = cachedDibHandle;
+                        isKnownZeroed = cachedDibIsKnownZeroed;
                         cachedDibHandle = IntPtr.Zero;
                         cachedDibByteLength = 0;
+                        cachedDibIsKnownZeroed = false;
                         lastTakenDibHandle = hit;
                         lastTakenDibEpoch = epochSnapshot;
                         return hit;
@@ -148,6 +156,7 @@ internal static class WindowsClipboard
                     stale = cachedDibHandle;
                     cachedDibHandle = IntPtr.Zero;
                     cachedDibByteLength = 0;
+                    cachedDibIsKnownZeroed = false;
                 }
             }
 
@@ -161,9 +170,11 @@ internal static class WindowsClipboard
             epochSnapshot = CurrentCacheEpoch;
         }
 
-        IntPtr allocated = NativeMethods.GlobalAlloc(GMEM_MOVEABLE, (UIntPtr)exactByteLength);
+        uint allocFlags = exactByteLength >= MinCachedDibBytes ? (GMEM_MOVEABLE | GMEM_ZEROINIT) : GMEM_MOVEABLE;
+        IntPtr allocated = NativeMethods.GlobalAlloc(allocFlags, (UIntPtr)exactByteLength);
         if (allocated != IntPtr.Zero)
         {
+            isKnownZeroed = (allocFlags & GMEM_ZEROINIT) != 0;
             lastTakenDibHandle = allocated;
             lastTakenDibEpoch = epochSnapshot;
         }
@@ -185,6 +196,7 @@ internal static class WindowsClipboard
                     displaced = cachedDibHandle;
                     cachedDibHandle = handle;
                     cachedDibByteLength = exactByteLength;
+                    cachedDibIsKnownZeroed = false;
                     stored = true;
                     Monitor.PulseAll(dibCacheLock);
                 }
@@ -239,7 +251,7 @@ internal static class WindowsClipboard
                     }
                 }
 
-                handle = NativeMethods.GlobalAlloc(GMEM_MOVEABLE, (UIntPtr)targetBytes);
+                handle = NativeMethods.GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, (UIntPtr)targetBytes);
                 if (handle == IntPtr.Zero) return;
 
                 IntPtr ptr = NativeMethods.GlobalLock(handle);
@@ -322,6 +334,7 @@ internal static class WindowsClipboard
                         displaced = cachedDibHandle;
                         cachedDibHandle = handle;
                         cachedDibByteLength = targetBytes;
+                        cachedDibIsKnownZeroed = true;
                         handle = IntPtr.Zero;
                         installed = true;
                         Monitor.PulseAll(dibCacheLock);
@@ -373,6 +386,7 @@ internal static class WindowsClipboard
             dibToFree = cachedDibHandle;
             cachedDibHandle = IntPtr.Zero;
             cachedDibByteLength = 0;
+            cachedDibIsKnownZeroed = false;
             Monitor.PulseAll(dibCacheLock);
         }
 
