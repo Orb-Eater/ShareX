@@ -48,6 +48,13 @@ namespace ShareX.ScreenCaptureLib
         private readonly RegionCaptureOptions regionCaptureOptions;
 
         private const uint GA_ROOT = 2;
+        internal const int WheelDeltaPerNotch = 120;
+        internal const int MinWheelDelta = 30;
+        private const int ModifierReleaseTimeoutMs = 400;
+        private const int ModifierPollIntervalMs = 20;
+        private const int VkShift = 0x10;
+        private const int VkControl = 0x11;
+        private const int VkMenu = 0x12;
 
         [DllImport("user32.dll")]
         private static extern IntPtr WindowFromPoint(POINT point);
@@ -111,6 +118,14 @@ namespace ShareX.ScreenCaptureLib
 
                     bool activated = selectedWindow.IsHandleCreated && NativeMethods.SetForegroundWindow(selectedWindow.Handle);
 
+                    bool isFullWindow = selectedWindow.IsHandleCreated && IsFullWindowCapture(selectedRectangle, selectedWindow.Rectangle);
+
+                    if (OperatingSystem.IsWindows() && Options.ScrollMethod == ScrollMethod.MouseWheel)
+                    {
+                        POINT initialTarget = isFullWindow ? GetRegionCenterPoint(selectedRectangle) : GetQuietGutterPoint(selectedRectangle);
+                        movedCursor = EnsureCursorAtTarget(initialTarget, isFullWindow ? "region center" : "quiet gutter");
+                    }
+
                     await DelayCancelableAsync(Options.StartDelay, cts.Token);
 
                     if (stopRequested)
@@ -127,19 +142,21 @@ namespace ShareX.ScreenCaptureLib
                                 string fgProcess = SafeProcessName(fgHandle != IntPtr.Zero ? new WindowInfo(fgHandle) : null);
                                 DebugHelper.WriteLine($"ScrollingCapture: Foreground check: SetForegroundWindow={activated}, Foreground={fgProcess}, Target={targetProcess}.");
                             }
-
-                            if (Options.ScrollMethod == ScrollMethod.MouseWheel)
-                            {
-                                movedCursor = EnsureCursorInsideRegion(selectedRectangle);
-                            }
                         }
 
                         if (Options.AutoScrollTop)
                         {
-                            InputHelpers.SendKeyPress(VirtualKeyCode.HOME);
-                            NativeMethods.SendMessage(selectedWindow.Handle, (int)WindowsMessages.VSCROLL, (int)ScrollBarCommands.SB_TOP, 0);
+                            await WaitForModifiersReleasedAsync(cts.Token);
+                            if (!stopRequested && !cts.Token.IsCancellationRequested)
+                            {
+                                if (!InputHelpers.SendKeyPress(VirtualKeyCode.HOME))
+                                {
+                                    DebugHelper.WriteLine("ScrollingCapture: SendInput failed for AutoScrollTop HOME.");
+                                }
+                                NativeMethods.SendMessage(selectedWindow.Handle, (int)WindowsMessages.VSCROLL, (int)ScrollBarCommands.SB_TOP, 0);
 
-                            await DelayCancelableAsync(Options.ScrollDelay, cts.Token);
+                                await DelayCancelableAsync(Options.ScrollDelay, cts.Token);
+                            }
                         }
 
                         Screenshot screenshot = new Screenshot()
@@ -148,10 +165,13 @@ namespace ShareX.ScreenCaptureLib
                         };
 
                         bool retriedFirstScroll = false;
+                        bool retriedCenterTarget = isFullWindow;
+                        bool retriedMidNoMovement = false;
+                        bool retriedMidLowConfidence = false;
                         bool loggedFirstRoi = false;
                         bool justBackedUpWheel = false;
                         ScrollMethod scrollMethod = Options.ScrollMethod;
-                        int wheelAmount = Math.Max(1, Options.ScrollAmount);
+                        int wheelDelta = Math.Max(1, Options.ScrollAmount) * WheelDeltaPerNotch;
 
                         // Browsers ignore scroll messages, keys go to whatever has focus (often a text box), and Page Down
                         // scrolls almost a full screen, leaving an overlap a page's own title bar can cover completely.
@@ -165,17 +185,26 @@ namespace ShareX.ScreenCaptureLib
                             DebugHelper.WriteLine($"ScrollingCapture: {scrollMethod} gave no usable first scroll ({why}); " +
                                 (scrollBack ? "scrolling back and " : "") + "switching to MouseWheel.");
 
-                            // Move the cursor first so any hover effect settles during the wait instead of mid-capture.
+                            // Move the cursor first when parking it so any hover effect settles during the wait instead of mid-capture.
                             bool cursorMovedNow = false;
                             if (movedCursor == null)
                             {
-                                movedCursor = EnsureCursorInsideRegion(selectedRectangle);
+                                POINT parkTarget = isFullWindow ? GetRegionCenterPoint(selectedRectangle) : GetQuietGutterPoint(selectedRectangle);
+                                movedCursor = EnsureCursorAtTarget(parkTarget, isFullWindow ? "region center" : "quiet gutter");
                                 cursorMovedNow = movedCursor != null;
                             }
 
                             if (scrollBack)
                             {
-                                SendScrollInput(scrollMethod, reverse: true);
+                                await WaitForModifiersReleasedAsync(cts.Token);
+                                bool scrolledBack = await SendScrollInputAsync(scrollMethod, reverse: true, null, cts.Token);
+                                if (!scrolledBack && !stopRequested)
+                                {
+                                    stopReason = "InputBlocked";
+                                    status = ScrollingCaptureStatus.Failed;
+                                    stopRequested = true;
+                                    return;
+                                }
                                 await DelayCancelableAsync(Math.Max(Options.ScrollDelay, 150), cts.Token);
                             }
                             else if (cursorMovedNow)
@@ -184,8 +213,11 @@ namespace ShareX.ScreenCaptureLib
                             }
 
                             scrollMethod = ScrollMethod.MouseWheel;
-                            wheelAmount = Math.Clamp(Options.ScrollAmount, 1, 3);
+                            wheelDelta = Math.Clamp(Options.ScrollAmount, 1, 3) * WheelDeltaPerNotch;
                             retriedFirstScroll = false;
+                            retriedCenterTarget = isFullWindow;
+                            retriedMidNoMovement = false;
+                            retriedMidLowConfidence = false;
                             justBackedUpWheel = false;
 
                             if (stopRequested)
@@ -203,7 +235,15 @@ namespace ShareX.ScreenCaptureLib
                                 else
                                 {
                                     // The page never moved, so frame 1 is still exact; start scrolling with the wheel directly.
-                                    SendScrollInput(scrollMethod, reverse: false, wheelAmount);
+                                    await WaitForModifiersReleasedAsync(cts.Token);
+                                    bool sent = await SendScrollInputAsync(scrollMethod, reverse: false, wheelDelta, cts.Token);
+                                    if (!sent && !stopRequested)
+                                    {
+                                        stopReason = "InputBlocked";
+                                        status = ScrollingCaptureStatus.Failed;
+                                        stopRequested = true;
+                                        return;
+                                    }
                                     if (Options.ScrollDelay > 0)
                                     {
                                         await DelayCancelableAsync(Options.ScrollDelay, cts.Token);
@@ -255,7 +295,17 @@ namespace ShareX.ScreenCaptureLib
                                 return;
                             }
 
-                            SendScrollInput(scrollMethod, reverse: false, wheelAmount);
+                            await WaitForModifiersReleasedAsync(cts.Token);
+                            bool sentAfterBack = await SendScrollInputAsync(scrollMethod, reverse: false, wheelDelta, cts.Token);
+                            if (!sentAfterBack && !stopRequested)
+                            {
+                                stopReason = "InputBlocked";
+                                status = stitcher.StitchedFrameCount <= 1
+                                    ? ScrollingCaptureStatus.Failed
+                                    : ScrollingCaptureStatus.PartiallySuccessful;
+                                stopRequested = true;
+                                return;
+                            }
                             if (Options.ScrollDelay > 0)
                             {
                                 await DelayCancelableAsync(Options.ScrollDelay, cts.Token);
@@ -299,7 +349,16 @@ namespace ShareX.ScreenCaptureLib
                                         break;
                                     }
 
-                                    SendScrollInput(scrollMethod, reverse: false, wheelAmount);
+                                    await WaitForModifiersReleasedAsync(cts.Token);
+                                    bool sentRetry = await SendScrollInputAsync(scrollMethod, reverse: false, wheelDelta, cts.Token);
+                                    if (!sentRetry && !stopRequested)
+                                    {
+                                        stopReason = "InputBlocked";
+                                        status = stitcher.StitchedFrameCount <= 1
+                                            ? ScrollingCaptureStatus.Failed
+                                            : ScrollingCaptureStatus.PartiallySuccessful;
+                                        break;
+                                    }
                                     await DelayCancelableAsync(Math.Max(Options.ScrollDelay, 150), cts.Token);
                                     continue;
                                 }
@@ -319,12 +378,48 @@ namespace ShareX.ScreenCaptureLib
                                     continue;
                                 }
 
+                                // If the quiet left gutter landed on a non-scrolling sidebar or border on a sub-region capture,
+                                // fall back once to the region center before giving up.
+                                if (stitcher.StitchedFrameCount == 1 && OperatingSystem.IsWindows()
+                                    && scrollMethod == ScrollMethod.MouseWheel && !retriedCenterTarget && !stopRequested)
+                                {
+                                    retriedCenterTarget = true;
+                                    retriedFirstScroll = false;
+                                    DebugHelper.WriteLine($"ScrollingCapture: Quiet gutter gave no movement on first scroll ({stitch.FormatSummary()}); falling back to region center.");
+
+                                    movedCursor = EnsureCursorAtTarget(GetRegionCenterPoint(selectedRectangle), "region center", movedCursor);
+
+                                    await WaitForModifiersReleasedAsync(cts.Token);
+                                    bool sentCenter = await SendScrollInputAsync(scrollMethod, reverse: false, wheelDelta, cts.Token);
+                                    if (!sentCenter && !stopRequested)
+                                    {
+                                        stopReason = "InputBlocked";
+                                        status = ScrollingCaptureStatus.Failed;
+                                        break;
+                                    }
+
+                                    await DelayCancelableAsync(Math.Max(Options.ScrollDelay, 150), cts.Token);
+                                    continue;
+                                }
+
+                                if (stitcher.StitchedFrameCount > 1 && !retriedMidNoMovement && !stopRequested)
+                                {
+                                    retriedMidNoMovement = true;
+                                    int settleDelay = Math.Clamp(Options.ScrollDelay, 150, 350);
+                                    DebugHelper.WriteLine($"ScrollingCapture: No movement on frame {capturedFrames} ({stitch.FormatSummary()}); waiting {settleDelay}ms to re-check.");
+                                    await DelayCancelableAsync(settleDelay, cts.Token);
+                                    continue;
+                                }
+
                                 stopReason = stitcher.StitchedFrameCount == 1 ? "NoMovementAfterFirstScroll" : "ReachedBottom";
                                 DebugHelper.WriteLine($"ScrollingCapture: Stopped ({stopReason}) on frame {capturedFrames} ({stitch.FormatSummary()}).");
                                 break;
                             }
                             else if (stitch.Outcome == StitchOutcome.Matched || stitch.Outcome == StitchOutcome.Guessed)
                             {
+                                retriedMidNoMovement = false;
+                                retriedMidLowConfidence = false;
+
                                 if (!loggedFirstRoi)
                                 {
                                     loggedFirstRoi = true;
@@ -359,20 +454,42 @@ namespace ShareX.ScreenCaptureLib
                                     continue;
                                 }
 
-                                // If a large mouse-wheel step left too little usable overlap (e.g. Amount=6 under a tall
-                                // translucent header), halve the step and back up by the difference so the overlap grows.
+                                // If a mouse-wheel step left too little usable overlap (e.g. short pane with CSS fade masks),
+                                // halve the wheel delta (including fractional deltas 120 -> 60 -> 30) and back up by the difference.
                                 if (stitch.Outcome == StitchOutcome.Failed && OperatingSystem.IsWindows()
-                                    && scrollMethod == ScrollMethod.MouseWheel && wheelAmount > 1 && !stopRequested)
+                                    && scrollMethod == ScrollMethod.MouseWheel && wheelDelta > MinWheelDelta && !stopRequested)
                                 {
-                                    int nextAmount = Math.Max(1, wheelAmount / 2);
-                                    int backNotches = wheelAmount - nextAmount;
+                                    int nextDelta = ComputeNextWheelDelta(wheelDelta);
+                                    int backDelta = wheelDelta - nextDelta;
                                     DebugHelper.WriteLine(
-                                        $"ScrollingCapture: Stitch failed at MouseWheel amount={wheelAmount} on frame {capturedFrames} in {stitchTimer.ElapsedMilliseconds}ms " +
-                                        $"({stitch.FormatSummary()}); scrolling back {backNotches} and retrying with amount={nextAmount}.");
-                                    wheelAmount = nextAmount;
-                                    justBackedUpWheel = true;
-                                    SendScrollInput(ScrollMethod.MouseWheel, reverse: true, backNotches);
+                                        $"ScrollingCapture: Stitch failed at MouseWheel delta={wheelDelta} on frame {capturedFrames} in {stitchTimer.ElapsedMilliseconds}ms " +
+                                        $"({stitch.FormatSummary()}); scrolling back delta={backDelta} and retrying with delta={nextDelta}.");
+                                    wheelDelta = nextDelta;
+                                    retriedMidLowConfidence = false;
+                                    await WaitForModifiersReleasedAsync(cts.Token);
+                                    bool backedUp = await SendScrollInputAsync(ScrollMethod.MouseWheel, reverse: true, backDelta, cts.Token);
+                                    if (!backedUp && !stopRequested)
+                                    {
+                                        stopReason = "InputBlocked";
+                                        status = stitcher.StitchedFrameCount <= 1
+                                            ? ScrollingCaptureStatus.Failed
+                                            : ScrollingCaptureStatus.PartiallySuccessful;
+                                        break;
+                                    }
+                                    justBackedUpWheel = backedUp;
                                     await DelayCancelableAsync(Math.Max(Options.ScrollDelay, 150), cts.Token);
+                                    continue;
+                                }
+
+                                if (stitch.Outcome == StitchOutcome.Failed && stitch.Reason == "LowMatchConfidence"
+                                    && !retriedMidLowConfidence && !stopRequested)
+                                {
+                                    retriedMidLowConfidence = true;
+                                    int settleDelay = Math.Clamp(Options.ScrollDelay, 150, 350);
+                                    DebugHelper.WriteLine(
+                                        $"ScrollingCapture: LowMatchConfidence on frame {capturedFrames} in {stitchTimer.ElapsedMilliseconds}ms " +
+                                        $"({stitch.FormatSummary()}); waiting {settleDelay}ms to re-check.");
+                                    await DelayCancelableAsync(settleDelay, cts.Token);
                                     continue;
                                 }
 
@@ -389,7 +506,16 @@ namespace ShareX.ScreenCaptureLib
                             }
 
                             justBackedUpWheel = false;
-                            SendScrollInput(scrollMethod, reverse: false, scrollMethod == ScrollMethod.MouseWheel ? wheelAmount : null);
+                            await WaitForModifiersReleasedAsync(cts.Token);
+                            bool sentForward = await SendScrollInputAsync(scrollMethod, reverse: false, scrollMethod == ScrollMethod.MouseWheel ? wheelDelta : null, cts.Token);
+                            if (!sentForward && !stopRequested)
+                            {
+                                stopReason = "InputBlocked";
+                                status = stitcher.StitchedFrameCount <= 1
+                                    ? ScrollingCaptureStatus.Failed
+                                    : ScrollingCaptureStatus.PartiallySuccessful;
+                                break;
+                            }
 
                             if (Options.ScrollDelay > 0)
                             {
@@ -453,59 +579,176 @@ namespace ShareX.ScreenCaptureLib
             }
         }
 
-        private void SendScrollInput(ScrollMethod method, bool reverse = false, int? amountOverride = null)
+        internal static int ComputeNextWheelDelta(int currentDelta)
         {
-            int amount = Math.Max(1, amountOverride ?? Options.ScrollAmount);
+            if (currentDelta > WheelDeltaPerNotch)
+            {
+                int notches = currentDelta / WheelDeltaPerNotch;
+                int nextNotches = Math.Max(1, notches / 2);
+                return nextNotches * WheelDeltaPerNotch;
+            }
+
+            return Math.Max(MinWheelDelta, currentDelta / 2);
+        }
+
+        internal static POINT GetQuietGutterPoint(Rectangle rect)
+        {
+            int insetX = Math.Min(4, Math.Max(1, rect.Width / 4));
+            int x = Math.Clamp(rect.Left + insetX, rect.Left, Math.Max(rect.Left, rect.Right - 1));
+            int y = rect.Top + rect.Height / 2;
+            return new POINT(x, y);
+        }
+
+        internal static POINT GetRegionCenterPoint(Rectangle rect)
+        {
+            return new POINT(rect.Left + rect.Width / 2, rect.Top + rect.Height / 2);
+        }
+
+        // Full-window captures often have a scrollable left sidebar (e.g. T3, Discord, VS Code, docs TOC).
+        // Target region center on full-window captures; use quiet left gutter on user-drawn sub-regions.
+        internal static bool IsFullWindowCapture(Rectangle selectedRect, Rectangle windowRect)
+        {
+            if (windowRect.Width <= 0 || windowRect.Height <= 0 || selectedRect.Width <= 0 || selectedRect.Height <= 0)
+            {
+                return false;
+            }
+
+            if (Math.Abs(selectedRect.Left - windowRect.Left) > 24
+                || Math.Abs(selectedRect.Right - windowRect.Right) > 24)
+            {
+                return false;
+            }
+
+            if (selectedRect.Height >= windowRect.Height - 96)
+            {
+                return true;
+            }
+
+            // Click-selected browser viewports with a bookmarks bar or >=125% DPI can have >96 px top chrome
+            // while still aligning with the left, right, and bottom edges of the outer window.
+            int chromeHeightMargin = Math.Max(96, windowRect.Height / 4);
+            return Math.Abs(selectedRect.Bottom - windowRect.Bottom) <= 24
+                && selectedRect.Height >= windowRect.Height - chromeHeightMargin;
+        }
+
+        private static bool AreScrollModifiersHeld()
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                return false;
+            }
+
+            return (NativeMethods.GetAsyncKeyState(VkControl) & 0x8000) != 0
+                || (NativeMethods.GetAsyncKeyState(VkShift) & 0x8000) != 0
+                || (NativeMethods.GetAsyncKeyState(VkMenu) & 0x8000) != 0;
+        }
+
+        private static async Task WaitForModifiersReleasedAsync(CancellationToken token)
+        {
+            if (!AreScrollModifiersHeld())
+            {
+                return;
+            }
+
+            Stopwatch sw = Stopwatch.StartNew();
+            while (AreScrollModifiersHeld() && sw.ElapsedMilliseconds < ModifierReleaseTimeoutMs && !token.IsCancellationRequested)
+            {
+                await DelayCancelableAsync(ModifierPollIntervalMs, token);
+            }
+
+            if (AreScrollModifiersHeld() && !token.IsCancellationRequested)
+            {
+                DebugHelper.WriteLine($"ScrollingCapture: Modifier key still held after {sw.ElapsedMilliseconds}ms; proceeding with scroll input.");
+            }
+        }
+
+        private Task<bool> SendScrollInputAsync(
+            ScrollMethod method, bool reverse, int? wheelDeltaOverride, CancellationToken token)
+        {
+            if (stopRequested || token.IsCancellationRequested)
+            {
+                return Task.FromResult(false);
+            }
+
+            bool ok = true;
             switch (method)
             {
                 case ScrollMethod.MouseWheel:
-                    InputHelpers.SendMouseWheel((reverse ? 120 : -120) * amount);
-                    break;
-                case ScrollMethod.DownArrow:
-                    for (int i = 0; i < amount; i++)
+                {
+                    int delta = Math.Max(MinWheelDelta, wheelDeltaOverride ?? Math.Max(1, Options.ScrollAmount) * WheelDeltaPerNotch);
+                    ok = InputHelpers.SendMouseWheel(reverse ? delta : -delta);
+
+                    if (!ok)
                     {
-                        InputHelpers.SendKeyPress(reverse ? VirtualKeyCode.UP : VirtualKeyCode.DOWN);
+                        DebugHelper.WriteLine($"ScrollingCapture: SendInput failed for MouseWheel (reverse={reverse}, delta={delta}); target may be elevated (UIPI) or input blocked.");
                     }
                     break;
+                }
+                case ScrollMethod.DownArrow:
+                {
+                    int amount = Math.Max(1, Options.ScrollAmount);
+                    for (int i = 0; i < amount; i++)
+                    {
+                        if (!InputHelpers.SendKeyPress(reverse ? VirtualKeyCode.UP : VirtualKeyCode.DOWN))
+                        {
+                            ok = false;
+                        }
+                    }
+                    if (!ok)
+                    {
+                        DebugHelper.WriteLine($"ScrollingCapture: SendInput failed for DownArrow (reverse={reverse}, amount={amount}); target may be elevated (UIPI) or input blocked.");
+                    }
+                    break;
+                }
                 case ScrollMethod.PageDown:
-                    InputHelpers.SendKeyPress(reverse ? VirtualKeyCode.PRIOR : VirtualKeyCode.NEXT);
+                    ok = InputHelpers.SendKeyPress(reverse ? VirtualKeyCode.PRIOR : VirtualKeyCode.NEXT);
+                    if (!ok)
+                    {
+                        DebugHelper.WriteLine($"ScrollingCapture: SendInput failed for PageDown (reverse={reverse}); target may be elevated (UIPI) or input blocked.");
+                    }
                     break;
                 case ScrollMethod.ScrollMessage:
+                {
+                    int amount = Math.Max(1, Options.ScrollAmount);
                     for (int i = 0; i < amount; i++)
                     {
                         NativeMethods.SendMessage(selectedWindow.Handle, (int)WindowsMessages.VSCROLL,
                             (int)(reverse ? ScrollBarCommands.SB_LINEUP : ScrollBarCommands.SB_LINEDOWN), 0);
                     }
                     break;
+                }
             }
+
+            return Task.FromResult(ok);
         }
 
-        // Moves the cursor to the region's centre when it is not inside, so wheel input scrolls the captured window.
-        // Returns where it was and where it went, or null when it was already inside.
-        private static (POINT From, POINT To)? EnsureCursorInsideRegion(Rectangle rect)
+        // Parks the cursor at the chosen target point (quiet left gutter for sub-regions, or region center for full windows/fallback).
+        // Reads back the actual OS-clamped position so RestoreCursor matches even when target is near a monitor edge,
+        // and only preserves a prior origin if the user has not moved the cursor away since the previous park.
+        private static (POINT From, POINT To)? EnsureCursorAtTarget(POINT target, string label, (POINT From, POINT To)? previousMove = null)
         {
             if (!NativeMethods.GetCursorPos(out POINT cursor))
             {
-                return null;
+                return previousMove;
             }
 
-            int insetX = Math.Min(8, Math.Max(1, rect.Width / 4));
-            int insetY = Math.Min(8, Math.Max(1, rect.Height / 4));
-            bool insideInterior = cursor.X >= rect.Left + insetX
-                && cursor.X < rect.Right - insetX
-                && cursor.Y >= rect.Top + insetY
-                && cursor.Y < rect.Bottom - insetY;
+            bool userStillAtPrevious = previousMove is { } prev
+                && Math.Abs(cursor.X - prev.To.X) <= 2 && Math.Abs(cursor.Y - prev.To.Y) <= 2;
 
-            if (insideInterior)
+            if (Math.Abs(cursor.X - target.X) <= 2 && Math.Abs(cursor.Y - target.Y) <= 2)
             {
-                return null;
+                return userStillAtPrevious ? previousMove : null;
             }
 
-            int centerX = rect.Left + rect.Width / 2;
-            int centerY = rect.Top + rect.Height / 2;
-            NativeMethods.SetCursorPos(centerX, centerY);
-            DebugHelper.WriteLine($"ScrollingCapture: Repositioned cursor into capture region center ({centerX},{centerY}) for MouseWheel scrolling.");
-            return (cursor, new POINT(centerX, centerY));
+            if (!NativeMethods.SetCursorPos(target.X, target.Y))
+            {
+                return userStillAtPrevious ? previousMove : null;
+            }
+
+            POINT actual = NativeMethods.GetCursorPos(out POINT clamped) ? clamped : target;
+            POINT origin = userStillAtPrevious ? previousMove.Value.From : cursor;
+            DebugHelper.WriteLine($"ScrollingCapture: Parked cursor in {label} ({actual.X},{actual.Y}) for MouseWheel scrolling.");
+            return (origin, actual);
         }
 
         // Puts the cursor back after the capture, unless the user has moved it since.

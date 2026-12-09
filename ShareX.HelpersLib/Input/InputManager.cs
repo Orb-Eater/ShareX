@@ -62,8 +62,28 @@ namespace ShareX.HelpersLib
             input.Type = InputType.InputKeyboard;
             input.Data.Keyboard = new KEYBDINPUT();
             input.Data.Keyboard.wVk = keyCode;
-            if (isKeyUp) input.Data.Keyboard.dwFlags = KeyboardEventFlags.KEYEVENTF_KEYUP;
+            input.Data.Keyboard.wScan = (ushort)NativeMethods.MapVirtualKey((uint)keyCode, 0);
+            KeyboardEventFlags flags = IsExtendedKey(keyCode) ? KeyboardEventFlags.KEYEVENTF_EXTENDEDKEY : 0;
+            if (isKeyUp) flags |= KeyboardEventFlags.KEYEVENTF_KEYUP;
+            input.Data.Keyboard.dwFlags = flags;
             InputList.Add(input);
+        }
+
+        internal static bool IsExtendedKey(VirtualKeyCode keyCode)
+        {
+            return keyCode == VirtualKeyCode.PRIOR
+                || keyCode == VirtualKeyCode.NEXT
+                || keyCode == VirtualKeyCode.END
+                || keyCode == VirtualKeyCode.HOME
+                || keyCode == VirtualKeyCode.LEFT
+                || keyCode == VirtualKeyCode.UP
+                || keyCode == VirtualKeyCode.RIGHT
+                || keyCode == VirtualKeyCode.DOWN
+                || keyCode == VirtualKeyCode.INSERT
+                || keyCode == VirtualKeyCode.DELETE
+                || keyCode == VirtualKeyCode.RCONTROL
+                || keyCode == VirtualKeyCode.RMENU
+                || keyCode == VirtualKeyCode.DIVIDE;
         }
 
         public void AddKeyDown(VirtualKeyCode keyCode)
