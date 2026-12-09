@@ -1254,6 +1254,12 @@ Do you still want to run it?</value>
   <data name="ScrollMethod_ScrollMessage" xml:space="preserve">
     <value>Scroll message</value>
   </data>
+  <data name="ScrollingWheelInputMode_QuietGutterPark" xml:space="preserve">
+    <value>Quiet gutter park (fractional wheel)</value>
+  </data>
+  <data name="ScrollingWheelInputMode_BlinkWarp" xml:space="preserve">
+    <value>Blink-warp per tick (fractional wheel)</value>
+  </data>
   <data name="SupportedLanguage_Automatic" xml:space="preserve">
     <value>Automatic</value>
   </data>

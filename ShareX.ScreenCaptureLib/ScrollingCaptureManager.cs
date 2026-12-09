@@ -99,6 +99,7 @@ namespace ShareX.ScreenCaptureLib
 
                 ScrollingCaptureRegionWindow regionWindow = null;
                 (POINT From, POINT To)? movedCursor = null;
+                ScrollingWheelInputMode wheelInputMode = NormalizeWheelInputMode(Options.WheelInputMode);
                 using ScrollingCaptureStitcher stitcher = new();
                 using CancellationTokenSource cts = new();
                 captureCts = cts;
@@ -107,7 +108,7 @@ namespace ShareX.ScreenCaptureLib
                 {
                     DebugHelper.WriteLine(
                         $"ScrollingCapture: Start. Target={targetProcess}, Rect={selectedRectangle.X},{selectedRectangle.Y} {selectedRectangle.Width}x{selectedRectangle.Height}, " +
-                        $"Method={Options.ScrollMethod}, Amount={Options.ScrollAmount}, StartDelay={Options.StartDelay}ms, ScrollDelay={Options.ScrollDelay}ms, " +
+                        $"Method={Options.ScrollMethod}, WheelMode={wheelInputMode}, Amount={Options.ScrollAmount}, StartDelay={Options.StartDelay}ms, ScrollDelay={Options.ScrollDelay}ms, " +
                         $"AutoScrollTop={Options.AutoScrollTop}, AutoIgnoreBottomEdge={Options.AutoIgnoreBottomEdge}, ShowRegion={Options.ShowRegion}");
 
                     if (Options.ShowRegion)
@@ -119,11 +120,14 @@ namespace ShareX.ScreenCaptureLib
                     bool activated = selectedWindow.IsHandleCreated && NativeMethods.SetForegroundWindow(selectedWindow.Handle);
 
                     bool isFullWindow = selectedWindow.IsHandleCreated && IsFullWindowCapture(selectedRectangle, selectedWindow.Rectangle);
+                    bool useCenterTarget = isFullWindow;
 
-                    if (OperatingSystem.IsWindows() && Options.ScrollMethod == ScrollMethod.MouseWheel)
+                    if (OperatingSystem.IsWindows()
+                        && Options.ScrollMethod == ScrollMethod.MouseWheel
+                        && wheelInputMode == ScrollingWheelInputMode.QuietGutterPark)
                     {
-                        POINT initialTarget = isFullWindow ? GetRegionCenterPoint(selectedRectangle) : GetQuietGutterPoint(selectedRectangle);
-                        movedCursor = EnsureCursorAtTarget(initialTarget, isFullWindow ? "region center" : "quiet gutter");
+                        POINT initialTarget = useCenterTarget ? GetRegionCenterPoint(selectedRectangle) : GetQuietGutterPoint(selectedRectangle);
+                        movedCursor = EnsureCursorAtTarget(initialTarget, useCenterTarget ? "region center" : "quiet gutter");
                     }
 
                     await DelayCancelableAsync(Options.StartDelay, cts.Token);
@@ -187,17 +191,17 @@ namespace ShareX.ScreenCaptureLib
 
                             // Move the cursor first when parking it so any hover effect settles during the wait instead of mid-capture.
                             bool cursorMovedNow = false;
-                            if (movedCursor == null)
+                            if (wheelInputMode == ScrollingWheelInputMode.QuietGutterPark && movedCursor == null)
                             {
-                                POINT parkTarget = isFullWindow ? GetRegionCenterPoint(selectedRectangle) : GetQuietGutterPoint(selectedRectangle);
-                                movedCursor = EnsureCursorAtTarget(parkTarget, isFullWindow ? "region center" : "quiet gutter");
+                                POINT parkTarget = useCenterTarget ? GetRegionCenterPoint(selectedRectangle) : GetQuietGutterPoint(selectedRectangle);
+                                movedCursor = EnsureCursorAtTarget(parkTarget, useCenterTarget ? "region center" : "quiet gutter");
                                 cursorMovedNow = movedCursor != null;
                             }
 
                             if (scrollBack)
                             {
                                 await WaitForModifiersReleasedAsync(cts.Token);
-                                bool scrolledBack = await SendScrollInputAsync(scrollMethod, reverse: true, null, cts.Token);
+                                bool scrolledBack = await SendScrollInputAsync(scrollMethod, reverse: true, null, wheelInputMode, useCenterTarget, cts.Token);
                                 if (!scrolledBack && !stopRequested)
                                 {
                                     stopReason = "InputBlocked";
@@ -216,6 +220,7 @@ namespace ShareX.ScreenCaptureLib
                             wheelDelta = Math.Clamp(Options.ScrollAmount, 1, 3) * WheelDeltaPerNotch;
                             retriedFirstScroll = false;
                             retriedCenterTarget = isFullWindow;
+                            useCenterTarget = isFullWindow;
                             retriedMidNoMovement = false;
                             retriedMidLowConfidence = false;
                             justBackedUpWheel = false;
@@ -236,7 +241,7 @@ namespace ShareX.ScreenCaptureLib
                                 {
                                     // The page never moved, so frame 1 is still exact; start scrolling with the wheel directly.
                                     await WaitForModifiersReleasedAsync(cts.Token);
-                                    bool sent = await SendScrollInputAsync(scrollMethod, reverse: false, wheelDelta, cts.Token);
+                                    bool sent = await SendScrollInputAsync(scrollMethod, reverse: false, wheelDelta, wheelInputMode, useCenterTarget, cts.Token);
                                     if (!sent && !stopRequested)
                                     {
                                         stopReason = "InputBlocked";
@@ -296,7 +301,7 @@ namespace ShareX.ScreenCaptureLib
                             }
 
                             await WaitForModifiersReleasedAsync(cts.Token);
-                            bool sentAfterBack = await SendScrollInputAsync(scrollMethod, reverse: false, wheelDelta, cts.Token);
+                            bool sentAfterBack = await SendScrollInputAsync(scrollMethod, reverse: false, wheelDelta, wheelInputMode, useCenterTarget, cts.Token);
                             if (!sentAfterBack && !stopRequested)
                             {
                                 stopReason = "InputBlocked";
@@ -350,7 +355,7 @@ namespace ShareX.ScreenCaptureLib
                                     }
 
                                     await WaitForModifiersReleasedAsync(cts.Token);
-                                    bool sentRetry = await SendScrollInputAsync(scrollMethod, reverse: false, wheelDelta, cts.Token);
+                                    bool sentRetry = await SendScrollInputAsync(scrollMethod, reverse: false, wheelDelta, wheelInputMode, useCenterTarget, cts.Token);
                                     if (!sentRetry && !stopRequested)
                                     {
                                         stopReason = "InputBlocked";
@@ -384,13 +389,17 @@ namespace ShareX.ScreenCaptureLib
                                     && scrollMethod == ScrollMethod.MouseWheel && !retriedCenterTarget && !stopRequested)
                                 {
                                     retriedCenterTarget = true;
+                                    useCenterTarget = true;
                                     retriedFirstScroll = false;
                                     DebugHelper.WriteLine($"ScrollingCapture: Quiet gutter gave no movement on first scroll ({stitch.FormatSummary()}); falling back to region center.");
 
-                                    movedCursor = EnsureCursorAtTarget(GetRegionCenterPoint(selectedRectangle), "region center", movedCursor);
+                                    if (wheelInputMode == ScrollingWheelInputMode.QuietGutterPark)
+                                    {
+                                        movedCursor = EnsureCursorAtTarget(GetRegionCenterPoint(selectedRectangle), "region center", movedCursor);
+                                    }
 
                                     await WaitForModifiersReleasedAsync(cts.Token);
-                                    bool sentCenter = await SendScrollInputAsync(scrollMethod, reverse: false, wheelDelta, cts.Token);
+                                    bool sentCenter = await SendScrollInputAsync(scrollMethod, reverse: false, wheelDelta, wheelInputMode, useCenterTarget, cts.Token);
                                     if (!sentCenter && !stopRequested)
                                     {
                                         stopReason = "InputBlocked";
@@ -467,7 +476,7 @@ namespace ShareX.ScreenCaptureLib
                                     wheelDelta = nextDelta;
                                     retriedMidLowConfidence = false;
                                     await WaitForModifiersReleasedAsync(cts.Token);
-                                    bool backedUp = await SendScrollInputAsync(ScrollMethod.MouseWheel, reverse: true, backDelta, cts.Token);
+                                    bool backedUp = await SendScrollInputAsync(ScrollMethod.MouseWheel, reverse: true, backDelta, wheelInputMode, useCenterTarget, cts.Token);
                                     if (!backedUp && !stopRequested)
                                     {
                                         stopReason = "InputBlocked";
@@ -507,7 +516,7 @@ namespace ShareX.ScreenCaptureLib
 
                             justBackedUpWheel = false;
                             await WaitForModifiersReleasedAsync(cts.Token);
-                            bool sentForward = await SendScrollInputAsync(scrollMethod, reverse: false, scrollMethod == ScrollMethod.MouseWheel ? wheelDelta : null, cts.Token);
+                            bool sentForward = await SendScrollInputAsync(scrollMethod, reverse: false, scrollMethod == ScrollMethod.MouseWheel ? wheelDelta : null, wheelInputMode, useCenterTarget, cts.Token);
                             if (!sentForward && !stopRequested)
                             {
                                 stopReason = "InputBlocked";
@@ -631,6 +640,13 @@ namespace ShareX.ScreenCaptureLib
                 && selectedRect.Height >= windowRect.Height - chromeHeightMargin;
         }
 
+        internal static ScrollingWheelInputMode NormalizeWheelInputMode(ScrollingWheelInputMode mode)
+        {
+            return mode == ScrollingWheelInputMode.QuietGutterPark
+                ? ScrollingWheelInputMode.QuietGutterPark
+                : ScrollingWheelInputMode.BlinkWarp;
+        }
+
         private static bool AreScrollModifiersHeld()
         {
             if (!OperatingSystem.IsWindows())
@@ -662,12 +678,12 @@ namespace ShareX.ScreenCaptureLib
             }
         }
 
-        private Task<bool> SendScrollInputAsync(
-            ScrollMethod method, bool reverse, int? wheelDeltaOverride, CancellationToken token)
+        private async Task<bool> SendScrollInputAsync(
+            ScrollMethod method, bool reverse, int? wheelDeltaOverride, ScrollingWheelInputMode wheelInputMode, bool useCenterTarget, CancellationToken token)
         {
             if (stopRequested || token.IsCancellationRequested)
             {
-                return Task.FromResult(false);
+                return false;
             }
 
             bool ok = true;
@@ -676,11 +692,19 @@ namespace ShareX.ScreenCaptureLib
                 case ScrollMethod.MouseWheel:
                 {
                     int delta = Math.Max(MinWheelDelta, wheelDeltaOverride ?? Math.Max(1, Options.ScrollAmount) * WheelDeltaPerNotch);
-                    ok = InputHelpers.SendMouseWheel(reverse ? delta : -delta);
+                    if (wheelInputMode == ScrollingWheelInputMode.BlinkWarp && OperatingSystem.IsWindows())
+                    {
+                        POINT target = useCenterTarget ? GetRegionCenterPoint(selectedRectangle) : GetQuietGutterPoint(selectedRectangle);
+                        ok = await SendBlinkWarpWheelAsync(target, reverse ? delta : -delta, token);
+                    }
+                    else
+                    {
+                        ok = InputHelpers.SendMouseWheel(reverse ? delta : -delta);
+                    }
 
                     if (!ok)
                     {
-                        DebugHelper.WriteLine($"ScrollingCapture: SendInput failed for MouseWheel (reverse={reverse}, delta={delta}); target may be elevated (UIPI) or input blocked.");
+                        DebugHelper.WriteLine($"ScrollingCapture: SetCursorPos/SendInput failed for MouseWheel (mode={wheelInputMode}, reverse={reverse}, delta={delta}); target may be elevated (UIPI) or input blocked.");
                     }
                     break;
                 }
@@ -719,7 +743,37 @@ namespace ShareX.ScreenCaptureLib
                 }
             }
 
-            return Task.FromResult(ok);
+            return ok;
+        }
+
+        private static async Task<bool> SendBlinkWarpWheelAsync(POINT target, int signedDelta, CancellationToken token)
+        {
+            bool hadCursor = NativeMethods.GetCursorPos(out POINT saved);
+            if (!NativeMethods.SetCursorPos(target.X, target.Y))
+            {
+                return false;
+            }
+
+            bool gotWarped = NativeMethods.GetCursorPos(out POINT warpedPos);
+            try
+            {
+                bool ok = InputHelpers.SendMouseWheel(signedDelta);
+                if (ok)
+                {
+                    // Brief pause so Windows' Raw Input Thread routes WM_MOUSEWHEEL to the target before restoring the cursor.
+                    await DelayCancelableAsync(10, token);
+                }
+                return ok;
+            }
+            finally
+            {
+                // Restore the cursor only if the user hasn't actively moved it during the brief settle window.
+                if (hadCursor && (!gotWarped || (NativeMethods.GetCursorPos(out POINT now)
+                    && Math.Abs(now.X - warpedPos.X) <= 2 && Math.Abs(now.Y - warpedPos.Y) <= 2)))
+                {
+                    NativeMethods.SetCursorPos(saved.X, saved.Y);
+                }
+            }
         }
 
         // Parks the cursor at the chosen target point (quiet left gutter for sub-regions, or region center for full windows/fallback).

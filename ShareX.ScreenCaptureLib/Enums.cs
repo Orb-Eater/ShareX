@@ -262,4 +262,10 @@ namespace ShareX.ScreenCaptureLib
         PageDown,
         ScrollMessage
     }
+
+    public enum ScrollingWheelInputMode // Localized
+    {
+        QuietGutterPark,
+        BlinkWarp
+    }
 }

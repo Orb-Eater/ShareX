@@ -608,4 +608,7 @@
   <data name="ScrollingCaptureWindow_Save_tiff_failed" xml:space="preserve">
     <value>Failed to save .tif file</value>
   </data>
+  <data name="ScrollingCaptureWindow_Wheel_input_mode" xml:space="preserve">
+    <value>Wheel cursor mode:</value>
+  </data>
 </root>
