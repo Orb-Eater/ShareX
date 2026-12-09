@@ -155,7 +155,7 @@
 
                             <Grid Grid.Row="1"
                                   ColumnDefinitions="170,*,38"
-                                  RowDefinitions="Auto,Auto,Auto,Auto"
+                                  RowDefinitions="Auto,Auto,Auto,Auto,Auto"
                                   RowSpacing="9"
                                   ColumnSpacing="8">
                                 <TextBlock Classes="option-label" Text="{x:Static localization:Strings.ScrollingCaptureWindow_Start_delay}"/>
@@ -200,6 +200,14 @@
                                            Grid.Column="2"
                                            Classes="option-hint"
                                            Text="{x:Static localization:Strings.ScrollingCaptureWindow_Times}"/>
+
+                                <TextBlock Grid.Row="4"
+                                           Classes="option-label"
+                                           Text="{x:Static localization:Strings.ScrollingCaptureWindow_Wheel_input_mode}"/>
+                                <ComboBox x:Name="WheelInputModeInput"
+                                          Grid.Row="4"
+                                          Grid.Column="1"
+                                          Grid.ColumnSpan="2"/>
                             </Grid>
 
                             <StackPanel Grid.Row="2" Spacing="8">

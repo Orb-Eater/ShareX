@@ -1234,6 +1234,12 @@ namespace ShareX.HelpersLib.Localization {
         public static string ScrollMethod_ScrollMessage {
             get { return ResourceManager.GetString("ScrollMethod_ScrollMessage", resourceCulture); }
         }
+        public static string ScrollingWheelInputMode_BlinkWarp {
+            get { return ResourceManager.GetString("ScrollingWheelInputMode_BlinkWarp", resourceCulture); }
+        }
+        public static string ScrollingWheelInputMode_QuietGutterPark {
+            get { return ResourceManager.GetString("ScrollingWheelInputMode_QuietGutterPark", resourceCulture); }
+        }
         public static string SupportedLanguage_Automatic {
             get { return ResourceManager.GetString("SupportedLanguage_Automatic", resourceCulture); }
         }

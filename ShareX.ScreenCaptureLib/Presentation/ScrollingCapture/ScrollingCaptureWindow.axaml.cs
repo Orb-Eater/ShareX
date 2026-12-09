@@ -100,6 +100,7 @@ public partial class ScrollingCaptureWindow : Window
         }
         RequestedThemeVariant = ThemeManager.GetCurrentTheme();
         ScrollMethodInput.ItemsSource = Helpers.GetLocalizedEnumDescriptions<ScrollMethod>();
+        WheelInputModeInput.ItemsSource = Helpers.GetLocalizedEnumDescriptions<ScrollingWheelInputMode>();
         WindowState = Avalonia.Controls.WindowState.Minimized;
 
         Opened += OnOpened;
@@ -568,6 +569,7 @@ public partial class ScrollingCaptureWindow : Window
         options.AutoScrollTop = AutoScrollTopInput.IsChecked == true;
         options.ScrollDelay = Value(ScrollDelayInput);
         options.ScrollMethod = (ScrollMethod)Math.Max(0, ScrollMethodInput.SelectedIndex);
+        options.WheelInputMode = ScrollingCaptureManager.NormalizeWheelInputMode((ScrollingWheelInputMode)WheelInputModeInput.SelectedIndex);
         options.ScrollAmount = Value(ScrollAmountInput);
         options.AutoUpload = AutoUploadInput.IsChecked == true;
         options.ShowRegion = ShowRegionInput.IsChecked == true;
@@ -585,6 +587,7 @@ public partial class ScrollingCaptureWindow : Window
         AutoScrollTopInput.IsChecked = options.AutoScrollTop;
         ScrollDelayInput.Value = options.ScrollDelay;
         ScrollMethodInput.SelectedIndex = (int)options.ScrollMethod;
+        WheelInputModeInput.SelectedIndex = (int)ScrollingCaptureManager.NormalizeWheelInputMode(options.WheelInputMode);
         ScrollAmountInput.Value = options.ScrollAmount;
         AutoUploadInput.IsChecked = options.AutoUpload;
         ShowRegionInput.IsChecked = options.ShowRegion;
