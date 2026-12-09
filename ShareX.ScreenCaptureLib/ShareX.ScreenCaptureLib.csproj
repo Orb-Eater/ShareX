@@ -3,6 +3,7 @@
     <TargetFramework>net11.0-windows</TargetFramework>
     <OutputType>Library</OutputType>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <DefineConstants>$(DefineConstants);SHAREX_REAL_DXGI</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="ShareX" />

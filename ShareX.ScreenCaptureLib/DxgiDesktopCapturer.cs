@@ -316,25 +316,28 @@ public static unsafe partial class DxgiDesktopCapturer
     // reset at the start of every capture, since a cursor scheme change keeps the system cursor handles.
     private static IntPtr _cursorExtentHandle;
     private static Rectangle _cursorExtent;
-    // Whether the bitmap size, doubled, covers how big Windows draws the cursor in this capture (see ResetCursorExtentLocked).
+    // Whether cursor bitmap extent trust has been evaluated in this capture (lazy two-answer agreement).
+    private static bool _cursorExtentTrustEvaluated;
+    // Whether the bitmap size, doubled, covers how big Windows draws the cursor in this capture (see EnsureCursorExtentTrustedLocked).
     private static bool _cursorImageExtentTrusted;
 
-    [DllImport("user32.dll")]
-    private static extern uint GetDpiForSystem();
+    [LibraryImport("user32.dll")]
+    private static partial uint GetDpiForSystem();
 
+    [LibraryImport("shcore.dll")]
+    private static partial int GetDpiForMonitor(IntPtr monitor, int dpiType, out uint dpiX, out uint dpiY);
+
+#if !SHAREX_REAL_DXGI
     [DllImport("user32.dll")]
     private static extern bool EnumDisplayMonitors(IntPtr dc, IntPtr clip, MonitorEnumCallback callback, IntPtr data);
 
     private delegate bool MonitorEnumCallback(IntPtr monitor, IntPtr dc, IntPtr bounds, IntPtr data);
-
-    [DllImport("shcore.dll")]
-    private static extern int GetDpiForMonitor(IntPtr monitor, int dpiType, out uint dpiX, out uint dpiY);
+#endif
 
     /// <summary>
-    /// Start of a capture: forget the cached cursor extent, and decide whether the cursor's bitmap size can be trusted.
-    /// GetIconInfo reports the normal bitmap (32 px at the system DPI) even when the accessibility pointer size draws it
-    /// up to 8 times bigger, and a screen above twice the system DPI draws it scaled up too. In either case the rule
-    /// keeps the 256 px square. Caller holds <see cref="SyncLock"/>.
+    /// Start of a capture: forget the cached cursor extent and defer cursor-size/DPI trust evaluation until
+    /// <see cref="TryQueryCursorMayBeOnOutput"/> observes a disagreement between the raw bitmap extent and the
+    /// 256 px safety square. Caller holds <see cref="SyncLock"/>.
     /// </summary>
     private static int _cachedDpiGeneration = -1;
     private static bool _cachedDpiWithinScale;
@@ -343,29 +346,72 @@ public static unsafe partial class DxgiDesktopCapturer
     {
         _cursorExtentHandle = IntPtr.Zero;
         _cursorExtent = Rectangle.Empty;
+        _cursorExtentTrustEvaluated = false;
+        _cursorImageExtentTrusted = false;
+    }
+
+    /// <summary>
+    /// Decides whether the cursor's bitmap size can be trusted for this capture.
+    /// GetIconInfo reports the normal bitmap (32 px at the system DPI) even when the accessibility pointer size draws it
+    /// up to 8 times bigger, and a screen above twice the system DPI draws it scaled up too. In either case the rule
+    /// keeps the 256 px square. Caller holds <see cref="SyncLock"/>.
+    /// </summary>
+    private static bool EnsureCursorExtentTrustedLocked()
+    {
+        if (_cursorExtentTrustEvaluated) return _cursorImageExtentTrusted;
+        _cursorExtentTrustEvaluated = true;
         _cursorImageExtentTrusted = false;
         if (CursorInfoOverride != null)
         {
-            return;
+            return false;
         }
 
         try
         {
+#if SHAREX_REAL_DXGI
+            if (!CursorData.TryGetCursorSizeMultiplierStrict(out float mult) || mult > 1f)
+            {
+                return false;
+            }
+#else
             if (CursorData.GetCursorSizeMultiplier() > 1f)
             {
-                return;
+                return false;
             }
+#endif
 
+            bool canCacheDpi = Volatile.Read(ref _systemEventsState) == 2;
             int gen = Volatile.Read(ref _generation);
-            if (_cachedDpiGeneration == gen)
+            if (canCacheDpi && _cachedDpiGeneration == gen)
             {
                 _cursorImageExtentTrusted = _cachedDpiWithinScale;
-                return;
+                return _cursorImageExtentTrusted;
             }
 
             uint systemDpi = GetDpiForSystem();
             uint maxDpi = 0;
             bool allRead = true;
+
+#if SHAREX_REAL_DXGI
+            GdiMonitorInventory.MonitorEntry* stackBuf = stackalloc GdiMonitorInventory.MonitorEntry[GdiMonitorInventory.StackMonitorCapacity];
+            if (GdiMonitorInventory.TryRead(stackBuf, GdiMonitorInventory.StackMonitorCapacity, out int count, out bool overflowed))
+            {
+                allRead = ReadMaxMonitorDpiPtr(stackBuf, count, out maxDpi);
+            }
+            else if (overflowed)
+            {
+                GdiMonitorInventory.MonitorEntry[] heapBuf = new GdiMonitorInventory.MonitorEntry[GdiMonitorInventory.FallbackMonitorCapacity];
+                fixed (GdiMonitorInventory.MonitorEntry* ptr = heapBuf)
+                {
+                    allRead = GdiMonitorInventory.TryRead(ptr, heapBuf.Length, out count, out _) &&
+                        ReadMaxMonitorDpiPtr(ptr, count, out maxDpi);
+                }
+            }
+            else
+            {
+                allRead = false;
+            }
+#else
             EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (monitor, _, _, _) =>
             {
                 if (GetDpiForMonitor(monitor, 0, out uint dpiX, out _) == 0 && dpiX > 0)
@@ -379,19 +425,42 @@ public static unsafe partial class DxgiDesktopCapturer
 
                 return true;
             }, IntPtr.Zero);
+#endif
 
             bool trusted = allRead && systemDpi > 0 && maxDpi > 0 && maxDpi <= systemDpi * CursorImageScale;
-            if (allRead && systemDpi > 0 && maxDpi > 0)
+            if (canCacheDpi && allRead && systemDpi > 0 && maxDpi > 0)
             {
                 _cachedDpiWithinScale = trusted;
                 _cachedDpiGeneration = gen;
             }
             _cursorImageExtentTrusted = trusted;
+            return trusted;
         }
         catch
         {
             _cursorImageExtentTrusted = false;
+            return false;
         }
+
+#if SHAREX_REAL_DXGI
+        static bool ReadMaxMonitorDpiPtr(GdiMonitorInventory.MonitorEntry* monitors, int count, out uint maxDpi)
+        {
+            maxDpi = 0;
+            bool allOk = count > 0;
+            for (int i = 0; i < count; i++)
+            {
+                if (GetDpiForMonitor(monitors[i].Handle, 0, out uint dpiX, out _) == 0 && dpiX > 0)
+                {
+                    if (dpiX > maxDpi) maxDpi = dpiX;
+                }
+                else
+                {
+                    allOk = false;
+                }
+            }
+            return allOk;
+        }
+#endif
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -464,6 +533,26 @@ public static unsafe partial class DxgiDesktopCapturer
     /// visible on every output that does not hold it, so the square sent captures with the cursor near a screen edge to
     /// the slow GDI path for nothing.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool ComputeFallbackCursorHit(Point pos, Rectangle outputBounds) =>
+        (long)pos.X - CursorSafetyMargin < outputBounds.Right &&
+        (long)pos.X + CursorSafetyMargin > outputBounds.Left &&
+        (long)pos.Y - CursorSafetyMargin < outputBounds.Bottom &&
+        (long)pos.Y + CursorSafetyMargin > outputBounds.Top;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool ComputeTrustedCursorHit(Point pos, Rectangle rawExtent, Rectangle outputBounds)
+    {
+        // Both the bitmap's own size and the doubled one, scaled around the hotspot: a hotspot outside the bitmap
+        // would otherwise move one edge inward when doubled.
+        long tLeft = (long)pos.X + Math.Min(rawExtent.Left, (long)rawExtent.Left * CursorImageScale) - CursorImageMargin;
+        long tTop = (long)pos.Y + Math.Min(rawExtent.Top, (long)rawExtent.Top * CursorImageScale) - CursorImageMargin;
+        long tRight = (long)pos.X + Math.Max(rawExtent.Right, (long)rawExtent.Right * CursorImageScale) + CursorImageMargin;
+        long tBottom = (long)pos.Y + Math.Max(rawExtent.Bottom, (long)rawExtent.Bottom * CursorImageScale) + CursorImageMargin;
+        return tLeft < outputBounds.Right && tRight > outputBounds.Left &&
+            tTop < outputBounds.Bottom && tBottom > outputBounds.Top;
+    }
+
     private static bool TryQueryCursorMayBeOnOutput(Rectangle outputBounds)
     {
         Func<(bool IsVisible, Point Position)?>? overrideFn = CursorInfoOverride;
@@ -479,7 +568,7 @@ public static unsafe partial class DxgiDesktopCapturer
         }
         else
         {
-            Win32CursorInfo info = new() { cbSize = Marshal.SizeOf<Win32CursorInfo>() };
+            Win32CursorInfo info = new() { cbSize = Unsafe.SizeOf<Win32CursorInfo>() };
             if (!GetCursorInfo(ref info)) return true;
             isVisible = (info.flags & CURSOR_SHOWING) != 0;
             pos = new Point(info.ptScreenPos.X, info.ptScreenPos.Y);
@@ -488,40 +577,38 @@ public static unsafe partial class DxgiDesktopCapturer
 
         if (!isVisible) return false;
 
-        long left, top, right, bottom;
-        Rectangle extent = GetCursorExtentLocked(cursorHandle);
-        if (extent.IsEmpty)
+        // Answer 1: untrusted 256 px safety square.
+        bool fallbackHit = ComputeFallbackCursorHit(pos, outputBounds);
+
+        if (cursorHandle == IntPtr.Zero || (_cursorExtentTrustEvaluated && !_cursorImageExtentTrusted))
         {
-            left = (long)pos.X - CursorSafetyMargin;
-            top = (long)pos.Y - CursorSafetyMargin;
-            right = (long)pos.X + CursorSafetyMargin;
-            bottom = (long)pos.Y + CursorSafetyMargin;
-        }
-        else
-        {
-            // Both the bitmap's own size and the doubled one, scaled around the hotspot: a hotspot outside the bitmap
-            // would otherwise move one edge inward when doubled.
-            left = (long)pos.X + Math.Min(extent.Left, (long)extent.Left * CursorImageScale) - CursorImageMargin;
-            top = (long)pos.Y + Math.Min(extent.Top, (long)extent.Top * CursorImageScale) - CursorImageMargin;
-            right = (long)pos.X + Math.Max(extent.Right, (long)extent.Right * CursorImageScale) + CursorImageMargin;
-            bottom = (long)pos.Y + Math.Max(extent.Bottom, (long)extent.Bottom * CursorImageScale) + CursorImageMargin;
+            return fallbackHit;
         }
 
-        return left < outputBounds.Right && right > outputBounds.Left &&
-            top < outputBounds.Bottom && bottom > outputBounds.Top;
+        // Answer 2: cursor bitmap extent (cached per handle per capture; zero Registry/shcore calls).
+        Rectangle rawExtent = GetRawCursorExtentLocked(cursorHandle);
+        if (rawExtent.IsEmpty)
+        {
+            return fallbackHit;
+        }
+
+        bool trustedHit = ComputeTrustedCursorHit(pos, rawExtent, outputBounds);
+
+        // Two-answer agreement: if both paths agree, trust value cannot change the result -> skip Registry & shcore.dll.
+        if (trustedHit == fallbackHit)
+        {
+            return fallbackHit;
+        }
+
+        return EnsureCursorExtentTrustedLocked() ? trustedHit : fallbackHit;
     }
 
     /// <summary>
     /// The cursor image's rectangle relative to its hotspot (Empty when unknown), cached per cursor handle. Caller holds
     /// <see cref="SyncLock"/>.
     /// </summary>
-    private static Rectangle GetCursorExtentLocked(IntPtr cursorHandle)
+    private static Rectangle GetRawCursorExtentLocked(IntPtr cursorHandle)
     {
-        if (cursorHandle == IntPtr.Zero || !_cursorImageExtentTrusted)
-        {
-            return Rectangle.Empty;
-        }
-
         if (cursorHandle == _cursorExtentHandle)
         {
             return _cursorExtent;
@@ -639,12 +726,14 @@ public static unsafe partial class DxgiDesktopCapturer
         IDirectRingPngSink sink, Func<Rectangle, Func<Rectangle, uint[], bool>, bool>? prepareCursor = null)
     {
         long lockStart = Stopwatch.GetTimestamp();
+        bool hookSystemEventsAfterLock = false;
+        bool result;
         lock (SyncLock)
         {
             LinkWork work = _work = new LinkWork(MsSince(lockStart));
             try
             {
-                return TryCaptureToDirectRingPngCore(rect, out cancelRequest, out dxgiAcquireFailed, sink, prepareCursor);
+                result = TryCaptureToDirectRingPngCore(rect, out cancelRequest, out dxgiAcquireFailed, sink, prepareCursor, out hookSystemEventsAfterLock);
             }
             finally
             {
@@ -652,9 +741,15 @@ public static unsafe partial class DxgiDesktopCapturer
                 _work = null;
             }
         }
+        if (hookSystemEventsAfterLock)
+        {
+            EnsureSystemEventsHookedAsync();
+        }
+        return result;
     }
 
     private static long _rtTopo, _rtAcq, _rtBegin, _rtSlot0, _rtSlot12, _rtCursor, _rtMap0, _rtMapTotal, _rtReclaim, _rtUnmapCopy, _rtDrain, _rtFrozen, _rtEarlyUnmap, _rtFinalUnmap, _rtMarkDone;
+    private static long _rtS05, _rtS06, _rtS07, _rtS08;
     private static int _rtGroups, _rtBands, _rtSlotH, _rtSlot0Created;
     internal static long LastMarkCompletedEndTimestamp { get; private set; }
 
@@ -665,16 +760,19 @@ public static unsafe partial class DxgiDesktopCapturer
                $"topo={_rtTopo * f:F2} acq={_rtAcq * f:F2} beg={_rtBegin * f:F2} s0={_rtSlot0 * f:F2} " +
                $"s12={_rtSlot12 * f:F2} cur={_rtCursor * f:F2} map0={_rtMap0 * f:F2} mapAll={_rtMapTotal * f:F2} " +
                $"recl={_rtReclaim * f:F2} ucopy={_rtUnmapCopy * f:F2} drain={_rtDrain * f:F2} frz={_rtFrozen * f:F2} | " +
-               $"eunm={_rtEarlyUnmap * f:F2} funm={_rtFinalUnmap * f:F2} mk={_rtMarkDone * f:F2}";
+               $"eunm={_rtEarlyUnmap * f:F2} funm={_rtFinalUnmap * f:F2} mk={_rtMarkDone * f:F2} | " +
+               $"s05={_rtS05 * f:F2} s06={_rtS06 * f:F2} s07={_rtS07 * f:F2} s08={_rtS08 * f:F2}";
     }
 
     private static bool TryCaptureToDirectRingPngCore(Rectangle rect, out bool cancelRequest, out bool dxgiAcquireFailed,
-        IDirectRingPngSink sink, Func<Rectangle, Func<Rectangle, uint[], bool>, bool>? prepareCursor)
+        IDirectRingPngSink sink, Func<Rectangle, Func<Rectangle, uint[], bool>, bool>? prepareCursor, out bool hookSystemEventsAfterLock)
     {
         long tEntry = Stopwatch.GetTimestamp();
         cancelRequest = false;
         dxgiAcquireFailed = false;
+        hookSystemEventsAfterLock = false;
         _rtTopo = _rtAcq = _rtBegin = _rtSlot0 = _rtSlot12 = _rtCursor = _rtMap0 = _rtMapTotal = _rtReclaim = _rtUnmapCopy = _rtDrain = _rtFrozen = _rtEarlyUnmap = _rtFinalUnmap = _rtMarkDone = 0;
+        _rtS05 = _rtS06 = _rtS07 = _rtS08 = 0;
         _rtGroups = _rtBands = _rtSlotH = _rtSlot0Created = 0;
         if (!OperatingSystem.IsWindows() || sink == null ||
             rect.Width <= 0 || rect.Height <= 0 || rect.Width > 16384 ||
@@ -684,24 +782,36 @@ public static unsafe partial class DxgiDesktopCapturer
         }
 
         LastRefusal = "";
+        long tS05 = Stopwatch.GetTimestamp();
         ResetCursorExtentLocked();
+        _rtS05 = Stopwatch.GetTimestamp() - tS05;
         if (_shutdown || DeviceBeingMadeLocked()) return false;
         int generation = Volatile.Read(ref _generation);
         List<OutputSlot>? layoutOnFailure = null;
         bool anyTileCopied = false;
         try
         {
-            if (!EnsureTopologyLocked(out bool freshlyEnumerated) || _outputs.Count == 0)
+            bool topoOk = EnsureTopologyLocked(out bool freshlyEnumerated, deferSystemEvents: true, out long s06Ticks, out long s07Ticks);
+            _rtS06 = s06Ticks;
+            _rtS07 = s07Ticks;
+            if (!topoOk || _outputs.Count == 0)
             {
                 LastRefusal = "no screens to duplicate";
                 return false;
             }
+            if (!freshlyEnumerated && Volatile.Read(ref _systemEventsState) == 0)
+            {
+                hookSystemEventsAfterLock = true;
+            }
 
             List<OutputSlot> intersecting = FindIntersectingOutputsLocked(rect);
             if (intersecting.Count == 0) return false;
-            if (freshlyEnumerated
-                ? !GdiMonitorInventoryMatches(rect, intersecting)
-                : !LiveLayoutMatchesLocked(rect, intersecting))
+            long tS08 = Stopwatch.GetTimestamp();
+            bool layoutOk = freshlyEnumerated
+                ? GdiMonitorInventoryMatches(rect, intersecting)
+                : LiveLayoutMatchesLocked(rect, intersecting);
+            _rtS08 = Stopwatch.GetTimestamp() - tS08;
+            if (!layoutOk)
             {
                 LastRefusal = "screen layout changed";
                 DisposeAllLocked();
@@ -1892,11 +2002,14 @@ public static unsafe partial class DxgiDesktopCapturer
     public static void TrimIdle(bool keepLink = false)
     {
         if (!OperatingSystem.IsWindows()) return;
+        bool shouldHook = false;
         lock (SyncLock)
         {
+            shouldHook = _topologyInitialized && !_shutdown;
             if (_shutdown || Volatile.Read(ref _liveSnapshotCount) > 0)
             {
-                return;
+                // Return after releasing lock; if topology was initialized and a snapshot is live, hook check still runs below.
+                goto AfterLock;
             }
 
             _linkCloseCount++;
@@ -1921,6 +2034,12 @@ public static unsafe partial class DxgiDesktopCapturer
             }
 
             Interlocked.Increment(ref _trimIdleCount);
+        }
+
+    AfterLock:
+        if (shouldHook)
+        {
+            EnsureSystemEventsHookedAsync();
         }
     }
 
@@ -2348,19 +2467,20 @@ public static unsafe partial class DxgiDesktopCapturer
     public static void Shutdown()
     {
         if (!OperatingSystem.IsWindows()) return;
+        bool detachSystemEvents;
         lock (SyncLock)
         {
-            _shutdown = true;
+            Volatile.Write(ref _shutdown, true);
             _cachedDpiGeneration = -1;
             ClearBufferPools();
-            if (_listening)
+            if (_processExitHooked)
             {
-                SystemEvents.SessionSwitch -= OnSessionSwitch;
-                SystemEvents.PowerModeChanged -= OnPowerModeChanged;
-                SystemEvents.DisplaySettingsChanged -= Invalidate;
                 AppDomain.CurrentDomain.ProcessExit -= OnProcessExit;
-                _listening = false;
+                _processExitHooked = false;
             }
+            // State 2 -> 3: Shutdown detaches below (outside SyncLock).
+            // State 1 -> 3: SubscribeSystemEventsWorker sees _shutdown / CAS!=1 under SyncLock and detaches itself.
+            detachSystemEvents = Interlocked.Exchange(ref _systemEventsState, 3) == 2;
             DisposeAllLocked();
             if (_producerPollTimer != IntPtr.Zero && _producerPollTimer != new IntPtr(-1))
             {
@@ -2368,12 +2488,129 @@ public static unsafe partial class DxgiDesktopCapturer
             }
             _producerPollTimer = IntPtr.Zero;
         }
+
+        if (detachSystemEvents)
+        {
+            DetachSystemEventsQuietly(session: true, power: true, display: true);
+        }
     }
 
     private static int _generation;
     internal static int DisplayGeneration => Volatile.Read(ref _generation);
     private static int _topologyGeneration;
-    private static bool _listening;
+    private static bool _processExitHooked; // guarded by SyncLock
+    // 0 = unsubscribed, 1 = async subscribing in flight, 2 = subscribed, 3 = shutdown (terminal)
+    private static int _systemEventsState;
+    private static long _topoBiasedMs;
+    private static ulong _topoUnbiased100ns;
+    private static bool _hasTopoTimeStamp;
+    private const long MissedResumeThresholdMs = 1000;
+
+    [LibraryImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool QueryUnbiasedInterruptTime(out ulong unbiasedTime);
+
+    internal static bool HasMissedResumeDrift(
+        bool hasTopoTimeStamp, long topoBiasedMs, ulong topoUnbiased100ns,
+        bool querySucceeded, long nowBiasedMs, ulong nowUnbiased100ns)
+    {
+        if (!hasTopoTimeStamp || !querySucceeded || nowUnbiased100ns < topoUnbiased100ns)
+        {
+            return true;
+        }
+
+        long biasedElapsedMs = nowBiasedMs - topoBiasedMs;
+        long unbiasedElapsedMs = (long)((nowUnbiased100ns - topoUnbiased100ns) / 10_000UL);
+        return biasedElapsedMs - unbiasedElapsedMs >= MissedResumeThresholdMs;
+    }
+
+    public static void EnsureSystemEventsHookedAsync()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        if (Volatile.Read(ref _shutdown)) return;
+        if (Interlocked.CompareExchange(ref _systemEventsState, 1, 0) != 0) return;
+
+        bool queued = false;
+        try
+        {
+            queued = ThreadPool.UnsafeQueueUserWorkItem(
+                static _ => SubscribeSystemEventsWorker(), (object?)null, preferLocal: false);
+        }
+        catch
+        {
+            queued = false;
+        }
+
+        if (!queued)
+        {
+            Interlocked.CompareExchange(ref _systemEventsState, 0, 1);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void SubscribeSystemEventsWorker()
+    {
+        if (Volatile.Read(ref _shutdown))
+        {
+            Interlocked.CompareExchange(ref _systemEventsState, 0, 1);
+            return;
+        }
+
+        bool hookedSession = false, hookedPower = false, hookedDisplay = false;
+        try
+        {
+            SystemEvents.SessionSwitch += OnSessionSwitch;
+            hookedSession = true;
+            SystemEvents.PowerModeChanged += OnPowerModeChanged;
+            hookedPower = true;
+            SystemEvents.DisplaySettingsChanged += Invalidate;
+            hookedDisplay = true;
+        }
+        catch
+        {
+            DetachSystemEventsQuietly(hookedSession, hookedPower, hookedDisplay);
+            Interlocked.CompareExchange(ref _systemEventsState, 0, 1);
+            return;
+        }
+
+        bool mustUnsubscribe = false;
+        lock (SyncLock)
+        {
+            if (_shutdown || Interlocked.CompareExchange(ref _systemEventsState, 2, 1) != 1)
+            {
+                mustUnsubscribe = true;
+            }
+            else
+            {
+                _cachedDpiGeneration = -1;
+                if (_topologyInitialized)
+                {
+                    bool queryOk = QueryUnbiasedInterruptTime(out ulong nowUnbiased100ns);
+                    bool missedResume = HasMissedResumeDrift(
+                        _hasTopoTimeStamp, _topoBiasedMs, _topoUnbiased100ns,
+                        queryOk, Environment.TickCount64, nowUnbiased100ns);
+
+                    if (missedResume || _factory == null || !_factory.IsCurrent || HasRemovedAdapterDeviceLocked())
+                    {
+                        Interlocked.Increment(ref _generation);
+                    }
+                }
+            }
+        }
+
+        if (mustUnsubscribe)
+        {
+            DetachSystemEventsQuietly(hookedSession, hookedPower, hookedDisplay);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void DetachSystemEventsQuietly(bool session, bool power, bool display)
+    {
+        if (session) { try { SystemEvents.SessionSwitch -= OnSessionSwitch; } catch { } }
+        if (power) { try { SystemEvents.PowerModeChanged -= OnPowerModeChanged; } catch { } }
+        if (display) { try { SystemEvents.DisplaySettingsChanged -= Invalidate; } catch { } }
+    }
 
     // A screen was added, removed, moved or changed mode: the screens are read again (and every device made again).
     private static void Invalidate(object? sender, EventArgs args) => Interlocked.Increment(ref _generation);
@@ -2400,16 +2637,57 @@ public static unsafe partial class DxgiDesktopCapturer
 
     private static void OnProcessExit(object? sender, EventArgs args) => Shutdown();
 
-    private static bool EnsureTopologyLocked(out bool freshlyEnumerated)
+    // Isolated NoInlining helper so R2R fixup of EnsureTopologyLocked never eagerly loads Microsoft.Win32.SystemEvents.dll
+    // when deferSystemEvents is true on cold Shot #1.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void SubscribeSystemEventsSyncLocked(out long s06Ticks)
     {
-        freshlyEnumerated = false;
-        if (!_listening)
+        long tS06 = Stopwatch.GetTimestamp();
+        try
         {
             SystemEvents.SessionSwitch += OnSessionSwitch;
             SystemEvents.PowerModeChanged += OnPowerModeChanged;
             SystemEvents.DisplaySettingsChanged += Invalidate;
+        }
+        catch
+        {
+            DetachSystemEventsQuietly(session: true, power: true, display: true);
+            Interlocked.CompareExchange(ref _systemEventsState, 0, 2);
+            throw;
+        }
+        s06Ticks = Stopwatch.GetTimestamp() - tS06;
+        _cachedDpiGeneration = -1;
+        if (_topologyInitialized)
+        {
+            bool queryOk = QueryUnbiasedInterruptTime(out ulong nowUnbiased100ns);
+            if (HasMissedResumeDrift(
+                _hasTopoTimeStamp, _topoBiasedMs, _topoUnbiased100ns,
+                queryOk, Environment.TickCount64, nowUnbiased100ns))
+            {
+                Interlocked.Increment(ref _generation);
+            }
+        }
+    }
+
+    private static bool EnsureTopologyLocked(out bool freshlyEnumerated) =>
+        EnsureTopologyLocked(out freshlyEnumerated, deferSystemEvents: false, out _, out _);
+
+    private static bool EnsureTopologyLocked(out bool freshlyEnumerated, bool deferSystemEvents, out long s06Ticks, out long s07Ticks)
+    {
+        freshlyEnumerated = false;
+        s06Ticks = 0;
+        s07Ticks = 0;
+        if (_shutdown) return false;
+
+        if (!_processExitHooked)
+        {
             AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
-            _listening = true;
+            _processExitHooked = true;
+        }
+
+        if (!deferSystemEvents && Interlocked.CompareExchange(ref _systemEventsState, 2, 0) == 0)
+        {
+            SubscribeSystemEventsSyncLocked(out s06Ticks);
         }
         int generation = Volatile.Read(ref _generation);
         if (generation == _topologyGeneration && _topologyInitialized &&
@@ -2476,6 +2754,12 @@ public static unsafe partial class DxgiDesktopCapturer
 
         _topologyGeneration = generation;
         _topologyInitialized = true;
+        if (Volatile.Read(ref _systemEventsState) != 2)
+        {
+            _topoBiasedMs = Environment.TickCount64;
+            _hasTopoTimeStamp = QueryUnbiasedInterruptTime(out _topoUnbiased100ns);
+        }
+        s07Ticks = Stopwatch.GetTimestamp() - readStart;
         if (_work is { } readWork)
         {
             readWork.ScreensMs += MsSince(readStart);
@@ -2539,6 +2823,25 @@ public static unsafe partial class DxgiDesktopCapturer
 
     private static bool GdiMonitorInventoryMatches(Rectangle rect, List<OutputSlot> contributing)
     {
+#if SHAREX_REAL_DXGI
+        GdiMonitorInventory.MonitorEntry* stackBuf = stackalloc GdiMonitorInventory.MonitorEntry[GdiMonitorInventory.StackMonitorCapacity];
+        if (GdiMonitorInventory.TryRead(stackBuf, GdiMonitorInventory.StackMonitorCapacity, out int count, out bool overflowed))
+        {
+            return GdiMonitorInventoryMatchesPtr(rect, contributing, stackBuf, count);
+        }
+        if (overflowed)
+        {
+            GdiMonitorInventory.MonitorEntry[] heapBuf = new GdiMonitorInventory.MonitorEntry[GdiMonitorInventory.FallbackMonitorCapacity];
+            fixed (GdiMonitorInventory.MonitorEntry* ptr = heapBuf)
+            {
+                if (GdiMonitorInventory.TryRead(ptr, heapBuf.Length, out count, out _))
+                {
+                    return GdiMonitorInventoryMatchesPtr(rect, contributing, ptr, count);
+                }
+            }
+        }
+        return false;
+#else
         var monitors = GdiMonitorInventory.Read();
         if (monitors == null) return false;
         var live = monitors.FindAll(m => m.Bounds.IntersectsWith(rect));
@@ -2546,7 +2849,50 @@ public static unsafe partial class DxgiDesktopCapturer
             slot.Bounds == monitor.Bounds && string.Equals(slot.DeviceName, monitor.DeviceName, StringComparison.OrdinalIgnoreCase);
         return live.TrueForAll(m => contributing.Exists(slot => SameMonitor(slot, m))) &&
             contributing.TrueForAll(slot => live.Exists(m => SameMonitor(slot, m)));
+#endif
     }
+
+#if SHAREX_REAL_DXGI
+    private static bool GdiMonitorInventoryMatchesPtr(
+        Rectangle rect, List<OutputSlot> contributing, GdiMonitorInventory.MonitorEntry* monitors, int count)
+    {
+        for (int i = 0; i < count; i++)
+        {
+            GdiMonitorInventory.MonitorEntry* m = monitors + i;
+            if (!m->Bounds.IntersectsWith(rect)) continue;
+            bool matched = false;
+            for (int j = 0; j < contributing.Count; j++)
+            {
+                OutputSlot slot = contributing[j];
+                if (slot.Bounds == m->Bounds && GdiMonitorInventory.DeviceNameEquals(m, slot.DeviceName))
+                {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) return false;
+        }
+
+        for (int j = 0; j < contributing.Count; j++)
+        {
+            OutputSlot slot = contributing[j];
+            bool matched = false;
+            for (int i = 0; i < count; i++)
+            {
+                GdiMonitorInventory.MonitorEntry* m = monitors + i;
+                if (!m->Bounds.IntersectsWith(rect)) continue;
+                if (slot.Bounds == m->Bounds && GdiMonitorInventory.DeviceNameEquals(m, slot.DeviceName))
+                {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) return false;
+        }
+
+        return true;
+    }
+#endif
 
     private static bool AreDisjoint(Rectangle rect, List<OutputSlot> slots)
     {
@@ -4490,6 +4836,7 @@ public static unsafe partial class DxgiDesktopCapturer
         _factory?.Dispose();
         _factory = null;
         _topologyInitialized = false;
+        _hasTopoTimeStamp = false;
     }
 
     internal sealed class AdapterSession(IDXGIAdapter1 adapter)

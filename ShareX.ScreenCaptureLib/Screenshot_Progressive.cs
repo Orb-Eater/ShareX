@@ -80,6 +80,7 @@ namespace ShareX.ScreenCaptureLib
             System.Runtime.InteropServices.GCHandle pinnedCursorHandle = default;
             DirectRingPngSinkAdapter adapter = new(directRing, beforeBegin);
             long dxgiStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            bool captured = false;
             try
             {
                 Func<Rectangle, Func<Rectangle, uint[], bool>, bool>? prepareCursor = CaptureCursor
@@ -124,7 +125,7 @@ namespace ShareX.ScreenCaptureLib
                     }
                     : null;
 
-                bool captured = DxgiDesktopCapturer.TryCaptureToDirectRingPng(bounds, out cancelRequest, out dxgiAcquireFailed, adapter, prepareCursor);
+                captured = DxgiDesktopCapturer.TryCaptureToDirectRingPng(bounds, out cancelRequest, out dxgiAcquireFailed, adapter, prepareCursor);
                 LastS21LogStartTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
                 if (captured)
                 {
@@ -148,6 +149,11 @@ namespace ShareX.ScreenCaptureLib
                 directRing.ClearCursorOverlay();
                 if (pinnedCursorHandle.IsAllocated) pinnedCursorHandle.Free();
                 cursorBmp?.Dispose();
+                if (!captured && OperatingSystem.IsWindows())
+                {
+                    DxgiDesktopCapturer.EnsureSystemEventsHookedAsync();
+                    CursorData.FlushDeferredUserPreferenceHook();
+                }
             }
         }
 

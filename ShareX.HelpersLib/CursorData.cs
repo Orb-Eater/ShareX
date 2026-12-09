@@ -33,7 +33,7 @@ using System.Threading;
 
 namespace ShareX.HelpersLib
 {
-    public class CursorData
+    public partial class CursorData
     {
         public IntPtr Handle { get; private set; }
         public Point Position { get; private set; }
@@ -138,11 +138,46 @@ namespace ShareX.HelpersLib
             }
         }
 
-        private static float _cachedSizeMultiplier = 1f;
+        private static partial class NativeReg
+        {
+            internal static readonly IntPtr HKEY_CURRENT_USER = unchecked((IntPtr)(int)0x80000001);
+            internal const uint RRF_RT_REG_DWORD = 0x00000010;
+            internal const int ERROR_SUCCESS = 0;
+            internal const int ERROR_FILE_NOT_FOUND = 2;
+            internal const int ERROR_PATH_NOT_FOUND = 3;
+
+            [LibraryImport("advapi32.dll", StringMarshalling = StringMarshalling.Utf16)]
+            internal static partial int RegGetValueW(
+                IntPtr hkey, string lpSubKey, string lpValue, uint dwFlags,
+                out uint pdwType, out uint pvData, ref uint pcbData);
+        }
+
+        // Low 32 bits = BitConverter.SingleToUInt32Bits(multiplier); bit 32 = trusted (1 = valid DWORD or absent, 0 = wrong-type/error).
+        private static long _cachedMultiplierPacked = PackMultiplier(1f, trusted: true);
         private static long _cachedSizeMultiplierUntilTicks;
         // 0 = unstarted, 1 = subscription queued, 2 = subscribed
         private static int _userPrefHooked;
+        // Set when cursor size multiplier was read while _userPrefHooked == 0, so FlushDeferredUserPreferenceHook() only
+        // hooks SystemEvents when cursor size was actually queried (never on CaptureCursor == false captures).
+        private static int _userPrefHookNeeded;
 
+        private static long PackMultiplier(float mult, bool trusted) =>
+            (long)BitConverter.SingleToUInt32Bits(mult) | (trusted ? (1L << 32) : 0L);
+
+        internal static void FlushDeferredUserPreferenceHook()
+        {
+            if (!OperatingSystem.IsWindows() || Volatile.Read(ref _userPrefHooked) != 0)
+            {
+                return;
+            }
+
+            if (Interlocked.Exchange(ref _userPrefHookNeeded, 0) != 0)
+            {
+                EnsureUserPreferenceHookAsync();
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
         private static void EnsureUserPreferenceHookAsync()
         {
             if (!OperatingSystem.IsWindows() || Interlocked.CompareExchange(ref _userPrefHooked, 1, 0) != 0)
@@ -165,6 +200,7 @@ namespace ShareX.HelpersLib
                     }
                     catch
                     {
+                        Volatile.Write(ref _userPrefHookNeeded, 1);
                         Interlocked.CompareExchange(ref _userPrefHooked, 0, 1);
                     }
                 }, (object)null, preferLocal: false);
@@ -175,32 +211,77 @@ namespace ShareX.HelpersLib
             }
             if (!queued)
             {
+                Volatile.Write(ref _userPrefHookNeeded, 1);
                 Interlocked.CompareExchange(ref _userPrefHooked, 0, 1);
             }
         }
 
-        public static float GetCursorSizeMultiplier()
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool ParseCursorSizeRegResult(int err, uint size, uint rawVal, out float sizeMultiplier)
+        {
+            sizeMultiplier = 1f;
+            if (err == NativeReg.ERROR_SUCCESS && size == sizeof(uint))
+            {
+                int cursorSize = unchecked((int)rawVal);
+                if (cursorSize > 1)
+                {
+                    sizeMultiplier = 1f + ((cursorSize - 1) * 0.5f);
+                }
+                return true;
+            }
+
+            if (err == NativeReg.ERROR_FILE_NOT_FOUND || err == NativeReg.ERROR_PATH_NOT_FOUND)
+            {
+                return true;
+            }
+
+            // Wrong type (ERROR_UNSUPPORTED_TYPE = 1630), ERROR_MORE_DATA, or access error: fail closed for trust.
+            return false;
+        }
+
+        internal static bool TryReadCursorSizeMultiplierFromRegistry(
+            IntPtr hkey, string subKey, string valueName, out float sizeMultiplier)
+        {
+            uint size = sizeof(uint);
+            int err = NativeReg.RegGetValueW(
+                hkey, subKey, valueName, NativeReg.RRF_RT_REG_DWORD, out _, out uint rawVal, ref size);
+            return ParseCursorSizeRegResult(err, size, rawVal, out sizeMultiplier);
+        }
+
+        internal static bool TryGetCursorSizeMultiplierStrict(out float sizeMultiplier)
         {
             long now = Environment.TickCount64;
             if (now < Volatile.Read(ref _cachedSizeMultiplierUntilTicks))
             {
-                return Volatile.Read(ref _cachedSizeMultiplier);
+                long packed = Volatile.Read(ref _cachedMultiplierPacked);
+                sizeMultiplier = BitConverter.UInt32BitsToSingle(unchecked((uint)packed));
+                return (packed & (1L << 32)) != 0;
             }
 
-            float sizeMultiplier = 1f;
-
-            int? cursorSize = RegistryHelpers.GetValueDWord(@"SOFTWARE\Microsoft\Accessibility", "CursorSize");
-
-            if (cursorSize != null && cursorSize > 1)
+            if (!OperatingSystem.IsWindows())
             {
-                sizeMultiplier = 1f + ((cursorSize.Value - 1) * 0.5f);
+                sizeMultiplier = 1f;
+                return true;
             }
 
-            Volatile.Write(ref _cachedSizeMultiplier, sizeMultiplier);
+            bool trusted = TryReadCursorSizeMultiplierFromRegistry(
+                NativeReg.HKEY_CURRENT_USER, @"SOFTWARE\Microsoft\Accessibility", "CursorSize", out float mult);
+
+            Volatile.Write(ref _cachedMultiplierPacked, PackMultiplier(mult, trusted));
+            if (Volatile.Read(ref _userPrefHooked) == 0)
+            {
+                Volatile.Write(ref _userPrefHookNeeded, 1);
+            }
             long ttlMs = Volatile.Read(ref _userPrefHooked) == 2 ? 60000L : 2000L;
             Volatile.Write(ref _cachedSizeMultiplierUntilTicks, now + ttlMs);
-            EnsureUserPreferenceHookAsync();
-            return sizeMultiplier;
+            sizeMultiplier = mult;
+            return trusted;
+        }
+
+        public static float GetCursorSizeMultiplier()
+        {
+            TryGetCursorSizeMultiplierStrict(out float mult);
+            return mult;
         }
 
         public void DrawCursor(IntPtr hdcDest)
