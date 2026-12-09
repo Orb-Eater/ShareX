@@ -1179,7 +1179,7 @@ public static unsafe class FastPngWriter
             return true;
         }
 
-        public bool TryBeginWithLayout(int width, int height, PixelRect[] sortedMonitors,
+        public bool TryComputeLayoutOnly(int width, int height, PixelRect[] sortedMonitors,
             out int[] bandRowStarts, out int[] groupBandStarts, out int slotHeight)
         {
             bandRowStarts = null;
@@ -1285,8 +1285,24 @@ public static unsafe class FastPngWriter
             int sHeight = Math.Min(height, maxGroupRowsActual + 1);
             if (sHeight <= 0 || sHeight > 16384) return false;
 
-            int[] bStarts = rowStarts.ToArray();
-            int[] gStarts = grpStarts.ToArray();
+            bandRowStarts = rowStarts.ToArray();
+            groupBandStarts = grpStarts.ToArray();
+            slotHeight = sHeight;
+            return true;
+        }
+
+        public bool TryBeginWithLayout(int width, int height, PixelRect[] sortedMonitors,
+            out int[] bandRowStarts, out int[] groupBandStarts, out int slotHeight)
+        {
+            if (!TryComputeLayoutOnly(width, height, sortedMonitors, out int[] bStarts, out int[] gStarts, out int sHeight))
+            {
+                bandRowStarts = null;
+                groupBandStarts = null;
+                slotHeight = 0;
+                return false;
+            }
+
+            int bc = bStarts.Length - 1;
             int maxGSize = 1;
             for (int g = 0; g < gStarts.Length - 1; g++)
             {
@@ -1294,7 +1310,13 @@ public static unsafe class FastPngWriter
                 if (sz > maxGSize) maxGSize = sz;
             }
 
-            if (!BeginCore(width, height, bc, bStarts, maxGSize, gStarts[1], sHeight)) return false;
+            if (!BeginCore(width, height, bc, bStarts, maxGSize, gStarts[1], sHeight))
+            {
+                bandRowStarts = null;
+                groupBandStarts = null;
+                slotHeight = 0;
+                return false;
+            }
 
             bandRowStarts = bStarts;
             groupBandStarts = gStarts;

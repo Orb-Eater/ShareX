@@ -1427,7 +1427,7 @@ public static class RegionCaptureIntegration
                 displaced?.Dispose();
             }
 
-            if (effSize.IsEmpty && NativeMethods.GetIconInfo(cd.Handle, out IconInfo info))
+            if (effSize.IsEmpty && WindowsImageInterop.TryGetIconInfoBlittable(cd.Handle, out WindowsImageInterop.Win32IconInfo info))
             {
                 try
                 {
@@ -1512,7 +1512,7 @@ public static class RegionCaptureIntegration
             }
         }
 
-        if (NativeMethods.GetIconInfo(data.Handle, out IconInfo info))
+        if (WindowsImageInterop.TryGetIconInfoBlittable(data.Handle, out WindowsImageInterop.Win32IconInfo info))
         {
             try
             {

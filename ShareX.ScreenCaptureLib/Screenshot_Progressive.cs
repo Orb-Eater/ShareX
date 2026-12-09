@@ -184,6 +184,9 @@ namespace ShareX.ScreenCaptureLib
                 return pair.Monitors;
             }
 
+            public bool TryComputeLayoutOnly(int width, int height, Rectangle[] sortedLocalMonitors, out int[] bandRowStarts, out int[] groupBandStarts, out int slotHeight) =>
+                session.TryComputeLayoutOnly(width, height, GetMonitors(sortedLocalMonitors), out bandRowStarts, out groupBandStarts, out slotHeight);
+
             public bool TryBeginWithLayout(int width, int height, Rectangle[] sortedLocalMonitors, out int[] bandRowStarts, out int[] groupBandStarts, out int slotHeight)
             {
                 if (beforeBegin != null && !beforeBegin())
