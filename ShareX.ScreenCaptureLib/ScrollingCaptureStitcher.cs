@@ -116,7 +116,11 @@ namespace ShareX.ScreenCaptureLib
         private const int FadeMatchDiffTol = 12;
         private const int MinFadeVerifyOverlap = 96;
         private const int MaxFadeEdgeHeight = 64;
+        private const int MaxTallFadeEdgeHeight = 128;
+        private const int MinTallFadeVerifyOverlap = 320;
         private const int MaxFadeVerifyCandidates = 8;
+        private const int MinCleanCoreOverlap = 160;
+        private const int MinCleanCoreHeight = 160;
 
         private readonly List<Bitmap> segments = new();
         private Bitmap pendingFrame;
@@ -325,9 +329,20 @@ namespace ShareX.ScreenCaptureLib
                 int maxCutY = Math.Max(minCutY, Math.Min(frameHeight, roi.ViewportBottom));
                 if (match.Reason == "MatchedFadeEdge")
                 {
-                    int fadeMargin = Math.Min(MaxFadeEdgeHeight, match.Best.OverlapHeight / 4);
+                    int fadeMargin = Math.Min(match.CoreStartOffset > 0 ? match.CoreStartOffset : MaxFadeEdgeHeight, match.Best.OverlapHeight / 4);
                     int coreMinCutY = Math.Max(minCutY, overlapTopY + fadeMargin);
                     int coreMaxCutY = Math.Min(maxCutY, roi.ViewportBottom - fadeMargin);
+                    if (coreMinCutY < coreMaxCutY)
+                    {
+                        minCutY = coreMinCutY;
+                        maxCutY = coreMaxCutY;
+                    }
+                }
+                else if (match.Reason == "MatchedCleanCore" && match.CoreEndOffset > match.CoreStartOffset)
+                {
+                    int inset = Math.Min(4, (match.CoreEndOffset - match.CoreStartOffset) / 8);
+                    int coreMinCutY = Math.Max(minCutY, overlapTopY + match.CoreStartOffset + inset);
+                    int coreMaxCutY = Math.Min(maxCutY, overlapTopY + match.CoreEndOffset - inset);
                     if (coreMinCutY < coreMaxCutY)
                     {
                         minCutY = coreMinCutY;
@@ -1340,13 +1355,23 @@ namespace ShareX.ScreenCaptureLib
             if (hasAnyTexture && fadeShortlistCount > 0 && !(dy0.OverallMatch >= 0.995 && dy0.TexturedMatch >= 0.990))
             {
                 CandidateMetrics bestFade = default;
+                int bestFadeEdge = 0;
                 bool hasFadeValid = false;
 
                 for (int i = 0; i < fadeShortlistCount; i++)
                 {
                     CandidateMetrics rawCand = fadeShortlist[i];
 
-                    if (TryEvaluateFadeEdgeShift(prev, curr, xLeft, xRight, yTop, yBottom, rawCand.Dy, out CandidateMetrics fadeMetrics))
+                    bool fadeMatched = TryEvaluateFadeEdgeShift(prev, curr, xLeft, xRight, yTop, yBottom, rawCand.Dy,
+                        MaxFadeEdgeHeight, out CandidateMetrics fadeMetrics, out int usedFadeEdge);
+
+                    if (!fadeMatched && rawCand.OverlapHeight >= MinTallFadeVerifyOverlap)
+                    {
+                        fadeMatched = TryEvaluateFadeEdgeShift(prev, curr, xLeft, xRight, yTop, yBottom, rawCand.Dy,
+                            MaxTallFadeEdgeHeight, out fadeMetrics, out usedFadeEdge);
+                    }
+
+                    if (fadeMatched)
                     {
                         bool fullValid = fadeMetrics.OverallMatch >= 0.92
                             && fadeMetrics.TexturedMatch >= 0.86
@@ -1356,6 +1381,7 @@ namespace ShareX.ScreenCaptureLib
                         if (fullValid && (!hasFadeValid || IsBetterValidCandidate(fadeMetrics, bestFade, fallbackDy)))
                         {
                             bestFade = fadeMetrics;
+                            bestFadeEdge = usedFadeEdge;
                             hasFadeValid = true;
                         }
                     }
@@ -1363,7 +1389,65 @@ namespace ShareX.ScreenCaptureLib
 
                 if (hasFadeValid)
                 {
-                    return new ShiftMatch(StitchOutcome.Matched, bestFade, dy0, "MatchedFadeEdge");
+                    return new ShiftMatch(StitchOutcome.Matched, bestFade, dy0, "MatchedFadeEdge",
+                        bestFadeEdge, Math.Max(bestFadeEdge, bestFade.OverlapHeight - bestFadeEdge));
+                }
+
+                // If neither normal matching nor linear fade verification succeeded, check whether a localized non-scrolling
+                // or state-changing band (e.g. a sticky header/card, focus-ring/dimming transition, or tall non-linear edge
+                // overlay) left a dominant, near-exact contiguous interior core that genuinely shifted by dy.
+                CandidateMetrics bestCore = default;
+                int bestCoreStart = 0;
+                int bestCoreEnd = 0;
+                double bestCoreScore = double.NegativeInfinity;
+                bool hasCoreValid = false;
+                bool coreAmbiguous = false;
+
+                for (int i = 0; i < fadeShortlistCount; i++)
+                {
+                    CandidateMetrics rawCand = fadeShortlist[i];
+                    if (TryEvaluateCleanCoreShift(prev, curr, xLeft, xRight, yTop, yBottom, rawCand,
+                        out CandidateMetrics coreMetrics, out int coreStartOffset, out int coreEndOffset))
+                    {
+                        double score = ComputeCandidateScore(coreMetrics);
+                        if (!hasCoreValid)
+                        {
+                            bestCore = coreMetrics;
+                            bestCoreStart = coreStartOffset;
+                            bestCoreEnd = coreEndOffset;
+                            bestCoreScore = score;
+                            hasCoreValid = true;
+                        }
+                        else
+                        {
+                            bool distinctShift = Math.Abs(coreMetrics.Dy - bestCore.Dy) > 4;
+                            bool nearTie = Math.Abs(score - bestCoreScore) <= 0.008;
+                            if (IsBetterValidCandidate(coreMetrics, bestCore, fallbackDy))
+                            {
+                                bool resolvedByFallback = fallbackDy > 0
+                                    && Math.Abs(coreMetrics.Dy - fallbackDy) < Math.Abs(bestCore.Dy - fallbackDy);
+                                coreAmbiguous = distinctShift && nearTie && !resolvedByFallback;
+                                bestCore = coreMetrics;
+                                bestCoreStart = coreStartOffset;
+                                bestCoreEnd = coreEndOffset;
+                                bestCoreScore = score;
+                            }
+                            else if (distinctShift && nearTie)
+                            {
+                                bool resolvedByFallback = fallbackDy > 0
+                                    && Math.Abs(bestCore.Dy - fallbackDy) < Math.Abs(coreMetrics.Dy - fallbackDy);
+                                if (!resolvedByFallback)
+                                {
+                                    coreAmbiguous = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (hasCoreValid && !coreAmbiguous)
+                {
+                    return new ShiftMatch(StitchOutcome.Matched, bestCore, dy0, "MatchedCleanCore", bestCoreStart, bestCoreEnd);
                 }
             }
 
@@ -1791,9 +1875,10 @@ namespace ShareX.ScreenCaptureLib
         // correlation rather than blank/unrelated edge matches.
         private static unsafe bool TryEvaluateFadeEdgeShift(
             PinnedBgra prev, PinnedBgra curr, int xLeft, int xRight, int yTop, int yBottom, int dy,
-            out CandidateMetrics fadeMetrics)
+            int maxFadeEdgeCap, out CandidateMetrics fadeMetrics, out int usedFadeEdge)
         {
             fadeMetrics = default;
+            usedFadeEdge = 0;
 
             int roiW = xRight - xLeft;
             int roiH = yBottom - yTop;
@@ -1803,7 +1888,7 @@ namespace ShareX.ScreenCaptureLib
                 return false;
             }
 
-            int maxFadeEdge = Math.Min(MaxFadeEdgeHeight, overlap / 4);
+            int maxFadeEdge = Math.Min(maxFadeEdgeCap, overlap / 4);
             int coreStart = maxFadeEdge;
             int coreEnd = overlap - maxFadeEdge;
             if (coreEnd - coreStart < 48)
@@ -2023,6 +2108,208 @@ namespace ShareX.ScreenCaptureLib
             int estGoodRows = Math.Min(overlap, goodRows * yStep);
 
             fadeMetrics = new CandidateMetrics(dy, overlap, overallMatch, texMatch, goodRowRatio, meanDiff, texturedPixels, estGoodRows);
+            usedFadeEdge = maxFadeEdge;
+            return true;
+        }
+
+        // Strict contiguous clean-core verification for scrolling panes where a localized non-scrolling or
+        // state-changing band (e.g. sticky prompt/header, focus-ring/dimming change, or tall non-linear edge fade)
+        // lowers full-overlap textured match while leaving a dominant (>=60%, >=160px) contiguous interior core
+        // that matches near-identically and provably moved relative to dy=0.
+        private static unsafe bool TryEvaluateCleanCoreShift(
+            PinnedBgra prev, PinnedBgra curr, int xLeft, int xRight, int yTop, int yBottom,
+            CandidateMetrics rawCandidate,
+            out CandidateMetrics coreMetrics, out int coreStartOffset, out int coreEndOffset)
+        {
+            coreMetrics = default;
+            coreStartOffset = 0;
+            coreEndOffset = 0;
+
+            int dy = rawCandidate.Dy;
+            int roiW = xRight - xLeft;
+            int roiH = yBottom - yTop;
+            int overlap = roiH - dy;
+            if (dy <= 0 || roiW <= 0 || overlap < MinCleanCoreOverlap)
+            {
+                return false;
+            }
+
+            // Full-overlap sanity floor: never rescue severely mismatched or mostly-bad overlaps.
+            if (rawCandidate.OverallMatch < 0.85 || rawCandidate.GoodRowRatio < 0.65)
+            {
+                return false;
+            }
+
+            int xStep = Math.Max(1, roiW / 256);
+            int yStep = Math.Max(1, overlap / 320);
+            int maxRowSamples = (roiW + xStep - 1) / xStep;
+            int segments = Math.Max(1, (maxRowSamples + DriftSegmentSamples - 1) / DriftSegmentSamples);
+            bool allowDrift = segments >= 3;
+            int sampledRowCount = (overlap + yStep - 1) / yStep;
+            if (sampledRowCount < 24)
+            {
+                return false;
+            }
+
+            int[] rowSamplesArr = new int[sampledRowCount];
+            int[] rowMatchedArr = new int[sampledRowCount];
+            int[] rowTexArr = new int[sampledRowCount];
+            int[] rowTexMatchedArr = new int[sampledRowCount];
+            long[] rowDiffArr = new long[sampledRowCount];
+            bool[] rowGoodArr = new bool[sampledRowCount];
+
+            int* rawDriftStack = stackalloc int[segments <= 32 ? segments * 3 : 1];
+            int* driftStack = stackalloc int[segments <= 32 ? segments * 3 : 1];
+            byte* edgeFlagsStack = stackalloc byte[maxRowSamples <= 512 ? maxRowSamples : 1];
+            int[] rawDriftHeap = segments > 32 ? new int[segments * 3] : null;
+            int[] driftHeap = segments > 32 ? new int[segments * 3] : null;
+            byte[] edgeFlagsHeap = maxRowSamples > 512 ? new byte[maxRowSamples] : null;
+
+            fixed (int* pRawDriftHeap = rawDriftHeap)
+            fixed (int* pDriftHeap = driftHeap)
+            fixed (byte* pEdgeFlagsHeap = edgeFlagsHeap)
+            {
+                int* rawDriftPtr = rawDriftHeap != null ? pRawDriftHeap : rawDriftStack;
+                int* driftPtr = driftHeap != null ? pDriftHeap : driftStack;
+                byte* edgeFlagsPtr = edgeFlagsHeap != null ? pEdgeFlagsHeap : edgeFlagsStack;
+
+                for (int rowIdx = 0; rowIdx < sampledRowCount; rowIdx++)
+                {
+                    int k = rowIdx * yStep;
+                    byte* pRow = prev.RowPtr(yTop + dy + k);
+                    byte* cRow = curr.RowPtr(yTop + k);
+                    EvaluateSingleRowNormal(pRow, cRow, xLeft, xRight, xStep, segments, allowDrift,
+                        rawDriftPtr, driftPtr, edgeFlagsPtr,
+                        out int rSamples, out int rMatched, out int rTex, out int rTexMatched, out long rDiff);
+
+                    rowSamplesArr[rowIdx] = rSamples;
+                    rowMatchedArr[rowIdx] = rMatched;
+                    rowTexArr[rowIdx] = rTex;
+                    rowTexMatchedArr[rowIdx] = rTexMatched;
+                    rowDiffArr[rowIdx] = rDiff;
+                    rowGoodArr[rowIdx] = IsGoodRow(rSamples, rMatched) && (rTex < 8 || rTexMatched * 10 >= rTex * 8);
+                }
+            }
+
+            // Find the longest contiguous clean run, tolerating an isolated single-row antialiasing blip when
+            // immediately followed by clean rows (still bounded by coreGoodRatio >= 0.96 below).
+            int bestStartIdx = -1;
+            int bestEndIdx = -1;
+            int curStartIdx = -1;
+            int curEndIdx = -1;
+
+            for (int i = 0; i < sampledRowCount; i++)
+            {
+                if (rowGoodArr[i])
+                {
+                    if (curStartIdx < 0)
+                    {
+                        curStartIdx = i;
+                    }
+                    curEndIdx = i + 1;
+                }
+                else if (curStartIdx >= 0 && i + 2 < sampledRowCount && rowGoodArr[i + 1] && rowGoodArr[i + 2])
+                {
+                    // Allow a single isolated non-good row inside a clean run; the run end stays trimmed if nothing follows.
+                    continue;
+                }
+                else if (curStartIdx >= 0)
+                {
+                    if (curEndIdx - curStartIdx > bestEndIdx - bestStartIdx)
+                    {
+                        bestStartIdx = curStartIdx;
+                        bestEndIdx = curEndIdx;
+                    }
+                    curStartIdx = -1;
+                    curEndIdx = -1;
+                }
+            }
+
+            if (curStartIdx >= 0 && curEndIdx - curStartIdx > bestEndIdx - bestStartIdx)
+            {
+                bestStartIdx = curStartIdx;
+                bestEndIdx = curEndIdx;
+            }
+
+            if (bestStartIdx < 0 || bestEndIdx <= bestStartIdx)
+            {
+                return false;
+            }
+
+            int coreStartY = bestStartIdx * yStep;
+            int coreEndY = Math.Min(overlap, bestEndIdx * yStep);
+            int coreHeight = coreEndY - coreStartY;
+
+            // Lock 1: Dominant contiguous coverage (>= 160 px and >= 60% of the overlap).
+            if (coreHeight < MinCleanCoreHeight || coreHeight * 100 < overlap * 60)
+            {
+                return false;
+            }
+
+            long corePixels = 0;
+            long coreMatched = 0;
+            long coreTexPixels = 0;
+            long coreTexMatched = 0;
+            long coreDiff = 0;
+            int coreGoodRows = 0;
+            int coreTexRows = 0;
+            int coreSampledRows = bestEndIdx - bestStartIdx;
+
+            for (int i = bestStartIdx; i < bestEndIdx; i++)
+            {
+                corePixels += rowSamplesArr[i];
+                coreMatched += rowMatchedArr[i];
+                coreTexPixels += rowTexArr[i];
+                coreTexMatched += rowTexMatchedArr[i];
+                coreDiff += rowDiffArr[i];
+                if (rowGoodArr[i])
+                {
+                    coreGoodRows++;
+                }
+                if (rowTexArr[i] >= 4)
+                {
+                    coreTexRows++;
+                }
+            }
+
+            if (corePixels == 0 || coreSampledRows < 16)
+            {
+                return false;
+            }
+
+            double coreOverall = (double)coreMatched / corePixels;
+            double coreTexMatch = coreTexPixels > 0 ? (double)coreTexMatched / coreTexPixels : 0.0;
+            double coreGoodRatio = (double)coreGoodRows / coreSampledRows;
+            double coreMeanDiff = coreDiff / (corePixels * 3.0);
+
+            // Lock 2: Near-exact match with substantial dense texture inside the contiguous core.
+            if (coreOverall < 0.97 || coreTexMatch < 0.94 || coreGoodRatio < 0.96
+                || coreTexPixels < 120 || coreTexRows < 16)
+            {
+                return false;
+            }
+
+            // Lock 3: The core band itself must have genuinely moved vs dy=0 in both curr's and prev's band coordinates
+            // so a static/periodic region can never pass when only an unrelated sub-region changed.
+            CandidateMetrics currBandDy0 = EvaluateShift(prev, curr, xLeft, xRight, yTop + coreStartY, yTop + coreEndY, 0);
+            if (currBandDy0.OverallMatch >= 0.985 || currBandDy0.TexturedMatch >= 0.85
+                || coreTexMatch < currBandDy0.TexturedMatch + 0.15
+                || coreMeanDiff + 1.0 >= currBandDy0.MeanDiff * 0.60)
+            {
+                return false;
+            }
+
+            CandidateMetrics prevBandDy0 = EvaluateShift(prev, curr, xLeft, xRight, yTop + dy + coreStartY, yTop + dy + coreEndY, 0);
+            if (prevBandDy0.OverallMatch >= 0.985 || prevBandDy0.TexturedMatch >= 0.85
+                || coreTexMatch < prevBandDy0.TexturedMatch + 0.15)
+            {
+                return false;
+            }
+
+            coreStartOffset = coreStartY;
+            coreEndOffset = coreEndY;
+            int estGoodRows = Math.Min(overlap, coreGoodRows * yStep);
+            coreMetrics = new CandidateMetrics(dy, overlap, coreOverall, coreTexMatch, coreGoodRatio, coreMeanDiff, coreTexPixels, estGoodRows);
             return true;
         }
 
@@ -3104,13 +3391,18 @@ namespace ShareX.ScreenCaptureLib
             public CandidateMetrics Best { get; }
             public CandidateMetrics Dy0 { get; }
             public string Reason { get; }
+            public int CoreStartOffset { get; }
+            public int CoreEndOffset { get; }
 
-            public ShiftMatch(StitchOutcome outcome, CandidateMetrics best, CandidateMetrics dy0, string reason)
+            public ShiftMatch(StitchOutcome outcome, CandidateMetrics best, CandidateMetrics dy0, string reason,
+                int coreStartOffset = 0, int coreEndOffset = 0)
             {
                 Outcome = outcome;
                 Best = best;
                 Dy0 = dy0;
                 Reason = reason;
+                CoreStartOffset = coreStartOffset;
+                CoreEndOffset = coreEndOffset;
             }
         }
 
