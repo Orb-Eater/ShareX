@@ -169,31 +169,36 @@ namespace ShareX
                     MainWindowIntegration.Activate();
                 }
 
-                AfterCapture(metadata, taskSettings);
-                IdleMemoryCoordinator.Schedule();
+                bool startedTask = AfterCapture(metadata, taskSettings);
+                if (!startedTask)
+                {
+                    IdleMemoryCoordinator.Schedule();
+                }
             }
         }
 
-        private void AfterCapture(TaskMetadata metadata, TaskSettings taskSettings)
+        private bool AfterCapture(TaskMetadata metadata, TaskSettings taskSettings)
         {
             if (metadata != null && metadata.Image != null)
             {
-                TaskHelpers.PlayNotificationSoundAsync(NotificationSound.Capture, taskSettings);
-
-                if (taskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.AnnotateImage) && !AllowAnnotation)
+                if ((taskSettings.AfterCaptureJob & AfterCaptureTasks.AnnotateImage) != 0 && !AllowAnnotation)
                 {
-                    taskSettings.AfterCaptureJob = taskSettings.AfterCaptureJob.Remove(AfterCaptureTasks.AnnotateImage);
+                    taskSettings.AfterCaptureJob &= ~AfterCaptureTasks.AnnotateImage;
                 }
 
                 if (taskSettings.ImageSettings.ImageEffectOnlyRegionCapture &&
                     GetType() != typeof(CaptureRegion) && GetType() != typeof(CaptureLastRegion) &&
                     GetType() != typeof(CaptureRegionTransparent))
                 {
-                    taskSettings.AfterCaptureJob = taskSettings.AfterCaptureJob.Remove(AfterCaptureTasks.AddImageEffects);
+                    taskSettings.AfterCaptureJob &= ~AfterCaptureTasks.AddImageEffects;
                 }
 
                 UploadManager.RunImageTask(metadata, taskSettings);
+                TaskHelpers.PlayNotificationSoundAsync(NotificationSound.Capture, taskSettings);
+                return TaskManager.IsBusy;
             }
+
+            return false;
         }
 
         protected TaskMetadata CreateMetadata()

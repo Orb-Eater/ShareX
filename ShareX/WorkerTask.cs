@@ -251,9 +251,9 @@ namespace ShareX
             if (Status == TaskStatus.InQueue && !StopRequested)
             {
                 Info.TaskStartTime = DateTime.Now;
+                Status = TaskStatus.Preparing;
 
                 threadWorker = new ThreadWorker();
-                Prepare();
                 threadWorker.DoWork += ThreadDoWork;
                 threadWorker.Completed += ThreadCompleted;
                 if (CanRunOnThreadPool())
@@ -264,6 +264,10 @@ namespace ShareX
                 {
                     threadWorker.Start(ApartmentState.STA);
                 }
+
+                // Populate localized status text and post StatusChanged after launching the worker
+                // so cold String resource lookups do not delay screenshot encode/save startup.
+                PrepareStatus();
             }
         }
 
@@ -287,23 +291,24 @@ namespace ShareX
                 AfterCaptureTasks.PerformActions |
                 AfterCaptureTasks.ShowInExplorer;
 
-            return !Info.TaskSettings.AfterCaptureJob.HasFlagAny(staRequired) &&
+            return (Info.TaskSettings.AfterCaptureJob & staRequired) == 0 &&
                    (!Info.IsUploadJob || Info.TaskSettings.AfterUploadJob == AfterUploadTasks.None);
         }
 
-        private void Prepare()
+        private void PrepareStatus()
         {
-            Status = TaskStatus.Preparing;
-
-            switch (Info.Job)
+            if (Status == TaskStatus.Preparing)
             {
-                case TaskJob.Job:
-                case TaskJob.TextUpload:
-                    Info.Status = Strings.UploadTask_Prepare_Preparing;
-                    break;
-                default:
-                    Info.Status = Strings.UploadTask_Prepare_Starting;
-                    break;
+                switch (Info.Job)
+                {
+                    case TaskJob.Job:
+                    case TaskJob.TextUpload:
+                        Info.Status = Strings.UploadTask_Prepare_Preparing;
+                        break;
+                    default:
+                        Info.Status = Strings.UploadTask_Prepare_Starting;
+                        break;
+                }
             }
 
             OnStatusChanged();
@@ -351,6 +356,16 @@ namespace ShareX
             try
             {
                 StopRequested = !DoThreadJob();
+
+                // For pure local jobs (not uploading, not deleting the file), disk write, file close,
+                // clipboard commit, and DoFileJobs/DoOCR have all finished synchronously inside DoThreadJob().
+                // Signal completion before preview UI dispatch and 51 MB bitmap teardown; NotifyFileSaved is idempotent.
+                if (!StopRequested && !imageEditorOpenFailed && !Info.IsUploadJob &&
+                    !string.IsNullOrEmpty(Info.FilePath) &&
+                    (Info.TaskSettings.AfterCaptureJob & AfterCaptureTasks.DeleteFile) == 0)
+                {
+                    Info?.Metadata?.NotifyFileSaved(Info.FilePath, lastClipboardCopied);
+                }
 
                 previewHandedOff = OnImageReady();
 
@@ -603,12 +618,6 @@ namespace ShareX
                 {
                     return false;
                 }
-
-                if (!string.IsNullOrEmpty(Info.FilePath) &&
-                    !Info.TaskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.DeleteFile))
-                {
-                    ShareX.ScreenCaptureLib.Presentation.RegionCapture.RegionCaptureIntegration.NotifyPostCaptureSettled();
-                }
             }
             else if (Info.Job == TaskJob.TextUpload && !string.IsNullOrEmpty(Text))
             {
@@ -642,11 +651,12 @@ namespace ShareX
                 return true;
             }
 
-            if (Info.TaskSettings.AfterCaptureJob.HasFlagAny(
-                AfterCaptureTasks.BeautifyImage,
-                AfterCaptureTasks.AddImageEffects,
-                AfterCaptureTasks.AnnotateImage,
-                AfterCaptureTasks.OpenInPhotoEditor))
+            const AfterCaptureTasks editBeforeSaveMask =
+                AfterCaptureTasks.BeautifyImage |
+                AfterCaptureTasks.AddImageEffects |
+                AfterCaptureTasks.AnnotateImage |
+                AfterCaptureTasks.OpenInPhotoEditor;
+            if ((Info.TaskSettings.AfterCaptureJob & editBeforeSaveMask) != 0)
             {
                 Info.Metadata?.DisposeProgressivePng();
             }
@@ -720,14 +730,24 @@ namespace ShareX
                 }
             }
 
+            AfterCaptureTasks afterJob = Info.TaskSettings.AfterCaptureJob;
             bool forceTiff = Info.Metadata?.ForceTiffAndCopyFile == true;
-            bool wantsClipboard = !forceTiff && Info.TaskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.CopyImageToClipboard);
-            bool wantsSaveToFile = Info.TaskSettings.AfterCaptureJob.HasFlagAny(AfterCaptureTasks.SaveImageToFile, AfterCaptureTasks.AnalyzeImage) ||
-                (forceTiff && !Info.TaskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.SaveImageToFileWithDialog));
-            bool wantsImagePrep = forceTiff || Info.TaskSettings.AfterCaptureJob.HasFlagAny(AfterCaptureTasks.SaveImageToFile, AfterCaptureTasks.SaveImageToFileWithDialog, AfterCaptureTasks.DoOCR,
-                AfterCaptureTasks.UploadImageToHost, AfterCaptureTasks.AnalyzeImage);
+            bool wantsClipboard = !forceTiff && (afterJob & AfterCaptureTasks.CopyImageToClipboard) != 0;
+            bool wantsSaveToFile = (afterJob & (AfterCaptureTasks.SaveImageToFile | AfterCaptureTasks.AnalyzeImage)) != 0 ||
+                (forceTiff && (afterJob & AfterCaptureTasks.SaveImageToFileWithDialog) == 0);
+            const AfterCaptureTasks imagePrepMask =
+                AfterCaptureTasks.SaveImageToFile |
+                AfterCaptureTasks.SaveImageToFileWithDialog |
+                AfterCaptureTasks.DoOCR |
+                AfterCaptureTasks.UploadImageToHost |
+                AfterCaptureTasks.AnalyzeImage;
+            bool wantsImagePrep = forceTiff || (afterJob & imagePrepMask) != 0;
+            const AfterCaptureTasks noOverlapClipboardMask =
+                AfterCaptureTasks.PinToScreen |
+                AfterCaptureTasks.SendImageToPrinter |
+                AfterCaptureTasks.SaveImageToFileWithDialog;
             bool overlapClipboardWithSave = OperatingSystem.IsWindows() && wantsClipboard && wantsImagePrep &&
-                !Info.TaskSettings.AfterCaptureJob.HasFlagAny(AfterCaptureTasks.PinToScreen, AfterCaptureTasks.SendImageToPrinter, AfterCaptureTasks.SaveImageToFileWithDialog);
+                (afterJob & noOverlapClipboardMask) == 0;
 
             ArraySegment<byte> clipboardPng = default;
             WindowsClipboard.Intent? overlappedClipboardIntent = null;
@@ -768,20 +788,22 @@ namespace ShareX
             if (wantsImagePrep)
             {
                 // Zero-LOH direct file + overlapped CF_DIB fast path for local opaque PNG saves.
-                EImageFormat targetFormat = Enum.IsDefined(Info.TaskSettings.ImageSettings.ImageFormat)
-                    ? Info.TaskSettings.ImageSettings.ImageFormat
+                EImageFormat rawFormat = Info.TaskSettings.ImageSettings.ImageFormat;
+                EImageFormat targetFormat = (uint)rawFormat <= (uint)EImageFormat.BMP
+                    ? rawFormat
                     : EImageFormat.PNG;
                 bool knownOpaqueImage = Info.Metadata?.ImageIsKnownOpaque == true ||
                     Image.AlphaType == SkiaSharp.SKAlphaType.Opaque;
+                const AfterCaptureTasks directPngDisallowedMask =
+                    AfterCaptureTasks.SaveImageToFileWithDialog |
+                    AfterCaptureTasks.DoOCR |
+                    AfterCaptureTasks.PerformActions;
                 bool canTryDirectLocalPng =
                     wantsSaveToFile && !forceTiff && !Info.IsUploadJob &&
                     targetFormat == EImageFormat.PNG &&
                     !Info.TaskSettings.ImageSettings.ImageAutoUseJPEG &&
                     ApplicationState.SettingsOrNull?.PNGStripColorSpaceInformation != true &&
-                    !Info.TaskSettings.AfterCaptureJob.HasFlagAny(
-                        AfterCaptureTasks.SaveImageToFileWithDialog,
-                        AfterCaptureTasks.DoOCR,
-                        AfterCaptureTasks.PerformActions) &&
+                    (afterJob & directPngDisallowedMask) == 0 &&
                     (knownOpaqueImage ||
                      Info.TaskSettings.ImageSettings.ImagePNGBitDepth == PNGBitDepth.Bit24);
 
@@ -1269,7 +1291,7 @@ namespace ShareX
                 AfterCaptureTasks.ScanQRCode;
 
             bool hasAnyFileJob = Info.Metadata?.ForceTiffAndCopyFile == true ||
-                Info.TaskSettings.AfterCaptureJob.HasFlagAny(fileJobMask);
+                (Info.TaskSettings.AfterCaptureJob & fileJobMask) != 0;
 
             if (hasAnyFileJob && !string.IsNullOrEmpty(Info.FilePath) && File.Exists(Info.FilePath))
             {
@@ -1726,13 +1748,18 @@ namespace ShareX
                     ReferenceEquals(handler, TaskManager.DefaultImageReadyHandler) && !TaskManager.HasImagePreviewListeners;
                 bool hasReusableDiskFile = directLosslessFileSaved &&
                     !string.IsNullOrEmpty(Info.FilePath) &&
-                    !Info.TaskSettings.AfterCaptureJob.HasFlagAny(AfterCaptureTasks.DeleteFile, AfterCaptureTasks.PerformActions);
+                    (Info.TaskSettings.AfterCaptureJob & (AfterCaptureTasks.DeleteFile | AfterCaptureTasks.PerformActions)) == 0;
 
                 // Skip copying the full-resolution bitmap when an exact lossless preview or lossless saved file exists,
                 // or when MainWindow is not listening to TaskManager.TaskImageReady.
                 if (SavedPreview.IsEmpty && !hasReusableDiskFile && !defaultHandlerWithoutPreviewListeners && Image != null)
                 {
                     image = (Bitmap)Image.Copy();
+                }
+
+                if (defaultHandlerWithoutPreviewListeners && !TaskManager.HasTaskChangedListeners && image == null && SavedPreview.IsEmpty)
+                {
+                    return false;
                 }
 
                 threadWorker.InvokeAsync(() =>

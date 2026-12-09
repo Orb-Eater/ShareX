@@ -194,7 +194,6 @@ public static partial class SkiaImageHelpers
         return SkiaPixelBuffer.Compare(firstPixels, secondPixels);
     }
 
-    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     public static unsafe bool IsImageTransparent(SKBitmap bitmap)
     {
         if (TryGetDirectPixels(bitmap, out byte* direct, out int rowBytes, out _))
@@ -293,7 +292,6 @@ public static partial class SkiaImageHelpers
         return true;
     }
 
-    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     private static unsafe bool HasTransparentPixel(uint* row, int width)
     {
         const uint alphaMask = 0xFF000000;
@@ -344,7 +342,6 @@ public static partial class SkiaImageHelpers
     /// SaveBMP writes after that header for an image with no see-through pixel. Null when the pixels cannot be read
     /// in place, or when a pixel is see-through (a bitmap marked opaque counts as having none).
     /// </summary>
-    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     public static unsafe byte[] TryCreateOpaqueDib(SKBitmap bitmap)
     {
         if (bitmap == null || !TryGetDirectPixels(bitmap, out byte* direct, out int rowBytes, out _) || IsImageTransparent(bitmap))
@@ -365,7 +362,6 @@ public static partial class SkiaImageHelpers
         return dib;
     }
 
-    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     internal static unsafe IntPtr TryCreateOpaqueDibHGlobal(SKBitmap bitmap, bool knownOpaque, out int byteCount, int maxWorkersCap = 8)
     {
         byteCount = 0;
@@ -414,7 +410,6 @@ public static partial class SkiaImageHelpers
         }
     }
 
-    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     private static unsafe void WriteOpaqueDibPixels(byte* direct, int rowBytes, int width, int height, bool bgra,
         byte* output, int headerSize, int stride, int pixelSize, int maxWorkersCap = 8)
     {

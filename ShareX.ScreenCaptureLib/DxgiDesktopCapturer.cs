@@ -2722,7 +2722,17 @@ public static unsafe partial class DxgiDesktopCapturer
             if (!xs.Contains(l)) xs.Add(l);
             if (!xs.Contains(rt)) xs.Add(rt);
         }
-        xs.Sort();
+        for (int i = 1; i < xs.Count; i++)
+        {
+            int key = xs[i];
+            int k = i - 1;
+            while (k >= 0 && xs[k] > key)
+            {
+                xs[k + 1] = xs[k];
+                k--;
+            }
+            xs[k + 1] = key;
+        }
 
         List<(int Top, int Bottom)> spans = new(covered.Count);
         for (int xi = 0; xi < xs.Count - 1; xi++)
@@ -2742,7 +2752,17 @@ public static unsafe partial class DxgiDesktopCapturer
                     if (bot > top) spans.Add((top, bot));
                 }
             }
-            spans.Sort(static (a, b) => a.Top.CompareTo(b.Top));
+            for (int i = 1; i < spans.Count; i++)
+            {
+                var key = spans[i];
+                int k = i - 1;
+                while (k >= 0 && spans[k].Top > key.Top)
+                {
+                    spans[k + 1] = spans[k];
+                    k--;
+                }
+                spans[k + 1] = key;
+            }
 
             int y = 0;
             for (int si = 0; si < spans.Count; si++)
@@ -2813,8 +2833,20 @@ public static unsafe partial class DxgiDesktopCapturer
             return;
         }
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool GetProcessAffinityMask(IntPtr hProcess, out nuint lpProcessAffinityMask, out nuint lpSystemAffinityMask);
+
+        int effProcs = Environment.ProcessorCount;
+        if (OperatingSystem.IsWindows() && GetProcessAffinityMask((IntPtr)(-1), out nuint procMask, out _))
+        {
+            int maskCount = BitOperations.PopCount(procMask);
+            if (maskCount > 0 && maskCount < effProcs) effProcs = maskCount;
+        }
+        effProcs = Math.Max(1, effProcs);
+
         int jobCount = jobs.Count;
-        List<ReadbackSlice> sliceList = new(jobCount * 8 + 8);
+        List<ReadbackSlice> sliceList = new(Math.Max(jobCount * 16 + 16, 128));
         // Enqueue ready-immediately dead-corner fill slices at the front so workers can fill dead corners with zero wait
         // even while strip 0..N-1 are being mapped on the immediate-context thread!
         if (hasUncovered)
@@ -2824,7 +2856,7 @@ public static unsafe partial class DxgiDesktopCapturer
                 Rectangle rect = uncoveredRects[r];
                 if (rect.Width <= 0 || rect.Height <= 0) continue;
                 int bands = (long)rect.Width * rect.Height >= 200_000
-                    ? Math.Min(Environment.ProcessorCount, Math.Max(1, rect.Height / 64))
+                    ? Math.Min(effProcs, Math.Max(1, rect.Height / 64))
                     : 1;
                 for (int b = 0; b < bands; b++)
                 {
@@ -2842,7 +2874,7 @@ public static unsafe partial class DxgiDesktopCapturer
             int slices = !useParallel ? 1
                 : (job.Rotation is ModeRotation.Rotate90 or ModeRotation.Rotate270)
                     ? Math.Max(1, (srcH + 31) / 32)
-                    : Math.Min(Environment.ProcessorCount, Math.Max(1, srcH / 24));
+                    : Math.Min(effProcs, Math.Max(1, srcH / 24));
             for (int s = 0; s < slices; s++)
             {
                 sliceList.Add(new ReadbackSlice(j, s, slices));
@@ -2957,15 +2989,18 @@ public static unsafe partial class DxgiDesktopCapturer
 
                             lock (gate)
                             {
-                                if (Volatile.Read(ref mappedCount) <= slice.JobIndex &&
-                                    Volatile.Read(ref mappingFinished) == 0 &&
-                                    Volatile.Read(ref failure) == null &&
-                                    (activeSink == null || Volatile.Read(ref mappedCount) >= jobCount - 1 || !activeSink.HasReadyWork))
+                                Interlocked.Increment(ref waitingWorkers);
+                                try
                                 {
-                                    Interlocked.Increment(ref waitingWorkers);
-                                    try { Monitor.Wait(gate); }
-                                    finally { Interlocked.Decrement(ref waitingWorkers); }
+                                    if (Volatile.Read(ref mappedCount) <= slice.JobIndex &&
+                                        Volatile.Read(ref mappingFinished) == 0 &&
+                                        Volatile.Read(ref failure) == null &&
+                                        (activeSink == null || Volatile.Read(ref mappedCount) >= jobCount - 1 || !activeSink.HasReadyWork))
+                                    {
+                                        Monitor.Wait(gate);
+                                    }
                                 }
+                                finally { Interlocked.Decrement(ref waitingWorkers); }
                             }
                         }
                         if (Volatile.Read(ref mappedCount) <= slice.JobIndex || Volatile.Read(ref failure) != null)
@@ -3023,7 +3058,7 @@ public static unsafe partial class DxgiDesktopCapturer
             // Spawn workers BEFORE Context.Map(j0) when dead-corner fill slices exist so workers fill uncovered regions
             // completely in parallel with any PCIe Map synchronization on strip 0!
             bool spawnedEarly = false;
-            int helperCount = Math.Min(totalSlices, Environment.ProcessorCount) - 1;
+            int helperCount = Math.Min(totalSlices, effProcs) - 1;
             Action workerAction = DrainSlices;
 
             void SpawnHelpers()
@@ -3064,10 +3099,11 @@ public static unsafe partial class DxgiDesktopCapturer
                 }
                 else
                 {
-                    lock (gate)
+                    Volatile.Write(ref mappedCount, j + 1);
+                    Interlocked.MemoryBarrier();
+                    if (Volatile.Read(ref waitingWorkers) > 0)
                     {
-                        Volatile.Write(ref mappedCount, j + 1);
-                        Monitor.PulseAll(gate);
+                        lock (gate) Monitor.PulseAll(gate);
                     }
                 }
             }
@@ -3144,7 +3180,6 @@ public static unsafe partial class DxgiDesktopCapturer
         }
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void DispatchWorkStealing(int itemCount, Action<int> body)
     {
         if (itemCount <= 1)
@@ -3203,7 +3238,6 @@ public static unsafe partial class DxgiDesktopCapturer
     /// Copies a sub-rectangle from a mapped BGRA texture into the destination virtual desktop buffer, applying
     /// clockwise DXGI ModeRotation and forcing every pixel's alpha byte to 255 in a single pass.
     /// </summary>
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void CopyRotatedSubrect(byte* srcBase, int srcPitch, int srcX0, int srcY0, int srcW, int srcH,
         byte* dstBase, int dstStride, int dstX0, int dstY0, ModeRotation rotation, bool parallel)
     {

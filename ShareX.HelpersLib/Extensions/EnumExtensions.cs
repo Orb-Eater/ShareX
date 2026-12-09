@@ -129,34 +129,72 @@ namespace ShareX.HelpersLib
 
         public static bool HasFlag<T>(this Enum value, params T[] flags)
         {
+            if (flags == null) throw new ArgumentNullException(nameof(flags));
+            if (flags.Length == 0) throw new InvalidOperationException("Sequence contains no elements");
+
             ulong keysVal = Convert.ToUInt64(value);
-            ulong flagVal = flags.Select(x => Convert.ToUInt64(x)).Aggregate((x, next) => x | next);
+            ulong flagVal = 0;
+            for (int i = 0; i < flags.Length; i++)
+            {
+                flagVal |= Convert.ToUInt64(flags[i]);
+            }
             return (keysVal & flagVal) == flagVal;
         }
 
         public static bool HasFlagAny<T>(this Enum value, params T[] flags)
         {
-            return flags.Any(x => value.HasFlag(x));
+            if (flags == null) throw new ArgumentNullException(nameof(flags));
+            if (flags.Length == 0) return false;
+
+            ulong keysVal = Convert.ToUInt64(value);
+            for (int i = 0; i < flags.Length; i++)
+            {
+                ulong flagVal = Convert.ToUInt64(flags[i]);
+                if ((keysVal & flagVal) == flagVal)
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         public static T Add<T>(this Enum value, params T[] flags)
         {
-            ulong keysVal = Convert.ToUInt64(value);
-            ulong flagVal = flags.Select(x => Convert.ToUInt64(x)).Aggregate(keysVal, (x, next) => x | next);
+            if (flags == null) throw new ArgumentNullException(nameof(flags));
+
+            ulong flagVal = Convert.ToUInt64(value);
+            for (int i = 0; i < flags.Length; i++)
+            {
+                flagVal |= Convert.ToUInt64(flags[i]);
+            }
             return (T)Enum.ToObject(typeof(T), flagVal);
         }
 
         public static T Remove<T>(this Enum value, params T[] flags)
         {
+            if (flags == null) throw new ArgumentNullException(nameof(flags));
+            if (flags.Length == 0) throw new InvalidOperationException("Sequence contains no elements");
+
             ulong keysVal = Convert.ToUInt64(value);
-            ulong flagVal = flags.Select(x => Convert.ToUInt64(x)).Aggregate((x, next) => x | next);
+            ulong flagVal = 0;
+            for (int i = 0; i < flags.Length; i++)
+            {
+                flagVal |= Convert.ToUInt64(flags[i]);
+            }
             return (T)Enum.ToObject(typeof(T), keysVal & ~flagVal);
         }
 
         public static T Swap<T>(this Enum value, params T[] flags)
         {
+            if (flags == null) throw new ArgumentNullException(nameof(flags));
+            if (flags.Length == 0) throw new InvalidOperationException("Sequence contains no elements");
+
             ulong keysVal = Convert.ToUInt64(value);
-            ulong flagVal = flags.Select(x => Convert.ToUInt64(x)).Aggregate((x, next) => x | next);
+            ulong flagVal = 0;
+            for (int i = 0; i < flags.Length; i++)
+            {
+                flagVal |= Convert.ToUInt64(flags[i]);
+            }
             return (T)Enum.ToObject(typeof(T), keysVal ^ flagVal);
         }
 

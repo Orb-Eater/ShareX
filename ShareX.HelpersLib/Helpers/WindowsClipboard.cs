@@ -63,9 +63,37 @@ internal static class WindowsClipboard
     private static int dibCacheEpoch;
     private static int dibPrewarmInFlight;
     private static int dibPrewarmTargetBytes;
+    private static uint cachedPngFormat;
+    private static uint cachedHtmlFormat;
+    private static uint cachedDropEffectFormat;
     private const int MinCachedDibBytes = 1024 * 1024;
     [ThreadStatic] private static IntPtr lastTakenDibHandle;
     [ThreadStatic] private static int lastTakenDibEpoch;
+
+    private sealed class PrewarmRequest(int targetBytes, int expectedEpoch)
+    {
+        public readonly int TargetBytes = targetBytes;
+        public readonly int ExpectedEpoch = expectedEpoch;
+    }
+
+    private sealed class FaultSliceBatch(IntPtr basePtr, int pageCount, int workerCount)
+    {
+        public readonly IntPtr BasePtr = basePtr;
+        public readonly int PageCount = pageCount;
+        public readonly int WorkerCount = workerCount;
+        public int NextWorker = -1;
+        public int Pending = 1;
+        public readonly object DoneGate = new();
+    }
+
+    private static uint GetCachedFormat(ref uint cacheField, string name)
+    {
+        uint cached = Volatile.Read(ref cacheField);
+        if (cached != 0) return cached;
+        uint registered = RegisterFormat(name);
+        Volatile.Write(ref cacheField, registered);
+        return registered;
+    }
 
     internal static int CurrentCacheEpoch
     {
@@ -104,14 +132,6 @@ internal static class WindowsClipboard
             IntPtr stale = IntPtr.Zero;
             lock (dibCacheLock)
             {
-                if (cachedDibHandle == IntPtr.Zero &&
-                    Volatile.Read(ref dibPrewarmInFlight) != 0 &&
-                    dibPrewarmTargetBytes == exactByteLength)
-                {
-                    // Coalesce burst captures with an already-running prewarm instead of doubling 38 MB page faults.
-                    Monitor.Wait(dibCacheLock, 15);
-                }
-
                 epochSnapshot = dibCacheEpoch;
                 if (cachedDibHandle != IntPtr.Zero)
                 {
@@ -205,7 +225,8 @@ internal static class WindowsClipboard
 
         bool queued = ThreadPool.UnsafeQueueUserWorkItem(static state =>
         {
-            (int targetBytes, int expectedEpoch) = ((int, int))state;
+            int targetBytes = state.TargetBytes;
+            int expectedEpoch = state.ExpectedEpoch;
             IntPtr handle = IntPtr.Zero;
             try
             {
@@ -230,18 +251,53 @@ internal static class WindowsClipboard
                         if (targetBytes >= 4 * 1024 * 1024)
                         {
                             int pageCount = (int)(((long)targetBytes + 4095L) >> 12);
-                            int faultWorkers = Math.Clamp(Environment.ProcessorCount >> 3, 2, 4);
-                            IntPtr basePtrInt = ptr;
-                            System.Threading.Tasks.Parallel.For(0, faultWorkers, w =>
+                            int faultWorkers = Math.Clamp(FastPngWriter.GetEffectiveProcessorCount() >> 1, 2, 8);
+                            FaultSliceBatch batch = new(ptr, pageCount, faultWorkers);
+                            static void TouchSlice(FaultSliceBatch b)
                             {
-                                int p0 = (int)((long)pageCount * w / faultWorkers);
-                                int p1 = (int)((long)pageCount * (w + 1) / faultWorkers);
-                                byte* wp = (byte*)basePtrInt;
+                                int w = Interlocked.Increment(ref b.NextWorker);
+                                if (w >= b.WorkerCount) return;
+                                int p0 = (int)((long)b.PageCount * w / b.WorkerCount);
+                                int p1 = (int)((long)b.PageCount * (w + 1) / b.WorkerCount);
+                                byte* wp = (byte*)b.BasePtr;
                                 for (int pg = p0; pg < p1; pg++)
                                 {
                                     wp[(long)pg << 12] = 0;
                                 }
-                            });
+                            }
+                            for (int i = 1; i < faultWorkers; i++)
+                            {
+                                Interlocked.Increment(ref batch.Pending);
+                                if (!ThreadPool.UnsafeQueueUserWorkItem(static b =>
+                                {
+                                    try { TouchSlice(b); }
+                                    finally
+                                    {
+                                        if (Interlocked.Decrement(ref b.Pending) == 0)
+                                        {
+                                            lock (b.DoneGate) Monitor.Pulse(b.DoneGate);
+                                        }
+                                    }
+                                }, batch, preferLocal: false))
+                                {
+                                    Interlocked.Decrement(ref batch.Pending);
+                                    TouchSlice(batch);
+                                }
+                            }
+                            while (Volatile.Read(ref batch.NextWorker) < faultWorkers - 1)
+                            {
+                                TouchSlice(batch);
+                            }
+                            if (Interlocked.Decrement(ref batch.Pending) > 0)
+                            {
+                                lock (batch.DoneGate)
+                                {
+                                    while (Volatile.Read(ref batch.Pending) > 0)
+                                    {
+                                        Monitor.Wait(batch.DoneGate);
+                                    }
+                                }
+                            }
                         }
                         else
                         {
@@ -250,7 +306,6 @@ internal static class WindowsClipboard
                                 p[offset] = 0;
                             }
                         }
-                        p[targetBytes - 1] = 0;
                     }
                     finally
                     {
@@ -269,6 +324,7 @@ internal static class WindowsClipboard
                         cachedDibByteLength = targetBytes;
                         handle = IntPtr.Zero;
                         installed = true;
+                        Monitor.PulseAll(dibCacheLock);
                     }
                 }
 
@@ -295,7 +351,7 @@ internal static class WindowsClipboard
                     Monitor.PulseAll(dibCacheLock);
                 }
             }
-        }, (exactByteLength, epochSnapshot), preferLocal: false);
+        }, new PrewarmRequest(exactByteLength, epochSnapshot), preferLocal: false);
 
         if (!queued)
         {
@@ -408,13 +464,13 @@ internal static class WindowsClipboard
             }
             return virtualCommitted;
         }
-        if (window == IntPtr.Zero || !IsWindow(window))
+        if (window == IntPtr.Zero)
         {
             invalidWindow = true;
             return false;
         }
-        uint png = RegisterFormat(ClipboardHelpers.FORMAT_PNG);
-        uint html = image.HtmlHandle == IntPtr.Zero ? 0 : RegisterFormat(ClipboardDataFormats.Html);
+        uint png = GetCachedFormat(ref cachedPngFormat, ClipboardHelpers.FORMAT_PNG);
+        uint html = image.HtmlHandle == IntPtr.Zero ? 0 : GetCachedFormat(ref cachedHtmlFormat, ClipboardDataFormats.Html);
         bool committed = false;
         lock (commitSync)
         {
@@ -442,17 +498,17 @@ internal static class WindowsClipboard
                 SetHandle(png, ref image.PngHandle);
                 if (html != 0) SetHandle(html, ref image.HtmlHandle);
                 committed = true;
-                return true;
             }
             finally
             {
                 NativeMethods.CloseClipboard();
-                if (committed && committedDibBytes >= MinCachedDibBytes)
-                {
-                    SchedulePrewarmDibHGlobal(committedDibBytes);
-                }
             }
         }
+        if (committed && committedDibBytes >= MinCachedDibBytes)
+        {
+            SchedulePrewarmDibHGlobal(committedDibBytes);
+        }
+        return committed;
     }
 
     // Places existing file/folder paths on the Win32 clipboard strictly as CF_HDROP (+ Preferred DropEffect = COPY)
@@ -496,7 +552,7 @@ internal static class WindowsClipboard
                 return true;
             }
 
-            uint dropEffectFormat = RegisterFormat(PreferredDropEffectFormat);
+            uint dropEffectFormat = GetCachedFormat(ref cachedDropEffectFormat, PreferredDropEffectFormat);
 
             Open(window);
             try

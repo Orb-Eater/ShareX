@@ -25,6 +25,7 @@
 
 using Microsoft.VisualBasic.FileIO;
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -218,22 +219,70 @@ namespace ShareX.HelpersLib
             return "";
         }
 
-        public static string SanitizeFileName(string fileName, string replaceWith = "")
+        private static readonly SearchValues<char> InvalidFileNameCharsSearch = SearchValues.Create(Path.GetInvalidFileNameChars());
+        private static readonly SearchValues<char> InvalidPathCharsSearch = CreateInvalidPathCharsSearch();
+
+        private static SearchValues<char> CreateInvalidPathCharsSearch()
         {
-            char[] invalidChars = Path.GetInvalidFileNameChars();
-            return SanitizeFileName(fileName, replaceWith, invalidChars);
+            char[] fileInvalid = Path.GetInvalidFileNameChars();
+            char dirSep = Path.DirectorySeparatorChar;
+            char altSep = Path.AltDirectorySeparatorChar;
+            char[] filtered = new char[fileInvalid.Length];
+            int count = 0;
+            for (int i = 0; i < fileInvalid.Length; i++)
+            {
+                char c = fileInvalid[i];
+                if (c != dirSep && c != altSep)
+                {
+                    filtered[count++] = c;
+                }
+            }
+            return SearchValues.Create(filtered.AsSpan(0, count));
         }
 
-        private static string SanitizeFileName(string fileName, string replaceWith, char[] invalidChars)
+        private static string SanitizeWithSearchValues(string value, string replaceWith, SearchValues<char> invalidChars)
         {
-            fileName = fileName.Trim();
-
-            foreach (char c in invalidChars)
+            value = value.Trim();
+            ReadOnlySpan<char> span = value.AsSpan();
+            int idx = span.IndexOfAny(invalidChars);
+            if (idx < 0)
             {
-                fileName = fileName.Replace(c.ToString(), replaceWith);
+                return value;
             }
 
-            return fileName;
+            replaceWith ??= "";
+            StringBuilder sb = new StringBuilder(value.Length);
+            int start = 0;
+            while (true)
+            {
+                if (idx > start)
+                {
+                    sb.Append(span.Slice(start, idx - start));
+                }
+                if (replaceWith.Length > 0)
+                {
+                    sb.Append(replaceWith);
+                }
+                start = idx + 1;
+                if (start >= span.Length)
+                {
+                    break;
+                }
+                int rel = span.Slice(start).IndexOfAny(invalidChars);
+                if (rel < 0)
+                {
+                    sb.Append(span.Slice(start));
+                    break;
+                }
+                idx = start + rel;
+            }
+
+            return sb.ToString();
+        }
+
+        public static string SanitizeFileName(string fileName, string replaceWith = "")
+        {
+            return SanitizeWithSearchValues(fileName, replaceWith, InvalidFileNameCharsSearch);
         }
 
         public static string SanitizePath(string path, string replaceWith = "")
@@ -242,13 +291,12 @@ namespace ShareX.HelpersLib
 
             if (!string.IsNullOrEmpty(root))
             {
-                path = path.Substring(root.Length);
+                string rest = path.Substring(root.Length);
+                string sanitized = SanitizeWithSearchValues(rest, replaceWith, InvalidPathCharsSearch);
+                return ReferenceEquals(sanitized, rest) ? path : root + sanitized;
             }
 
-            char[] invalidChars = Path.GetInvalidFileNameChars().Except(new char[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }).ToArray();
-            path = SanitizeFileName(path, replaceWith, invalidChars);
-
-            return root + path;
+            return SanitizeWithSearchValues(path, replaceWith, InvalidPathCharsSearch);
         }
 
         public static bool OpenFile(string filePath)
@@ -423,7 +471,7 @@ namespace ShareX.HelpersLib
 
         public static string ExpandFolderVariables(string path, bool supportCustomSpecialFolders = false)
         {
-            if (!string.IsNullOrEmpty(path))
+            if (!string.IsNullOrEmpty(path) && path.IndexOf('%') >= 0)
             {
                 try
                 {
@@ -431,13 +479,29 @@ namespace ShareX.HelpersLib
                     {
                         foreach (KeyValuePair<string, string> specialFolder in HelpersOptions.ShareXSpecialFolders)
                         {
-                            path = path.Replace($"%{specialFolder.Key}%", specialFolder.Value, StringComparison.OrdinalIgnoreCase);
+                            string token = $"%{specialFolder.Key}%";
+                            if (path.Contains(token, StringComparison.OrdinalIgnoreCase))
+                            {
+                                path = path.Replace(token, specialFolder.Value, StringComparison.OrdinalIgnoreCase);
+                                if (path.IndexOf('%') < 0)
+                                {
+                                    return path;
+                                }
+                            }
                         }
                     }
 
                     foreach (Environment.SpecialFolder specialFolder in Helpers.GetEnums<Environment.SpecialFolder>())
                     {
-                        path = path.Replace($"%{specialFolder}%", Environment.GetFolderPath(specialFolder), StringComparison.OrdinalIgnoreCase);
+                        string token = $"%{specialFolder}%";
+                        if (path.Contains(token, StringComparison.OrdinalIgnoreCase))
+                        {
+                            path = path.Replace(token, Environment.GetFolderPath(specialFolder), StringComparison.OrdinalIgnoreCase);
+                            if (path.IndexOf('%') < 0)
+                            {
+                                return path;
+                            }
+                        }
                     }
 
                     path = Environment.ExpandEnvironmentVariables(path);

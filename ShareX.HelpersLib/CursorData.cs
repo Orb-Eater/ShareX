@@ -27,6 +27,7 @@ using Microsoft.Win32;
 using SkiaSharp;
 using System;
 using System.Drawing;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
 
@@ -42,6 +43,7 @@ namespace ShareX.HelpersLib
         public Point Hotspot { get; private set; }
         public Point DrawPosition => new Point(Position.X - Hotspot.X, Position.Y - Hotspot.Y);
         public bool IsVisible { get; private set; }
+        private Size _nativeSize;
 
         public CursorData()
         {
@@ -53,9 +55,10 @@ namespace ShareX.HelpersLib
             Handle = IntPtr.Zero;
             Position = Point.Empty;
             IsVisible = false;
+            _nativeSize = Size.Empty;
 
             CursorInfo cursorInfo = new CursorInfo();
-            cursorInfo.cbSize = Marshal.SizeOf(cursorInfo);
+            cursorInfo.cbSize = Unsafe.SizeOf<CursorInfo>();
 
             if (NativeMethods.GetCursorInfo(out cursorInfo))
             {
@@ -65,43 +68,60 @@ namespace ShareX.HelpersLib
                 SizeMultiplier = GetCursorSizeMultiplier();
                 IsVisible = cursorInfo.flags == NativeConstants.CURSOR_SHOWING;
 
-                if (IsVisible)
+                if (IsVisible && Handle != IntPtr.Zero)
                 {
-                    IntPtr iconHandle = NativeMethods.CopyIcon(Handle);
-
-                    if (iconHandle != IntPtr.Zero)
+                    IntPtr copiedIcon = IntPtr.Zero;
+                    bool gotInfo = NativeMethods.GetIconInfo(Handle, out IconInfo iconInfo);
+                    if (!gotInfo)
                     {
-                        if (NativeMethods.GetIconInfo(iconHandle, out IconInfo iconInfo))
+                        copiedIcon = NativeMethods.CopyIcon(Handle);
+                        if (copiedIcon != IntPtr.Zero)
                         {
-                            if (IsDefaultSize)
-                            {
-                                Hotspot = new Point(iconInfo.xHotspot, iconInfo.yHotspot);
-                            }
-                            else
-                            {
-                                Hotspot = new Point((int)Math.Round(iconInfo.xHotspot * SizeMultiplier), (int)Math.Round(iconInfo.yHotspot * SizeMultiplier));
-                            }
+                            gotInfo = NativeMethods.GetIconInfo(copiedIcon, out iconInfo);
+                        }
+                    }
 
-                            if (iconInfo.hbmColor != IntPtr.Zero)
-                            {
-                                NativeMethods.DeleteObject(iconInfo.hbmColor);
-                            }
+                    if (gotInfo)
+                    {
+                        if (IsDefaultSize)
+                        {
+                            Hotspot = new Point(iconInfo.xHotspot, iconInfo.yHotspot);
+                        }
+                        else
+                        {
+                            Hotspot = new Point((int)Math.Round(iconInfo.xHotspot * SizeMultiplier), (int)Math.Round(iconInfo.yHotspot * SizeMultiplier));
+                        }
 
-                            if (iconInfo.hbmMask != IntPtr.Zero)
+                        IntPtr sizeBmp = iconInfo.hbmColor != IntPtr.Zero ? iconInfo.hbmColor : iconInfo.hbmMask;
+                        if (sizeBmp != IntPtr.Zero)
+                        {
+                            Size bmpSize = WindowsImageInterop.GetBitmapSize(sizeBmp);
+                            int cursorWidth = bmpSize.Width;
+                            int cursorHeight = iconInfo.hbmColor != IntPtr.Zero ? bmpSize.Height : bmpSize.Height / 2;
+                            if (cursorWidth > 0 && cursorHeight > 0)
                             {
+                                _nativeSize = new Size(cursorWidth, cursorHeight);
                                 if (!IsDefaultSize)
                                 {
-                                    Size maskSize = WindowsImageInterop.GetBitmapSize(iconInfo.hbmMask);
-                                    int cursorWidth = maskSize.Width;
-                                    int cursorHeight = iconInfo.hbmColor != IntPtr.Zero ? maskSize.Height : maskSize.Height / 2;
                                     Size = new Size((int)Math.Round(cursorWidth * SizeMultiplier), (int)Math.Round(cursorHeight * SizeMultiplier));
                                 }
-
-                                NativeMethods.DeleteObject(iconInfo.hbmMask);
                             }
                         }
 
-                        NativeMethods.DestroyIcon(iconHandle);
+                        if (iconInfo.hbmColor != IntPtr.Zero)
+                        {
+                            NativeMethods.DeleteObject(iconInfo.hbmColor);
+                        }
+
+                        if (iconInfo.hbmMask != IntPtr.Zero)
+                        {
+                            NativeMethods.DeleteObject(iconInfo.hbmMask);
+                        }
+                    }
+
+                    if (copiedIcon != IntPtr.Zero)
+                    {
+                        NativeMethods.DestroyIcon(copiedIcon);
                     }
                 }
             }
@@ -143,7 +163,7 @@ namespace ShareX.HelpersLib
             }
 
             Volatile.Write(ref _cachedSizeMultiplier, sizeMultiplier);
-            Volatile.Write(ref _cachedSizeMultiplierUntilTicks, now + 2000);
+            Volatile.Write(ref _cachedSizeMultiplierUntilTicks, now + 60000);
             return sizeMultiplier;
         }
 
@@ -166,13 +186,14 @@ namespace ShareX.HelpersLib
 
         public void DrawCursor(SKBitmap image, Point offset) => _ = DrawCursorWithBounds(image, offset);
 
-        public Rectangle DrawCursorWithBounds(SKBitmap image, Point offset)
+        public unsafe Rectangle DrawCursorWithBounds(SKBitmap image, Point offset)
         {
             if (!IsVisible || image == null) return Rectangle.Empty;
             Point position = new(DrawPosition.X - offset.X, DrawPosition.Y - offset.Y);
+            Size effectiveSize = Size.IsEmpty ? _nativeSize : Size;
             const int maxCursorExtent = 512;
-            int cw = Size.Width > 0 ? Size.Width : maxCursorExtent;
-            int ch = Size.Height > 0 ? Size.Height : maxCursorExtent;
+            int cw = effectiveSize.Width > 0 ? effectiveSize.Width : maxCursorExtent;
+            int ch = effectiveSize.Height > 0 ? effectiveSize.Height : maxCursorExtent;
             if (position.X + cw <= 0 || position.Y + ch <= 0 || position.X >= image.Width || position.Y >= image.Height)
             {
                 return Rectangle.Empty;
@@ -181,14 +202,97 @@ namespace ShareX.HelpersLib
             using SKBitmap cursor = ToBitmap(image, offset);
             if (cursor == null) return Rectangle.Empty;
             if (position.X + cursor.Width <= 0 || position.Y + cursor.Height <= 0) return Rectangle.Empty;
+
+            if (image.ColorType == SKColorType.Bgra8888 &&
+                cursor.ColorType == SKColorType.Bgra8888 &&
+                cursor.AlphaType == SKAlphaType.Premul &&
+                (image.AlphaType == SKAlphaType.Opaque || image.AlphaType == SKAlphaType.Premul || image.AlphaType == SKAlphaType.Unpremul))
+            {
+                IntPtr dstPtrInt = image.GetPixels();
+                IntPtr srcPtrInt = cursor.GetPixels();
+                if (dstPtrInt != IntPtr.Zero && srcPtrInt != IntPtr.Zero)
+                {
+                    int x0 = Math.Max(0, position.X);
+                    int y0 = Math.Max(0, position.Y);
+                    int x1 = Math.Min(image.Width, position.X + cursor.Width);
+                    int y1 = Math.Min(image.Height, position.Y + cursor.Height);
+                    int srcX0 = x0 - position.X;
+                    int srcY0 = y0 - position.Y;
+                    int copyW = x1 - x0;
+                    int copyH = y1 - y0;
+                    bool canDirectBlend = true;
+                    if (copyW > 0 && copyH > 0)
+                    {
+                        byte* dstBase = (byte*)dstPtrInt;
+                        byte* srcBase = (byte*)srcPtrInt;
+                        int dstStride = image.RowBytes;
+                        int srcStride = cursor.RowBytes;
+                        bool dstUnpremul = image.AlphaType == SKAlphaType.Unpremul;
+                        if (dstUnpremul)
+                        {
+                            // Premul SrcOver matches Skia on Unpremul when every destination pixel under the cursor is opaque (alpha == 255).
+                            for (int y = 0; y < copyH && canDirectBlend; y++)
+                            {
+                                uint* dRow = (uint*)(dstBase + (long)(y0 + y) * dstStride) + x0;
+                                for (int x = 0; x < copyW; x++)
+                                {
+                                    if ((dRow[x] >> 24) != 255u) { canDirectBlend = false; break; }
+                                }
+                            }
+                        }
+                        if (canDirectBlend)
+                        {
+                            bool dstOpaque = image.AlphaType == SKAlphaType.Opaque || dstUnpremul;
+                            for (int y = 0; y < copyH; y++)
+                            {
+                                uint* sRow = (uint*)(srcBase + (long)(srcY0 + y) * srcStride) + srcX0;
+                                uint* dRow = (uint*)(dstBase + (long)(y0 + y) * dstStride) + x0;
+                                for (int x = 0; x < copyW; x++)
+                                {
+                                    uint s = sRow[x];
+                                    uint sa = s >> 24;
+                                    if (sa == 0) continue;
+                                    if (sa == 255)
+                                    {
+                                        dRow[x] = s;
+                                        continue;
+                                    }
+                                    uint d = dRow[x];
+                                    uint invA256 = 256u - sa;
+                                    uint sb = s & 0xFFu;
+                                    uint sg = (s >> 8) & 0xFFu;
+                                    uint sr = (s >> 16) & 0xFFu;
+                                    uint db = d & 0xFFu;
+                                    uint dg = (d >> 8) & 0xFFu;
+                                    uint dr = (d >> 16) & 0xFFu;
+                                    uint ob = sb + ((db * invA256) >> 8);
+                                    uint og = sg + ((dg * invA256) >> 8);
+                                    uint or_ = sr + ((dr * invA256) >> 8);
+                                    if (ob > 255u) ob = 255u;
+                                    if (og > 255u) og = 255u;
+                                    if (or_ > 255u) or_ = 255u;
+                                    uint oa = dstOpaque ? 255u : Math.Min(255u, sa + (((d >> 24) * invA256) >> 8));
+                                    dRow[x] = (oa << 24) | (or_ << 16) | (og << 8) | ob;
+                                }
+                            }
+                            image.NotifyPixelsChanged();
+                        }
+                    }
+                    if (canDirectBlend)
+                    {
+                        return new Rectangle(position.X, position.Y, cursor.Width, cursor.Height);
+                    }
+                }
+            }
+
             using SKCanvas canvas = new(image);
             canvas.DrawBitmap(cursor, position.X, position.Y);
             return new Rectangle(position.X, position.Y, cursor.Width, cursor.Height);
         }
 
-        public SKBitmap ToBitmap() => WindowsImageInterop.FromIcon(Handle, Size);
+        public SKBitmap ToBitmap() => WindowsImageInterop.FromIcon(Handle, Size.IsEmpty ? _nativeSize : Size);
 
-        public SKBitmap ToBitmap(SKBitmap background, Point offset) => WindowsImageInterop.FromIcon(Handle, Size, background,
+        public SKBitmap ToBitmap(SKBitmap background, Point offset) => WindowsImageInterop.FromIcon(Handle, Size.IsEmpty ? _nativeSize : Size, background,
             new Point(DrawPosition.X - offset.X, DrawPosition.Y - offset.Y));
     }
 }

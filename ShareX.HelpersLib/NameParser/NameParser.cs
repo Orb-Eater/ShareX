@@ -74,6 +74,32 @@ namespace ShareX.HelpersLib
             return new NameParser(nameParserType).Parse(pattern);
         }
 
+        private static bool ContainsChar(StringBuilder sb, char c)
+        {
+            int len = sb.Length;
+            for (int i = 0; i < len; i++)
+            {
+                if (sb[i] == c) return true;
+            }
+            return false;
+        }
+
+        private static bool ContainsToken(StringBuilder sb, string token)
+        {
+            int tLen = token.Length;
+            int limit = sb.Length - tLen;
+            if (limit < 0) return false;
+            char first = token[0];
+            for (int i = 0; i <= limit; i++)
+            {
+                if (sb[i] != first) continue;
+                int j = 1;
+                while (j < tLen && sb[i + j] == token[j]) j++;
+                if (j == tLen) return true;
+            }
+            return false;
+        }
+
         public string Parse(string pattern)
         {
             if (string.IsNullOrEmpty(pattern))
@@ -81,240 +107,358 @@ namespace ShareX.HelpersLib
                 return "";
             }
 
-            StringBuilder sb = new StringBuilder(pattern);
-
-            if (WindowText != null)
+            string result;
+            if (pattern.IndexOf('%') < 0)
             {
-                string windowText = SanitizeInput(WindowText);
-
-                if (MaxTitleLength > 0)
-                {
-                    windowText = windowText.Truncate(MaxTitleLength);
-                }
-
-                sb.Replace(CodeMenuEntryFilename.t.ToPrefixString(), windowText);
-            }
-
-            if (ProcessName != null)
-            {
-                string processName = SanitizeInput(ProcessName);
-
-                sb.Replace(CodeMenuEntryFilename.pn.ToPrefixString(), processName);
-            }
-
-            string width = "", height = "";
-
-            if (ImageWidth > 0)
-            {
-                width = ImageWidth.ToString();
-            }
-
-            if (ImageHeight > 0)
-            {
-                height = ImageHeight.ToString();
-            }
-
-            sb.Replace(CodeMenuEntryFilename.width.ToPrefixString(), width);
-            sb.Replace(CodeMenuEntryFilename.height.ToPrefixString(), height);
-
-            DateTime dt = DateTime.Now;
-
-            if (CustomTimeZone != null)
-            {
-                dt = TimeZoneInfo.ConvertTime(dt, CustomTimeZone);
-            }
-
-            sb.Replace(CodeMenuEntryFilename.mon2.ToPrefixString(), CultureInfo.InvariantCulture.DateTimeFormat.GetMonthName(dt.Month))
-                .Replace(CodeMenuEntryFilename.mon.ToPrefixString(), CultureInfo.CurrentCulture.DateTimeFormat.GetMonthName(dt.Month))
-                .Replace(CodeMenuEntryFilename.yy.ToPrefixString(), dt.ToString("yy"))
-                .Replace(CodeMenuEntryFilename.y.ToPrefixString(), dt.Year.ToString())
-                .Replace(CodeMenuEntryFilename.mo.ToPrefixString(), Helpers.AddZeroes(dt.Month))
-                .Replace(CodeMenuEntryFilename.d.ToPrefixString(), Helpers.AddZeroes(dt.Day));
-
-            string hour;
-
-            if (sb.ToString().Contains(CodeMenuEntryFilename.pm.ToPrefixString()))
-            {
-                hour = Helpers.HourTo12(dt.Hour);
+                result = pattern;
             }
             else
             {
-                hour = Helpers.AddZeroes(dt.Hour);
-            }
+                // Use literal "%..." tokens matching CodeMenuEntryFilename instead of referencing its static fields,
+                // avoiding 73 cold localized ResourceManager lookups on the first screenshot capture.
+                StringBuilder sb = new StringBuilder(pattern);
 
-            sb.Replace(CodeMenuEntryFilename.h.ToPrefixString(), hour)
-                .Replace(CodeMenuEntryFilename.mi.ToPrefixString(), Helpers.AddZeroes(dt.Minute))
-                .Replace(CodeMenuEntryFilename.s.ToPrefixString(), Helpers.AddZeroes(dt.Second))
-                .Replace(CodeMenuEntryFilename.ms.ToPrefixString(), Helpers.AddZeroes(dt.Millisecond, 3))
-                .Replace(CodeMenuEntryFilename.wy.ToPrefixString(), dt.WeekOfYear().ToString())
-                .Replace(CodeMenuEntryFilename.w2.ToPrefixString(), CultureInfo.InvariantCulture.DateTimeFormat.GetDayName(dt.DayOfWeek))
-                .Replace(CodeMenuEntryFilename.w.ToPrefixString(), CultureInfo.CurrentCulture.DateTimeFormat.GetDayName(dt.DayOfWeek))
-                .Replace(CodeMenuEntryFilename.pm.ToPrefixString(), dt.Hour >= 12 ? "PM" : "AM");
-
-            sb.Replace(CodeMenuEntryFilename.unix.ToPrefixString(), DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString());
-
-            if (sb.ToString().Contains(CodeMenuEntryFilename.i.ToPrefixString())
-                || sb.ToString().Contains(CodeMenuEntryFilename.ib.ToPrefixString())
-                || sb.ToString().Contains(CodeMenuEntryFilename.ib.ToPrefixString().Replace('b', 'B'))
-                || sb.ToString().Contains(CodeMenuEntryFilename.iAa.ToPrefixString())
-                || sb.ToString().Contains(CodeMenuEntryFilename.iAa.ToPrefixString().Replace("Aa", "aA"))
-                || sb.ToString().Contains(CodeMenuEntryFilename.ia.ToPrefixString())
-                || sb.ToString().Contains(CodeMenuEntryFilename.ia.ToPrefixString().Replace('a', 'A'))
-                || sb.ToString().Contains(CodeMenuEntryFilename.ix.ToPrefixString())
-                || sb.ToString().Contains(CodeMenuEntryFilename.ix.ToPrefixString().Replace('x', 'X')))
-            {
-                AutoIncrementNumber++;
-
-                // Base
-                try
+                if (WindowText != null && ContainsToken(sb, "%t"))
                 {
-                    foreach (Tuple<string, int[]> entry in ListEntryWithValues(sb.ToString(), CodeMenuEntryFilename.ib.ToPrefixString(), 2))
+                    string windowText = SanitizeInput(WindowText);
+
+                    if (MaxTitleLength > 0)
                     {
-                        sb.Replace(entry.Item1, Helpers.AddZeroes(AutoIncrementNumber.ToBase(entry.Item2[0], Helpers.AlphanumericInverse), entry.Item2[1]));
+                        windowText = windowText.Truncate(MaxTitleLength);
                     }
-                    foreach (Tuple<string, int[]> entry in ListEntryWithValues(sb.ToString(), CodeMenuEntryFilename.ib.ToPrefixString().Replace('b', 'B'), 2))
+
+                    sb.Replace("%t", windowText);
+                }
+
+                if (ProcessName != null && ContainsToken(sb, "%pn"))
+                {
+                    string processName = SanitizeInput(ProcessName);
+
+                    sb.Replace("%pn", processName);
+                }
+
+                if (ContainsChar(sb, '%'))
+                {
+                    if (ContainsToken(sb, "%width"))
                     {
-                        sb.Replace(entry.Item1, Helpers.AddZeroes(AutoIncrementNumber.ToBase(entry.Item2[0], Helpers.Alphanumeric), entry.Item2[1]));
+                        sb.Replace("%width", ImageWidth > 0 ? ImageWidth.ToString() : "");
+                    }
+
+                    if (ContainsToken(sb, "%height"))
+                    {
+                        sb.Replace("%height", ImageHeight > 0 ? ImageHeight.ToString() : "");
                     }
                 }
-                catch
+
+                if (ContainsChar(sb, '%'))
                 {
-                }
-
-                // Alphanumeric Dual Case (Base 62)
-                foreach (Tuple<string, int> entry in ListEntryWithValue(sb.ToString(), CodeMenuEntryFilename.iAa.ToPrefixString()))
-                {
-                    sb.Replace(entry.Item1, Helpers.AddZeroes(AutoIncrementNumber.ToBase(62, Helpers.Alphanumeric), entry.Item2));
-                }
-                sb.Replace(CodeMenuEntryFilename.iAa.ToPrefixString(), AutoIncrementNumber.ToBase(62, Helpers.Alphanumeric));
-
-                // Alphanumeric Dual Case (Base 62)
-                foreach (Tuple<string, int> entry in ListEntryWithValue(sb.ToString(), CodeMenuEntryFilename.iAa.ToPrefixString().Replace("Aa", "aA")))
-                {
-                    sb.Replace(entry.Item1, Helpers.AddZeroes(AutoIncrementNumber.ToBase(62, Helpers.AlphanumericInverse), entry.Item2));
-                }
-                sb.Replace(CodeMenuEntryFilename.iAa.ToPrefixString().Replace("Aa", "aA"), AutoIncrementNumber.ToBase(62, Helpers.AlphanumericInverse));
-
-                // Alphanumeric Single Case (Base 36)
-                foreach (Tuple<string, int> entry in ListEntryWithValue(sb.ToString(), CodeMenuEntryFilename.ia.ToPrefixString()))
-                {
-                    sb.Replace(entry.Item1, Helpers.AddZeroes(AutoIncrementNumber.ToBase(36, Helpers.Alphanumeric), entry.Item2).ToLowerInvariant());
-                }
-                sb.Replace(CodeMenuEntryFilename.ia.ToPrefixString(), AutoIncrementNumber.ToBase(36, Helpers.Alphanumeric).ToLowerInvariant());
-
-                // Alphanumeric Single Case Capital (Base 36)
-                foreach (Tuple<string, int> entry in ListEntryWithValue(sb.ToString(), CodeMenuEntryFilename.ia.ToPrefixString().Replace('a', 'A')))
-                {
-                    sb.Replace(entry.Item1, Helpers.AddZeroes(AutoIncrementNumber.ToBase(36, Helpers.Alphanumeric), entry.Item2).ToUpperInvariant());
-                }
-                sb.Replace(CodeMenuEntryFilename.ia.ToPrefixString().Replace('a', 'A'), AutoIncrementNumber.ToBase(36, Helpers.Alphanumeric).ToUpperInvariant());
-
-                // Hexadecimal (Base 16)
-                foreach (Tuple<string, int> entry in ListEntryWithValue(sb.ToString(), CodeMenuEntryFilename.ix.ToPrefixString()))
-                {
-                    sb.Replace(entry.Item1, AutoIncrementNumber.ToString("x" + entry.Item2.ToString()));
-                }
-                sb.Replace(CodeMenuEntryFilename.ix.ToPrefixString(), AutoIncrementNumber.ToString("x"));
-
-                // Hexadecimal Capital (Base 16)
-                foreach (Tuple<string, int> entry in ListEntryWithValue(sb.ToString(), CodeMenuEntryFilename.ix.ToPrefixString().Replace('x', 'X')))
-                {
-                    sb.Replace(entry.Item1, AutoIncrementNumber.ToString("X" + entry.Item2.ToString()));
-                }
-                sb.Replace(CodeMenuEntryFilename.ix.ToPrefixString().Replace('x', 'X'), AutoIncrementNumber.ToString("X"));
-
-                // Number (Base 10)
-                foreach (Tuple<string, int> entry in ListEntryWithValue(sb.ToString(), CodeMenuEntryFilename.i.ToPrefixString()))
-                {
-                    sb.Replace(entry.Item1, AutoIncrementNumber.ToString("d" + entry.Item2.ToString()));
-                }
-                sb.Replace(CodeMenuEntryFilename.i.ToPrefixString(), AutoIncrementNumber.ToString("d"));
-            }
-
-            sb.Replace(CodeMenuEntryFilename.un.ToPrefixString(), Environment.UserName);
-            sb.Replace(CodeMenuEntryFilename.uln.ToPrefixString(), Environment.UserDomainName);
-            sb.Replace(CodeMenuEntryFilename.cn.ToPrefixString(), Environment.MachineName);
-
-            if (Type == NameParserType.Text)
-            {
-                sb.Replace(CodeMenuEntryFilename.n.ToPrefixString(), Environment.NewLine);
-            }
-
-            string result = sb.ToString();
-
-            result = result.ReplaceAll(CodeMenuEntryFilename.radjective.ToPrefixString(),
-                () => CultureInfo.InvariantCulture.TextInfo.ToTitleCase(Helpers.GetRandomLine(Resources.adjectives)));
-            result = result.ReplaceAll(CodeMenuEntryFilename.ranimal.ToPrefixString(),
-                () => CultureInfo.InvariantCulture.TextInfo.ToTitleCase(Helpers.GetRandomLine(Resources.animals)));
-
-            foreach (Tuple<string, string> entry in ListEntryWithArgument(result, CodeMenuEntryFilename.rf.ToPrefixString()))
-            {
-                if (!AllowFileRead)
-                {
-                    result = result.Replace(entry.Item1, "");
-                    continue;
-                }
-
-                result = result.ReplaceAll(entry.Item1, () =>
-                {
-                    try
+                    bool hasDate = false;
+                    DateTime dt = default;
+                    DateTime GetDateTime()
                     {
-                        string path = entry.Item2;
-
-                        if (FileHelpers.IsTextFile(path))
+                        if (!hasDate)
                         {
-                            return Helpers.GetRandomLineFromFile(path);
+                            dt = DateTime.Now;
+                            if (CustomTimeZone != null)
+                            {
+                                dt = TimeZoneInfo.ConvertTime(dt, CustomTimeZone);
+                            }
+                            hasDate = true;
                         }
-                        else
-                        {
-                            throw new Exception(Localization.Strings.NameParser_Valid_text_file_required);
-                        }
+                        return dt;
                     }
-                    catch (Exception e) when (IsPreviewMode)
+
+                    if (ContainsToken(sb, "%mon2"))
+                        sb.Replace("%mon2", CultureInfo.InvariantCulture.DateTimeFormat.GetMonthName(GetDateTime().Month));
+                    if (ContainsToken(sb, "%mon"))
+                        sb.Replace("%mon", CultureInfo.CurrentCulture.DateTimeFormat.GetMonthName(GetDateTime().Month));
+                    if (ContainsToken(sb, "%yy"))
+                        sb.Replace("%yy", GetDateTime().ToString("yy"));
+                    if (ContainsToken(sb, "%y"))
+                        sb.Replace("%y", GetDateTime().Year.ToString());
+                    if (ContainsToken(sb, "%mo"))
+                        sb.Replace("%mo", Helpers.AddZeroes(GetDateTime().Month));
+                    if (ContainsToken(sb, "%d"))
+                        sb.Replace("%d", Helpers.AddZeroes(GetDateTime().Day));
+
+                    bool hasPm = ContainsToken(sb, "%pm");
+                    if (ContainsToken(sb, "%h"))
                     {
-                        return e.Message;
+                        int hr = GetDateTime().Hour;
+                        sb.Replace("%h", hasPm ? Helpers.HourTo12(hr) : Helpers.AddZeroes(hr));
                     }
-                });
-            }
+                    if (ContainsToken(sb, "%mi"))
+                        sb.Replace("%mi", Helpers.AddZeroes(GetDateTime().Minute));
+                    if (ContainsToken(sb, "%s"))
+                        sb.Replace("%s", Helpers.AddZeroes(GetDateTime().Second));
+                    if (ContainsToken(sb, "%ms"))
+                        sb.Replace("%ms", Helpers.AddZeroes(GetDateTime().Millisecond, 3));
+                    if (ContainsToken(sb, "%wy"))
+                        sb.Replace("%wy", GetDateTime().WeekOfYear().ToString());
+                    if (ContainsToken(sb, "%w2"))
+                        sb.Replace("%w2", CultureInfo.InvariantCulture.DateTimeFormat.GetDayName(GetDateTime().DayOfWeek));
+                    if (ContainsToken(sb, "%w"))
+                        sb.Replace("%w", CultureInfo.CurrentCulture.DateTimeFormat.GetDayName(GetDateTime().DayOfWeek));
+                    if (hasPm)
+                        sb.Replace("%pm", GetDateTime().Hour >= 12 ? "PM" : "AM");
+                }
 
-            foreach (Tuple<string, int> entry in ListEntryWithValue(result, CodeMenuEntryFilename.rna.ToPrefixString()))
-            {
-                result = result.ReplaceAll(entry.Item1, () => Helpers.RepeatGenerator(entry.Item2, () => Helpers.GetRandomChar(Helpers.Base56).ToString()));
-            }
+                if (ContainsChar(sb, '%'))
+                {
+                    if (ContainsToken(sb, "%unix"))
+                    {
+                        sb.Replace("%unix", DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString());
+                    }
 
-            foreach (Tuple<string, int> entry in ListEntryWithValue(result, CodeMenuEntryFilename.rn.ToPrefixString()))
-            {
-                result = result.ReplaceAll(entry.Item1, () => Helpers.RepeatGenerator(entry.Item2, () => Helpers.GetRandomChar(Helpers.Numbers).ToString()));
-            }
+                    // Every auto-increment token (%i, %ib, %iB, %iAa, %iaA, %ia, %iA, %ix, %iX) starts with "%i".
+                    if (ContainsToken(sb, "%i"))
+                    {
+                        AutoIncrementNumber++;
 
-            foreach (Tuple<string, int> entry in ListEntryWithValue(result, CodeMenuEntryFilename.ra.ToPrefixString()))
-            {
-                result = result.ReplaceAll(entry.Item1, () => Helpers.RepeatGenerator(entry.Item2, () => Helpers.GetRandomChar(Helpers.Alphanumeric).ToString()));
-            }
+                        // Base
+                        try
+                        {
+                            if (ContainsToken(sb, "%ib{"))
+                            {
+                                foreach (Tuple<string, int[]> entry in ListEntryWithValues(sb.ToString(), "%ib", 2))
+                                {
+                                    sb.Replace(entry.Item1, Helpers.AddZeroes(AutoIncrementNumber.ToBase(entry.Item2[0], Helpers.AlphanumericInverse), entry.Item2[1]));
+                                }
+                            }
+                            if (ContainsToken(sb, "%iB{"))
+                            {
+                                foreach (Tuple<string, int[]> entry in ListEntryWithValues(sb.ToString(), "%iB", 2))
+                                {
+                                    sb.Replace(entry.Item1, Helpers.AddZeroes(AutoIncrementNumber.ToBase(entry.Item2[0], Helpers.Alphanumeric), entry.Item2[1]));
+                                }
+                            }
+                        }
+                        catch
+                        {
+                        }
 
-            foreach (Tuple<string, int> entry in ListEntryWithValue(result, CodeMenuEntryFilename.rx.ToPrefixString()))
-            {
-                result = result.ReplaceAll(entry.Item1, () => Helpers.RepeatGenerator(entry.Item2, () => Helpers.GetRandomChar(Helpers.Hexadecimal.ToLowerInvariant()).ToString()));
-            }
+                        // Alphanumeric Dual Case (Base 62)
+                        if (ContainsToken(sb, "%iAa"))
+                        {
+                            if (ContainsToken(sb, "%iAa{"))
+                            {
+                                foreach (Tuple<string, int> entry in ListEntryWithValue(sb.ToString(), "%iAa"))
+                                {
+                                    sb.Replace(entry.Item1, Helpers.AddZeroes(AutoIncrementNumber.ToBase(62, Helpers.Alphanumeric), entry.Item2));
+                                }
+                            }
+                            sb.Replace("%iAa", AutoIncrementNumber.ToBase(62, Helpers.Alphanumeric));
+                        }
 
-            foreach (Tuple<string, int> entry in ListEntryWithValue(result, CodeMenuEntryFilename.rx.ToPrefixString().Replace('x', 'X')))
-            {
-                result = result.ReplaceAll(entry.Item1, () => Helpers.RepeatGenerator(entry.Item2, () => Helpers.GetRandomChar(Helpers.Hexadecimal.ToUpperInvariant()).ToString()));
-            }
+                        // Alphanumeric Dual Case (Base 62)
+                        if (ContainsToken(sb, "%iaA"))
+                        {
+                            if (ContainsToken(sb, "%iaA{"))
+                            {
+                                foreach (Tuple<string, int> entry in ListEntryWithValue(sb.ToString(), "%iaA"))
+                                {
+                                    sb.Replace(entry.Item1, Helpers.AddZeroes(AutoIncrementNumber.ToBase(62, Helpers.AlphanumericInverse), entry.Item2));
+                                }
+                            }
+                            sb.Replace("%iaA", AutoIncrementNumber.ToBase(62, Helpers.AlphanumericInverse));
+                        }
 
-            foreach (Tuple<string, int> entry in ListEntryWithValue(result, CodeMenuEntryFilename.remoji.ToPrefixString()))
-            {
-                result = result.ReplaceAll(entry.Item1, () => Helpers.RepeatGenerator(entry.Item2, () => RandomCrypto.Pick(Emoji.Emojis)));
-            }
+                        // Alphanumeric Single Case (Base 36)
+                        if (ContainsToken(sb, "%ia"))
+                        {
+                            if (ContainsToken(sb, "%ia{"))
+                            {
+                                foreach (Tuple<string, int> entry in ListEntryWithValue(sb.ToString(), "%ia"))
+                                {
+                                    sb.Replace(entry.Item1, Helpers.AddZeroes(AutoIncrementNumber.ToBase(36, Helpers.Alphanumeric), entry.Item2).ToLowerInvariant());
+                                }
+                            }
+                            sb.Replace("%ia", AutoIncrementNumber.ToBase(36, Helpers.Alphanumeric).ToLowerInvariant());
+                        }
 
-            result = result.ReplaceAll(CodeMenuEntryFilename.rna.ToPrefixString(), () => Helpers.GetRandomChar(Helpers.Base56).ToString());
-            result = result.ReplaceAll(CodeMenuEntryFilename.rn.ToPrefixString(), () => Helpers.GetRandomChar(Helpers.Numbers).ToString());
-            result = result.ReplaceAll(CodeMenuEntryFilename.ra.ToPrefixString(), () => Helpers.GetRandomChar(Helpers.Alphanumeric).ToString());
-            result = result.ReplaceAll(CodeMenuEntryFilename.rx.ToPrefixString(), () => Helpers.GetRandomChar(Helpers.Hexadecimal.ToLowerInvariant()).ToString());
-            result = result.ReplaceAll(CodeMenuEntryFilename.rx.ToPrefixString().Replace('x', 'X'), () => Helpers.GetRandomChar(Helpers.Hexadecimal.ToUpperInvariant()).ToString());
-            result = result.ReplaceAll(CodeMenuEntryFilename.guid.ToPrefixString().ToLowerInvariant(), () => Guid.NewGuid().ToString().ToLowerInvariant());
-            result = result.ReplaceAll(CodeMenuEntryFilename.guid.ToPrefixString().ToUpperInvariant(), () => Guid.NewGuid().ToString().ToUpperInvariant());
-            result = result.ReplaceAll(CodeMenuEntryFilename.remoji.ToPrefixString(), () => RandomCrypto.Pick(Emoji.Emojis));
+                        // Alphanumeric Single Case Capital (Base 36)
+                        if (ContainsToken(sb, "%iA"))
+                        {
+                            if (ContainsToken(sb, "%iA{"))
+                            {
+                                foreach (Tuple<string, int> entry in ListEntryWithValue(sb.ToString(), "%iA"))
+                                {
+                                    sb.Replace(entry.Item1, Helpers.AddZeroes(AutoIncrementNumber.ToBase(36, Helpers.Alphanumeric), entry.Item2).ToUpperInvariant());
+                                }
+                            }
+                            sb.Replace("%iA", AutoIncrementNumber.ToBase(36, Helpers.Alphanumeric).ToUpperInvariant());
+                        }
+
+                        // Hexadecimal (Base 16)
+                        if (ContainsToken(sb, "%ix"))
+                        {
+                            if (ContainsToken(sb, "%ix{"))
+                            {
+                                foreach (Tuple<string, int> entry in ListEntryWithValue(sb.ToString(), "%ix"))
+                                {
+                                    sb.Replace(entry.Item1, AutoIncrementNumber.ToString("x" + entry.Item2.ToString()));
+                                }
+                            }
+                            sb.Replace("%ix", AutoIncrementNumber.ToString("x"));
+                        }
+
+                        // Hexadecimal Capital (Base 16)
+                        if (ContainsToken(sb, "%iX"))
+                        {
+                            if (ContainsToken(sb, "%iX{"))
+                            {
+                                foreach (Tuple<string, int> entry in ListEntryWithValue(sb.ToString(), "%iX"))
+                                {
+                                    sb.Replace(entry.Item1, AutoIncrementNumber.ToString("X" + entry.Item2.ToString()));
+                                }
+                            }
+                            sb.Replace("%iX", AutoIncrementNumber.ToString("X"));
+                        }
+
+                        // Number (Base 10)
+                        if (ContainsToken(sb, "%i"))
+                        {
+                            if (ContainsToken(sb, "%i{"))
+                            {
+                                foreach (Tuple<string, int> entry in ListEntryWithValue(sb.ToString(), "%i"))
+                                {
+                                    sb.Replace(entry.Item1, AutoIncrementNumber.ToString("d" + entry.Item2.ToString()));
+                                }
+                            }
+                            sb.Replace("%i", AutoIncrementNumber.ToString("d"));
+                        }
+                    }
+
+                    if (ContainsToken(sb, "%un"))
+                        sb.Replace("%un", Environment.UserName);
+                    if (ContainsToken(sb, "%uln"))
+                        sb.Replace("%uln", Environment.UserDomainName);
+                    if (ContainsToken(sb, "%cn"))
+                        sb.Replace("%cn", Environment.MachineName);
+
+                    if (Type == NameParserType.Text && ContainsToken(sb, "%n"))
+                    {
+                        sb.Replace("%n", Environment.NewLine);
+                    }
+                }
+
+                result = sb.ToString();
+
+                if (result.IndexOf('%') >= 0)
+                {
+                    if (result.Contains("%r", StringComparison.Ordinal))
+                    {
+                        if (result.Contains("%radjective", StringComparison.Ordinal))
+                        {
+                            result = result.ReplaceAll("%radjective",
+                                () => CultureInfo.InvariantCulture.TextInfo.ToTitleCase(Helpers.GetRandomLine(Resources.adjectives)));
+                        }
+                        if (result.Contains("%ranimal", StringComparison.Ordinal))
+                        {
+                            result = result.ReplaceAll("%ranimal",
+                                () => CultureInfo.InvariantCulture.TextInfo.ToTitleCase(Helpers.GetRandomLine(Resources.animals)));
+                        }
+                        if (result.Contains("%rf{", StringComparison.Ordinal))
+                        {
+                            foreach (Tuple<string, string> entry in ListEntryWithArgument(result, "%rf"))
+                            {
+                                if (!AllowFileRead)
+                                {
+                                    result = result.Replace(entry.Item1, "");
+                                    continue;
+                                }
+
+                                result = result.ReplaceAll(entry.Item1, () =>
+                                {
+                                    try
+                                    {
+                                        string path = entry.Item2;
+
+                                        if (FileHelpers.IsTextFile(path))
+                                        {
+                                            return Helpers.GetRandomLineFromFile(path);
+                                        }
+                                        else
+                                        {
+                                            throw new Exception(Localization.Strings.NameParser_Valid_text_file_required);
+                                        }
+                                    }
+                                    catch (Exception e) when (IsPreviewMode)
+                                    {
+                                        return e.Message;
+                                    }
+                                });
+                            }
+                        }
+
+                        if (result.Contains("%rna{", StringComparison.Ordinal))
+                        {
+                            foreach (Tuple<string, int> entry in ListEntryWithValue(result, "%rna"))
+                            {
+                                result = result.ReplaceAll(entry.Item1, () => Helpers.RepeatGenerator(entry.Item2, () => Helpers.GetRandomChar(Helpers.Base56).ToString()));
+                            }
+                        }
+
+                        if (result.Contains("%rn{", StringComparison.Ordinal))
+                        {
+                            foreach (Tuple<string, int> entry in ListEntryWithValue(result, "%rn"))
+                            {
+                                result = result.ReplaceAll(entry.Item1, () => Helpers.RepeatGenerator(entry.Item2, () => Helpers.GetRandomChar(Helpers.Numbers).ToString()));
+                            }
+                        }
+
+                        if (result.Contains("%ra{", StringComparison.Ordinal))
+                        {
+                            foreach (Tuple<string, int> entry in ListEntryWithValue(result, "%ra"))
+                            {
+                                result = result.ReplaceAll(entry.Item1, () => Helpers.RepeatGenerator(entry.Item2, () => Helpers.GetRandomChar(Helpers.Alphanumeric).ToString()));
+                            }
+                        }
+
+                        if (result.Contains("%rx{", StringComparison.Ordinal))
+                        {
+                            foreach (Tuple<string, int> entry in ListEntryWithValue(result, "%rx"))
+                            {
+                                result = result.ReplaceAll(entry.Item1, () => Helpers.RepeatGenerator(entry.Item2, () => Helpers.GetRandomChar(Helpers.Hexadecimal.ToLowerInvariant()).ToString()));
+                            }
+                        }
+
+                        if (result.Contains("%rX{", StringComparison.Ordinal))
+                        {
+                            foreach (Tuple<string, int> entry in ListEntryWithValue(result, "%rX"))
+                            {
+                                result = result.ReplaceAll(entry.Item1, () => Helpers.RepeatGenerator(entry.Item2, () => Helpers.GetRandomChar(Helpers.Hexadecimal.ToUpperInvariant()).ToString()));
+                            }
+                        }
+
+                        if (result.Contains("%remoji{", StringComparison.Ordinal))
+                        {
+                            foreach (Tuple<string, int> entry in ListEntryWithValue(result, "%remoji"))
+                            {
+                                result = result.ReplaceAll(entry.Item1, () => Helpers.RepeatGenerator(entry.Item2, () => RandomCrypto.Pick(Emoji.Emojis)));
+                            }
+                        }
+
+                        if (result.Contains("%rna", StringComparison.Ordinal))
+                            result = result.ReplaceAll("%rna", () => Helpers.GetRandomChar(Helpers.Base56).ToString());
+                        if (result.Contains("%rn", StringComparison.Ordinal))
+                            result = result.ReplaceAll("%rn", () => Helpers.GetRandomChar(Helpers.Numbers).ToString());
+                        if (result.Contains("%ra", StringComparison.Ordinal))
+                            result = result.ReplaceAll("%ra", () => Helpers.GetRandomChar(Helpers.Alphanumeric).ToString());
+                        if (result.Contains("%rx", StringComparison.Ordinal))
+                            result = result.ReplaceAll("%rx", () => Helpers.GetRandomChar(Helpers.Hexadecimal.ToLowerInvariant()).ToString());
+                        if (result.Contains("%rX", StringComparison.Ordinal))
+                            result = result.ReplaceAll("%rX", () => Helpers.GetRandomChar(Helpers.Hexadecimal.ToUpperInvariant()).ToString());
+                        if (result.Contains("%remoji", StringComparison.Ordinal))
+                            result = result.ReplaceAll("%remoji", () => RandomCrypto.Pick(Emoji.Emojis));
+                    }
+
+                    if (result.Contains("%guid", StringComparison.Ordinal))
+                        result = result.ReplaceAll("%guid", () => Guid.NewGuid().ToString().ToLowerInvariant());
+                    if (result.Contains("%GUID", StringComparison.Ordinal))
+                        result = result.ReplaceAll("%GUID", () => Guid.NewGuid().ToString().ToUpperInvariant());
+                }
+            }
 
             if (Type == NameParserType.FileName)
             {

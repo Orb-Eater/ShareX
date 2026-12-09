@@ -31,16 +31,24 @@ namespace ShareX
 {
     public class CaptureFullscreen : CaptureBase
     {
+        private const AfterCaptureTasks DisallowedProgressiveTasks =
+            AfterCaptureTasks.ShowQuickTaskMenu |
+            AfterCaptureTasks.UploadImageToHost |
+            AfterCaptureTasks.AnnotateImage |
+            AfterCaptureTasks.BeautifyImage |
+            AfterCaptureTasks.AddImageEffects |
+            AfterCaptureTasks.OpenInPhotoEditor |
+            AfterCaptureTasks.ShowAfterCaptureWindow |
+            AfterCaptureTasks.SaveImageToFileWithDialog |
+            AfterCaptureTasks.DoOCR |
+            AfterCaptureTasks.PerformActions |
+            AfterCaptureTasks.PinToScreen |
+            AfterCaptureTasks.SendImageToPrinter;
+
         protected override TaskMetadata Execute(TaskSettings taskSettings)
         {
-            bool wantsClipboard = taskSettings != null && taskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.CopyImageToClipboard);
+            bool wantsClipboard = taskSettings != null && (taskSettings.AfterCaptureJob & AfterCaptureTasks.CopyImageToClipboard) != 0;
             bool canFuseDib = wantsClipboard && (!HelpersOptions.UseAlternativeClipboardCopyImage || HelpersOptions.DefaultCopyImageFillBackground);
-            if (OperatingSystem.IsWindows() && canFuseDib)
-            {
-                int vw = NativeMethods.GetSystemMetrics(SystemMetric.SM_CXVIRTUALSCREEN);
-                int vh = NativeMethods.GetSystemMetrics(SystemMetric.SM_CYVIRTUALSCREEN);
-                ClipboardHelpers.PrewarmDibForSize(vw, vh);
-            }
 
             FastPngWriter.ProgressiveSession progressive = TryCreateProgressiveSession(taskSettings, canFuseDib);
             try
@@ -68,26 +76,16 @@ namespace ShareX
             {
                 return null;
             }
-            if (!taskSettings.AfterCaptureJob.HasFlag(AfterCaptureTasks.SaveImageToFile) ||
-                taskSettings.AfterCaptureJob.HasFlagAny(
-                    AfterCaptureTasks.ShowQuickTaskMenu,
-                    AfterCaptureTasks.UploadImageToHost,
-                    AfterCaptureTasks.AnnotateImage,
-                    AfterCaptureTasks.BeautifyImage,
-                    AfterCaptureTasks.AddImageEffects,
-                    AfterCaptureTasks.OpenInPhotoEditor,
-                    AfterCaptureTasks.ShowAfterCaptureWindow,
-                    AfterCaptureTasks.SaveImageToFileWithDialog,
-                    AfterCaptureTasks.DoOCR,
-                    AfterCaptureTasks.PerformActions,
-                    AfterCaptureTasks.PinToScreen,
-                    AfterCaptureTasks.SendImageToPrinter))
+            AfterCaptureTasks job = taskSettings.AfterCaptureJob;
+            if ((job & AfterCaptureTasks.SaveImageToFile) == 0 ||
+                (job & DisallowedProgressiveTasks) != 0)
             {
                 return null;
             }
 
-            EImageFormat targetFormat = Enum.IsDefined(taskSettings.ImageSettings.ImageFormat)
-                ? taskSettings.ImageSettings.ImageFormat
+            EImageFormat rawFormat = taskSettings.ImageSettings.ImageFormat;
+            EImageFormat targetFormat = (uint)rawFormat <= (uint)EImageFormat.BMP
+                ? rawFormat
                 : EImageFormat.PNG;
             if (targetFormat != EImageFormat.PNG ||
                 taskSettings.ImageSettings.ImageAutoUseJPEG ||
