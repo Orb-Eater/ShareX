@@ -160,6 +160,12 @@ namespace ShareX.HelpersLib
         [DllImport("user32.dll", CharSet = CharSet.Auto, ExactSpelling = true, CallingConvention = CallingConvention.Winapi)]
         public static extern short GetKeyState(int keyCode);
 
+        [DllImport("user32.dll")]
+        public static extern short GetAsyncKeyState(int vKey);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        public static extern uint MapVirtualKey(uint uCode, uint uMapType);
+
         [DllImport("user32.dll", EntryPoint = "ClipCursor")]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool ClipCursorRectNative(in RECT rectangle);
