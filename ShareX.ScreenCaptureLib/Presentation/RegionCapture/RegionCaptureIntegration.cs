@@ -168,6 +168,12 @@ public static class RegionCaptureIntegration
                 }
             }, DispatcherPriority.Background);
         }
+
+        if (OperatingSystem.IsWindows())
+        {
+            DxgiDesktopCapturer.EnsureSystemEventsHookedAsync();
+            CursorData.FlushDeferredUserPreferenceHook();
+        }
     }
 
     private static void BeginInFlightCapture()
@@ -900,6 +906,7 @@ public static class RegionCaptureIntegration
     public static void WarmUpStockCursorCacheSync()
     {
         if (!OperatingSystem.IsWindows() || Volatile.Read(ref _shutdown) != 0) return;
+        CursorData.FlushDeferredUserPreferenceHook();
         if (Volatile.Read(ref _stockCursorCacheReady) != 0) return;
         try
         {
@@ -908,6 +915,7 @@ public static class RegionCaptureIntegration
             long epoch;
             // Populate the 1-slot template for the current static stock cursor off the capture critical path.
             CursorData cd = new();
+            CursorData.FlushDeferredUserPreferenceHook();
             if (!cd.IsVisible || cd.Handle == IntPtr.Zero) return;
             Size effSize = ResolveCursorSize(cd);
             if (effSize.Width <= 0 || effSize.Height <= 0) return;
