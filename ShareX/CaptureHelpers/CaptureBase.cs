@@ -92,6 +92,10 @@ namespace ShareX
             }
             finally
             {
+                if (OperatingSystem.IsWindows())
+                {
+                    ShareX.ScreenCaptureLib.DxgiColdPrestart.ReleaseUnclaimed();
+                }
                 bool startedTask = AfterCapture(metadata, taskSettings);
                 if (!startedTask)
                 {
@@ -128,6 +132,13 @@ namespace ShareX
             catch (Exception ex)
             {
                 DebugHelper.WriteException(ex);
+            }
+            finally
+            {
+                if (OperatingSystem.IsWindows())
+                {
+                    ShareX.ScreenCaptureLib.DxgiColdPrestart.ReleaseUnclaimed();
+                }
             }
         }
 
@@ -207,6 +218,11 @@ namespace ShareX
             }
             finally
             {
+                if (OperatingSystem.IsWindows())
+                {
+                    ShareX.ScreenCaptureLib.DxgiColdPrestart.ReleaseUnclaimed();
+                }
+
                 if (showDesktopIcons)
                 {
                     DesktopIconManager.SetDesktopIconsVisibility(true);

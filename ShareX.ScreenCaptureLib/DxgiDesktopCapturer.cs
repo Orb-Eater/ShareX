@@ -218,6 +218,20 @@ public static unsafe partial class DxgiDesktopCapturer
     private static readonly List<OutputSlot> _outputs = [];
     private static bool _topologyInitialized;
     private static bool _shutdown;
+    private static bool _hasWarmDevice;
+    private static int _acquireTypesTouched;
+    private const int PrestartJoinTimeoutMs = 500;
+
+    /// <summary>
+    /// Lock-free gate for <see cref="DxgiColdPrestart.Kick"/>: true only before any warm device exists, while
+    /// shutdown has not started, and while no keeper device build is in flight.
+    /// </summary>
+    public static bool CanKickColdPrestart =>
+        !Volatile.Read(ref _hasWarmDevice) &&
+        !Volatile.Read(ref _shutdown) &&
+        Volatile.Read(ref _devicesBeingMade) == 0;
+
+    internal static bool IsShutdown => Volatile.Read(ref _shutdown);
 
     // Diagnostic counters for verifying independent readback and snapshot lifetime in tests.
     private static int _liveSnapshotCount;
@@ -239,6 +253,13 @@ public static unsafe partial class DxgiDesktopCapturer
     internal static Func<IDXGIOutput, IDXGIOutput1>? FastQueryOutput1Hook { get; set; }
     internal static Func<IDXGIOutput, IDXGIOutput6>? FastQueryOutput6Hook { get; set; }
     internal static Func<IDXGIResource, ID3D11Texture2D>? FastQueryTexture2DHook { get; set; }
+
+    // Optional null-default cold-prestart hooks wired by DxgiColdPrestart.cs (excluded from MockDxgi.cs harnesses).
+    internal delegate bool TryTakePrestartedDeviceDelegate(
+        IDXGIAdapter1 adapter, int timeoutMs,
+        out ID3D11Device? device, out ID3D11DeviceContext? context, out bool timedOut);
+    internal static TryTakePrestartedDeviceDelegate? TryTakePrestartedDeviceHook { get; set; }
+    internal static Action? ReleaseUnclaimedPrestartHook { get; set; }
 
     /// <summary>
     /// Why the last TryCaptureGpuSnapshot / TryCaptureToBitmap gave nothing (empty when it did not refuse), for the
@@ -2539,11 +2560,11 @@ public static unsafe partial class DxgiDesktopCapturer
             }
             _producerPollTimer = IntPtr.Zero;
         }
-
         if (detachSystemEvents)
         {
             DetachSystemEventsQuietly(session: true, power: true, display: true);
         }
+        ReleaseUnclaimedPrestartHook?.Invoke();
     }
 
     private static int _generation;
@@ -2813,11 +2834,25 @@ public static unsafe partial class DxgiDesktopCapturer
             _hasTopoTimeStamp = QueryUnbiasedInterruptTime(out _topoUnbiased100ns);
         }
         s07Ticks = Stopwatch.GetTimestamp() - readStart;
+        TouchAcquireTypesOnce();
         if (_work is { } readWork)
         {
             readWork.ScreensMs += MsSince(readStart);
         }
         return _outputs.Count > 0;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void TouchAcquireTypesOnce()
+    {
+        if (Volatile.Read(ref _acquireTypesTouched) != 0) return;
+        // Load Vortice.Mathematics (via OutduplFrameInfo.PointerPosition.Position + Box) and Win32CursorInfo marshaler
+        // metadata once on cold topology enumeration so they overlap with DxgiColdPrestart's D3D11CreateDevice.
+        OutduplFrameInfo fi = default;
+        Box b = ((Box?)default(Box)).Value;
+        int marker = Unsafe.SizeOf<OutduplFrameInfo>() + Unsafe.SizeOf<Box>() + Marshal.SizeOf<Win32CursorInfo>() +
+            (fi.LastPresentTime == 0 ? 1 : 0) + (b.Left == 0 ? 1 : 0);
+        Volatile.Write(ref _acquireTypesTouched, marker);
     }
 
     // The keeper is making a graphics device outside the lock: the capture goes to GDI (7-23 ms) without calling into
@@ -3000,7 +3035,10 @@ public static unsafe partial class DxgiDesktopCapturer
             {
                 if (!EnsureDeviceLocked(slot.Adapter) || !TryCreateDuplicationLocked(slot))
                 {
-                    LastRefusal = $"{slot.DeviceName} could not be duplicated";
+                    if (string.IsNullOrEmpty(LastRefusal))
+                    {
+                        LastRefusal = $"{slot.DeviceName} could not be duplicated";
+                    }
                     return false;
                 }
                 anyColdLink = true;
@@ -3039,7 +3077,10 @@ public static unsafe partial class DxgiDesktopCapturer
         if (!EnsureDeviceLocked(slot.Adapter) ||
             (slot.Duplication == null && !TryCreateDuplicationLocked(slot)))
         {
-            LastRefusal = $"{slot.DeviceName} could not be duplicated";
+            if (string.IsNullOrEmpty(LastRefusal))
+            {
+                LastRefusal = $"{slot.DeviceName} could not be duplicated";
+            }
             return false;
         }
 
@@ -4925,6 +4966,7 @@ public static unsafe partial class DxgiDesktopCapturer
         _factory = null;
         _topologyInitialized = false;
         _hasTopoTimeStamp = false;
+        Volatile.Write(ref _hasWarmDevice, false);
     }
 
     internal sealed class AdapterSession(IDXGIAdapter1 adapter)
@@ -5114,7 +5156,7 @@ public static unsafe partial class DxgiDesktopCapturer
         {
             if (DeviceBeingMade) return;
             DeviceBeingMade = true;
-            _devicesBeingMade++;
+            Volatile.Write(ref _devicesBeingMade, _devicesBeingMade + 1);
         }
 
         /// <summary>Ends the mark (the build is over or was not started). Caller holds <see cref="SyncLock"/>.</summary>
@@ -5122,15 +5164,38 @@ public static unsafe partial class DxgiDesktopCapturer
         {
             if (!DeviceBeingMade) return;
             DeviceBeingMade = false;
-            _devicesBeingMade--;
+            Volatile.Write(ref _devicesBeingMade, _devicesBeingMade - 1);
         }
 
         public bool EnsureDevice()
         {
             if (Device != null && Context != null) return true;
-            if (DeviceBeingMade || !TryCreateDevice(Adapter, out ID3D11Device? dev, out ID3D11DeviceContext? ctx)) return false;
+            if (DeviceBeingMade) return false;
+            if (TryTakePrestartedDeviceHook is { } tryTakePrestarted)
+            {
+                if (tryTakePrestarted(Adapter, PrestartJoinTimeoutMs, out ID3D11Device? preDev, out ID3D11DeviceContext? preCtx, out bool timedOut))
+                {
+                    if (preDev != null && preCtx != null)
+                    {
+                        if (TryAdoptDevice(preDev, preCtx))
+                        {
+                            return true;
+                        }
+                        preCtx.Dispose();
+                        preDev.Dispose();
+                        return Device != null && Context != null;
+                    }
+                }
+                if (timedOut)
+                {
+                    LastRefusal = "a prestarted graphics device timed out";
+                    return false;
+                }
+            }
+            if (!TryCreateDevice(Adapter, out ID3D11Device? dev, out ID3D11DeviceContext? ctx)) return false;
             Device = dev;
             Context = ctx;
+            Volatile.Write(ref _hasWarmDevice, true);
             return true;
         }
 
@@ -5164,6 +5229,7 @@ public static unsafe partial class DxgiDesktopCapturer
             if (_released || Device != null || Context != null) return false;
             Device = device;
             Context = context;
+            Volatile.Write(ref _hasWarmDevice, true);
             return true;
         }
 
