@@ -33,6 +33,18 @@ namespace ShareX.HelpersLib
     {
         public static Rectangle GetScreenBounds()
         {
+            if (OperatingSystem.IsWindows())
+            {
+                int w = NativeMethods.GetSystemMetrics(SystemMetric.SM_CXVIRTUALSCREEN);
+                int h = NativeMethods.GetSystemMetrics(SystemMetric.SM_CYVIRTUALSCREEN);
+                if (w > 0 && h > 0)
+                {
+                    int x = NativeMethods.GetSystemMetrics(SystemMetric.SM_XVIRTUALSCREEN);
+                    int y = NativeMethods.GetSystemMetrics(SystemMetric.SM_YVIRTUALSCREEN);
+                    return new Rectangle(x, y, w, h);
+                }
+            }
+
             return ShareX.AvaloniaUI.Integration.DesktopServices.Run(() =>
             {
                 var all = ShareX.AvaloniaUI.Integration.DesktopServices.GetWindow().Screens.All;

@@ -208,6 +208,9 @@ internal static class StartupWarmupCoordinator
                 RegionCaptureIntegration.WarmUpCaptureInterop();
                 // The bulk prefetch that wakes paged-out memory at the start of every capture after an idle release.
                 InteropWarmup.Prelink(typeof(IdleMemoryCoordinator), "PrefetchVirtualMemory", "GetCurrentProcess");
+                InteropWarmup.Prelink(typeof(NativeMethods),
+                    "GetSystemMetrics", "GlobalAlloc", "GlobalSize", "GlobalLock", "GlobalUnlock", "GlobalFree",
+                    "GetClipboardSequenceNumber", "RegisterClipboardFormat");
             }
             catch (Exception e)
             {
@@ -236,6 +239,9 @@ internal static class StartupWarmupCoordinator
                 // Rehearse a whole capture with the default task settings' options in a cloaked window at the real
                 // desktop bounds, then park it shrunk to 1x1, so capture #1 opens like any capture after an idle
                 // release. With a game or other fullscreen app in front, only the small off-screen prewarm runs.
+                // Pre-create the persistent hidden clipboard owner window on startup so the first live PrintScreen
+                // never stalls 5-15 ms hopping back onto the UI thread to construct a new Avalonia Window.
+                _ = ShareX.AvaloniaUI.Integration.DesktopServices.GetServiceWindow();
                 await RegionCaptureIntegration.WarmUpParkedAsync(token, GetRehearsalOptions());
                 Interlocked.Increment(ref _warmupCompletedCount);
                 DebugHelper.WriteLine($"Region capture warm-up: {Stopwatch.GetElapsedTime(start).TotalMilliseconds:0} ms");

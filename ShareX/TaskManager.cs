@@ -45,11 +45,22 @@ namespace ShareX
         public static event Action TaskCollectionChanged;
 
         internal static bool HasImagePreviewListeners => TaskImageReady != null;
+        internal static bool HasTaskChangedListeners => TaskChanged != null;
         internal static WorkerTask.TaskImageEventHandler DefaultImageReadyHandler { get; } = Task_ImageReady;
 
         public static List<WorkerTask> Tasks { get; } = new List<WorkerTask>();
         public static RecentTaskManager RecentManager { get; } = new RecentTaskManager();
-        public static bool IsBusy => Tasks.Count > 0 && Tasks.Any(task => task.IsBusy);
+        public static bool IsBusy
+        {
+            get
+            {
+                for (int i = 0; i < Tasks.Count; i++)
+                {
+                    if (Tasks[i].IsBusy) return true;
+                }
+                return false;
+            }
+        }
 
         // Thread-safe snapshot updated on UI-thread task transitions so off-UI coordinators never enumerate Tasks.
         private static volatile bool _isBusySnapshot;
@@ -122,26 +133,52 @@ namespace ShareX
 
         private static void StartTasks()
         {
-            int workingTasksCount = Tasks.Count(x => x.IsWorking);
-            WorkerTask[] inQueueTasks = Tasks.Where(x => x.Status == TaskStatus.InQueue).ToArray();
+            int count = Tasks.Count;
+            if (count == 0) return;
 
-            if (inQueueTasks.Length > 0)
+            int uploadLimit = ApplicationState.Settings.UploadLimit;
+            int workingTasksCount = 0;
+            int inQueueCount = 0;
+            WorkerTask firstQueued = null;
+
+            for (int i = 0; i < count; i++)
             {
-                int len;
+                WorkerTask t = Tasks[i];
+                if (t.IsWorking) workingTasksCount++;
+                if (t.Status == TaskStatus.InQueue)
+                {
+                    if (inQueueCount == 0) firstQueued = t;
+                    inQueueCount++;
+                }
+            }
 
-                if (ApplicationState.Settings.UploadLimit == 0)
-                {
-                    len = inQueueTasks.Length;
-                }
-                else
-                {
-                    len = (ApplicationState.Settings.UploadLimit - workingTasksCount).Clamp(0, inQueueTasks.Length);
-                }
+            if (inQueueCount == 0) return;
 
-                for (int i = 0; i < len; i++)
+            int len = uploadLimit == 0
+                ? inQueueCount
+                : (uploadLimit - workingTasksCount).Clamp(0, inQueueCount);
+
+            if (len <= 0) return;
+            if (len == 1)
+            {
+                firstQueued.Start();
+                return;
+            }
+
+            WorkerTask[] inQueueTasks = new WorkerTask[len];
+            int idx = 0;
+            for (int i = 0; i < count && idx < len; i++)
+            {
+                WorkerTask t = Tasks[i];
+                if (t.Status == TaskStatus.InQueue)
                 {
-                    inQueueTasks[i].Start();
+                    inQueueTasks[idx++] = t;
                 }
+            }
+
+            for (int i = 0; i < idx; i++)
+            {
+                inQueueTasks[i].Start();
             }
         }
 

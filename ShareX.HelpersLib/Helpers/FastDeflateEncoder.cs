@@ -94,7 +94,7 @@ internal static unsafe class FastDeflateEncoder
                 throw;
             }
 
-            new Span<Bucket2>(Hash2, HashSize).Clear();
+            NativeMemory.Clear(Hash2, (nuint)(HashSize * sizeof(Bucket2)));
             BaseOffset = MaxWindow + 16;
         }
 
@@ -151,7 +151,7 @@ internal static unsafe class FastDeflateEncoder
     {
         private readonly object _sync = new();
         private readonly Stack<WorkerScratch> _idle = new(16);
-        private readonly int _maxIdle = Math.Clamp(Environment.ProcessorCount, 2, 32);
+        private readonly int _maxIdle = Math.Clamp(FastPngWriter.GetEffectiveProcessorCount(), 2, 32);
         private bool _retired;
 
         public WorkerScratch Rent()
@@ -419,7 +419,7 @@ internal static unsafe class FastDeflateEncoder
 
     private static bool IsAllZero(byte* p, int len)
     {
-        if (len <= 0) return false;
+        if (len <= 0 || p[0] != 0) return false;
         if (Avx2.IsSupported && len >= 128) return IsAllZeroAvx2(p, len);
         int i = 0;
         for (; i <= len - 8; i += 8)
@@ -482,7 +482,7 @@ internal static unsafe class FastDeflateEncoder
 
         if ((long)scratch.BaseOffset + len + MaxWindow + 16 > int.MaxValue - 1024)
         {
-            new Span<Bucket2>(scratch.Hash2, HashSize).Clear();
+            NativeMemory.Clear(scratch.Hash2, (nuint)(HashSize * sizeof(Bucket2)));
             if (scratch.Hash3 != null)
             {
                 new Span<int>(scratch.Hash3, Hash3Size).Clear();
@@ -1134,6 +1134,7 @@ internal static unsafe class FastDeflateEncoder
     }
 
     // Min-heap Huffman tree builder with exact Kraft-inequality length clamping to maxBits (7, 14, or 15).
+    [SkipLocalsInit]
     internal static void BuildCodeLengths(uint* freqs, int count, int maxBits, byte* lens)
     {
         new Span<byte>(lens, count).Clear();
