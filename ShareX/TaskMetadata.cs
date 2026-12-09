@@ -69,10 +69,20 @@ namespace ShareX
         internal Func<bool> IsCurrentTiffCapture { get; set; }
         internal long ExecuteStartTimestamp { get; set; }
         internal long ExecuteEndTimestamp { get; set; }
+        internal long S21LogEndTimestamp { get; set; }
+        internal long TaskCreatedTimestamp { get; set; }
+        internal long BeforeTaskAddedTimestamp { get; set; }
+        internal long AfterTaskAddedTimestamp { get; set; }
+        internal long StartEntryTimestamp { get; set; }
+        internal long WorkerQueuedTimestamp { get; set; }
+        internal long WorkerEntryTimestamp { get; set; }
+        internal long BeforeNotifyTimestamp { get; set; }
         internal double PngEncodeAndDibMs { get; set; }
         internal double DiskFlushCloseMs { get; set; }
         internal double ClipboardBufferMs { get; set; }
         internal double ClipboardCommitMs { get; set; }
+        internal int DirectWriteBandCount { get; set; }
+        internal FastPngWriter.DirectWriteStageProfile LastDirectWriteProfile { get; set; }
 
         private int imageWidth;
         private int imageHeight;

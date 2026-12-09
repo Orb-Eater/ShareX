@@ -51,15 +51,15 @@ namespace ShareX.HelpersLib
         {
             public readonly DateTime Timestamp;
             public readonly string Format;
-            public readonly IFormatProvider FormatProvider;
+            public readonly CultureInfo Culture;
             public readonly Func<string> Factory;
             public readonly bool AppendNewLine;
 
-            public DeferredLogEntry(DateTime timestamp, string format, IFormatProvider formatProvider, Func<string> factory, bool appendNewLine)
+            public DeferredLogEntry(DateTime timestamp, string format, CultureInfo culture, Func<string> factory, bool appendNewLine)
             {
                 Timestamp = timestamp;
                 Format = format;
-                FormatProvider = formatProvider;
+                Culture = culture;
                 Factory = factory;
                 AppendNewLine = appendNewLine;
             }
@@ -103,17 +103,17 @@ namespace ShareX.HelpersLib
                         {
                             message = directMessage;
                         }
-                        else if (item is DeferredLogEntry deferred)
+                        else if (item is DeferredLogEntry entry)
                         {
                             string raw;
                             try
                             {
-                                raw = deferred.Factory();
+                                raw = entry.Factory();
                             }
-                            catch (Exception e)
+                            catch (Exception ex)
                             {
-                                Debug.WriteLine(e);
-                                continue;
+                                Debug.WriteLine(ex);
+                                raw = $"[Deferred log formatting failed: {ex.GetType().Name}]";
                             }
 
                             if (raw == null)
@@ -121,18 +121,18 @@ namespace ShareX.HelpersLib
                                 continue;
                             }
 
-                            if (deferred.AppendNewLine)
+                            if (entry.AppendNewLine)
                             {
                                 raw += Environment.NewLine;
                             }
 
                             try
                             {
-                                message = string.Format(deferred.FormatProvider, deferred.Format, deferred.Timestamp, raw);
+                                message = string.Format(entry.Culture, entry.Format, entry.Timestamp, raw);
                             }
-                            catch (Exception e)
+                            catch (Exception ex)
                             {
-                                Debug.WriteLine(e);
+                                Debug.WriteLine(ex);
                                 continue;
                             }
                         }
@@ -140,6 +140,7 @@ namespace ShareX.HelpersLib
                         {
                             continue;
                         }
+
                         if (DebugWrite)
                         {
                             Debug.Write(message);

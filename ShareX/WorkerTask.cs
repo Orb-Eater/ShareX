@@ -160,6 +160,7 @@ namespace ShareX
             }
 
             task.Image = metadata.Image;
+            if (metadata != null) metadata.TaskCreatedTimestamp = Stopwatch.GetTimestamp();
             return task;
         }
 
@@ -253,18 +254,10 @@ namespace ShareX
         {
             if (Status == TaskStatus.InQueue && !StopRequested)
             {
+                if (Info?.Metadata != null) Info.Metadata.StartEntryTimestamp = Stopwatch.GetTimestamp();
                 Info.TaskStartTime = DateTime.Now;
                 Status = TaskStatus.Preparing;
-                switch (Info.Job)
-                {
-                    case TaskJob.Job:
-                    case TaskJob.TextUpload:
-                        Info.Status = Strings.UploadTask_Prepare_Preparing;
-                        break;
-                    default:
-                        Info.Status = Strings.UploadTask_Prepare_Starting;
-                        break;
-                }
+                Info.SetDeferredStatus(Info.Job == TaskJob.Job || Info.Job == TaskJob.TextUpload);
 
                 threadWorker = new ThreadWorker();
                 threadWorker.DoWork += ThreadDoWork;
@@ -290,6 +283,8 @@ namespace ShareX
                 {
                     threadWorker.Start(ApartmentState.STA);
                 }
+
+                if (Info?.Metadata != null) Info.Metadata.WorkerQueuedTimestamp = Stopwatch.GetTimestamp();
 
                 // Notify listeners after launching the worker so UI status updates do not delay capture startup.
                 OnStatusChanged();
@@ -362,6 +357,7 @@ namespace ShareX
 
             try
             {
+                if (Info?.Metadata != null) Info.Metadata.WorkerEntryTimestamp = Stopwatch.GetTimestamp();
                 StopRequested = !DoThreadJob();
 
                 // For pure local jobs (not uploading, not deleting the file), disk write, file close,
@@ -372,6 +368,7 @@ namespace ShareX
                     !string.IsNullOrEmpty(Info.FilePath) &&
                     (Info.TaskSettings.AfterCaptureJob & AfterCaptureTasks.DeleteFile) == 0)
                 {
+                    if (Info?.Metadata != null) Info.Metadata.BeforeNotifyTimestamp = Stopwatch.GetTimestamp();
                     Info?.Metadata?.NotifyFileSaved(Info.FilePath, lastClipboardCopied);
                 }
 
@@ -1861,16 +1858,19 @@ namespace ShareX
             bool forceTiff = Info.Metadata?.ForceTiffAndCopyFile == true;
             bool wantsClipboard = !forceTiff && (afterJob & AfterCaptureTasks.CopyImageToClipboard) != 0;
 
-            WindowsClipboard.Intent? overlappedClipboardIntent = null;
+            bool hasOverlappedClipboardIntent = false;
+            WindowsClipboard.Intent overlappedClipboardIntent = default;
             if (OperatingSystem.IsWindows() && wantsClipboard)
             {
                 try
                 {
                     overlappedClipboardIntent = ClipboardHelpers.RegisterFastIntent();
+                    hasOverlappedClipboardIntent = true;
                 }
                 catch
                 {
-                    overlappedClipboardIntent = null;
+                    hasOverlappedClipboardIntent = false;
+                    overlappedClipboardIntent = default;
                 }
             }
 
@@ -1950,13 +1950,13 @@ namespace ShareX
 
             void CommitSaveSkipClipboard()
             {
-                if (overlappedClipboardIntent.HasValue &&
+                if (hasOverlappedClipboardIntent &&
                     directRing.TryBuildClipboardHandlesOnSaveSkip(out IntPtr skipPng, out int skipPngBytes, out IntPtr skipDib, out int skipDibBytes))
                 {
                     try
                     {
                         TryDecodeClipboardPreviewForToast(skipPng, skipPngBytes);
-                        CommitClipboardHandles(overlappedClipboardIntent.Value, ref skipDib, skipDibBytes, ref skipPng, skipPngBytes);
+                        CommitClipboardHandles(overlappedClipboardIntent, ref skipDib, skipDibBytes, ref skipPng, skipPngBytes);
                     }
                     finally
                     {
@@ -1972,7 +1972,7 @@ namespace ShareX
                 return true;
             }
 
-            bool wantOverlappedClip = overlappedClipboardIntent.HasValue;
+            bool wantOverlappedClip = hasOverlappedClipboardIntent;
             IntPtr pngHGlobal = IntPtr.Zero;
             IntPtr dibHGlobal = IntPtr.Zero;
             int pngByteCount = 0;
@@ -1994,10 +1994,12 @@ namespace ShareX
                     directLosslessFileSaved = true;
                     if (Info.Metadata != null)
                     {
-                        var prof = FastPngWriter.LastDirectWriteProfile;
+                        var prof = directRing.LastWriteProfile;
                         Info.Metadata.PngEncodeAndDibMs = prof.EncodeAndStreamMs;
                         Info.Metadata.DiskFlushCloseMs = prof.DiskFlushCloseMs;
                         Info.Metadata.ClipboardBufferMs = prof.ClipboardBufferMs;
+                        Info.Metadata.DirectWriteBandCount = prof.BandCount;
+                        Info.Metadata.LastDirectWriteProfile = prof;
                     }
                     DebugHelper.WriteLine("Image saved to file: " + Info.FilePath);
                 }
@@ -2043,7 +2045,7 @@ namespace ShareX
                     {
                         if (dibHGlobal != IntPtr.Zero && pngHGlobal != IntPtr.Zero)
                         {
-                            CommitClipboardHandles(overlappedClipboardIntent.Value, ref dibHGlobal, dibByteCount, ref pngHGlobal, pngByteCount);
+                            CommitClipboardHandles(overlappedClipboardIntent, ref dibHGlobal, dibByteCount, ref pngHGlobal, pngByteCount);
                         }
                         else if (!string.IsNullOrEmpty(Info.FilePath))
                         {
@@ -2059,7 +2061,7 @@ namespace ShareX
                                     {
                                         if (filePngH != IntPtr.Zero)
                                         {
-                                            CommitClipboardHandles(overlappedClipboardIntent.Value, ref dibHGlobal, dibByteCount, ref filePngH, savedBytes.Length);
+                                            CommitClipboardHandles(overlappedClipboardIntent, ref dibHGlobal, dibByteCount, ref filePngH, savedBytes.Length);
                                         }
                                     }
                                     finally
@@ -2078,7 +2080,7 @@ namespace ShareX
                                         {
                                             using ClipboardHelpers.PreparedClipboardImage prepared = ClipboardHelpers.PrepareImageHandlesWithSharedPng(
                                                 decoded, savedBytes, Path.GetFileName(Info.FilePath), knownOpaque: true);
-                                            fallbackCopied = ClipboardHelpers.CommitPreparedImageCore(overlappedClipboardIntent.Value, prepared, deferPrewarm: true);
+                                            fallbackCopied = ClipboardHelpers.CommitPreparedImageCore(overlappedClipboardIntent, prepared, deferPrewarm: true);
                                             if (fallbackCopied)
                                             {
                                                 lastClipboardCopied = true;

@@ -1102,6 +1102,7 @@ public static unsafe class FastPngWriter
         public int DibCacheEpoch => _dibCacheEpoch;
         public bool IsCompleted => _completed && Volatile.Read(ref _state) == StateActive && Volatile.Read(ref _cancelled) == 0 && Volatile.Read(ref _failure) == null;
         public Exception Failure => Volatile.Read(ref _failure);
+        internal DirectWriteStageProfile LastWriteProfile { get; private set; }
 
         public void PrewarmWorkerState(ref object workerState, int workerIndex, int workerCount, PixelRect[] sortedMonitors, ref int mappedGroupCount)
         {
@@ -2140,7 +2141,9 @@ public static unsafe class FastPngWriter
                         double workerWaitMs = System.Diagnostics.Stopwatch.GetElapsedTime(tsStart, System.Diagnostics.Stopwatch.GetTimestamp()).TotalMilliseconds;
                         double remainingWriteMs = Math.Max(0.0, workerWaitMs - streamedClipMs);
                         _streamFileConsumed = true;
-                        LastDirectWriteProfile = new DirectWriteStageProfile(remainingWriteMs, _streamCloseMs, streamedClipMs, bc);
+                        var profile = new DirectWriteStageProfile(remainingWriteMs, _streamCloseMs, streamedClipMs, bc);
+                        LastWriteProfile = profile;
+                        LastDirectWriteProfile = profile;
                         return true;
                     }
 
@@ -2374,7 +2377,9 @@ public static unsafe class FastPngWriter
 
                 double streamMs = System.Diagnostics.Stopwatch.GetElapsedTime(tsStart, tsBeforeClose).TotalMilliseconds;
                 double closeMs = System.Diagnostics.Stopwatch.GetElapsedTime(tsBeforeClose, tsAfterClose).TotalMilliseconds;
-                LastDirectWriteProfile = new DirectWriteStageProfile(streamMs, closeMs, clipMs, bc);
+                var profile = new DirectWriteStageProfile(streamMs, closeMs, clipMs, bc);
+                LastWriteProfile = profile;
+                LastDirectWriteProfile = profile;
                 return true;
             }
             finally

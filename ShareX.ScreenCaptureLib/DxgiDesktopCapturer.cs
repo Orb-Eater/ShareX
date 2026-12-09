@@ -32,6 +32,7 @@ using Microsoft.Win32;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.Linq;
 using System.Numerics;
 using System.Runtime.CompilerServices;
@@ -243,38 +244,48 @@ public static unsafe partial class DxgiDesktopCapturer
     /// screens again, making devices or links, waiting for a first picture), for the capture log; empty when nothing.
     /// Written under SyncLock, read by the caller right after the call on the same thread.
     /// </summary>
-    internal static string LastReadDetail { get; private set; } = "";
+    private static LinkWork? _lastReadWork;
+    internal static LinkWork? LastReadWork => Volatile.Read(ref _lastReadWork);
+    internal static string LastReadDetail => Volatile.Read(ref _lastReadWork)?.Describe() ?? "";
 
     // Collects the slow steps of one capture or keeper tick; set only while that holds SyncLock.
     private static LinkWork? _work;
 
-    private sealed class LinkWork(double lockWaitMs)
+    internal sealed class LinkWork(double lockWaitMs)
     {
+        private readonly CultureInfo _culture = CultureInfo.CurrentCulture;
+        private string? _described;
+
         public double LockWaitMs = lockWaitMs, ScreensMs, DevicesMs, UnusedDevicesMs, LinksMs, FirstPictureMs;
         // Devices: made and put to use. UnusedDevices: made by the keeper but freed at hand-over (ShareX is closing).
         public int Devices, UnusedDevices, Links, LostLinks;
         public bool ScreensRead;
 
         public bool RebuiltAnything => ScreensRead || Devices > 0 || UnusedDevices > 0 || Links > 0;
+        public bool HasDetail => LockWaitMs >= 1 || RebuiltAnything || FirstPictureMs >= 1;
 
         public string Describe()
         {
+            if (!HasDetail) return "";
+            string? cached = Volatile.Read(ref _described);
+            if (cached != null) return cached;
+
             List<string> parts = [];
-            if (LockWaitMs >= 1) parts.Add($"waited {LockWaitMs:0.0} ms for the screen link (keeper or another capture)");
-            if (ScreensRead) parts.Add($"screens read again {ScreensMs:0.0} ms");
-            if (Devices > 0) parts.Add($"{Devices} graphics device{(Devices == 1 ? "" : "s")} made {DevicesMs:0.0} ms");
+            if (LockWaitMs >= 1) parts.Add(string.Create(_culture, $"waited {LockWaitMs:0.0} ms for the screen link (keeper or another capture)"));
+            if (ScreensRead) parts.Add(string.Create(_culture, $"screens read again {ScreensMs:0.0} ms"));
+            if (Devices > 0) parts.Add(string.Create(_culture, $"{Devices} graphics device{(Devices == 1 ? "" : "s")} made {DevicesMs:0.0} ms"));
             if (UnusedDevices > 0)
             {
-                parts.Add($"{UnusedDevices} graphics device{(UnusedDevices == 1 ? "" : "s")} made but freed unused " +
-                    $"{UnusedDevicesMs:0.0} ms");
+                parts.Add(string.Create(_culture, $"{UnusedDevices} graphics device{(UnusedDevices == 1 ? "" : "s")} made but freed unused {UnusedDevicesMs:0.0} ms"));
             }
             if (Links > 0)
             {
-                parts.Add($"{Links} screen link{(Links == 1 ? "" : "s")} made {LinksMs:0.0} ms" +
-                    (LostLinks > 0 ? $" ({LostLinks} lost)" : ""));
+                parts.Add(string.Create(_culture, $"{Links} screen link{(Links == 1 ? "" : "s")} made {LinksMs:0.0} ms{(LostLinks > 0 ? $" ({LostLinks} lost)" : "")}"));
             }
-            if (FirstPictureMs >= 1) parts.Add($"waited {FirstPictureMs:0.0} ms for a first picture");
-            return string.Join(", ", parts);
+            if (FirstPictureMs >= 1) parts.Add(string.Create(_culture, $"waited {FirstPictureMs:0.0} ms for a first picture"));
+            string result = string.Join(", ", parts);
+            Volatile.Write(ref _described, result);
+            return result;
         }
     }
 
@@ -614,7 +625,7 @@ public static unsafe partial class DxgiDesktopCapturer
             }
             finally
             {
-                LastReadDetail = work.Describe();
+                Volatile.Write(ref _lastReadWork, work);
                 _work = null;
             }
         }
@@ -637,14 +648,15 @@ public static unsafe partial class DxgiDesktopCapturer
             }
             finally
             {
-                LastReadDetail = work.Describe();
+                Volatile.Write(ref _lastReadWork, work);
                 _work = null;
             }
         }
     }
 
-    private static long _rtTopo, _rtAcq, _rtBegin, _rtSlot0, _rtSlot12, _rtCursor, _rtMap0, _rtMapTotal, _rtReclaim, _rtUnmapCopy, _rtDrain, _rtFrozen;
+    private static long _rtTopo, _rtAcq, _rtBegin, _rtSlot0, _rtSlot12, _rtCursor, _rtMap0, _rtMapTotal, _rtReclaim, _rtUnmapCopy, _rtDrain, _rtFrozen, _rtEarlyUnmap, _rtFinalUnmap, _rtMarkDone;
     private static int _rtGroups, _rtBands, _rtSlotH, _rtSlot0Created;
+    internal static long LastMarkCompletedEndTimestamp { get; private set; }
 
     internal static string GetLastRingTiming()
     {
@@ -652,7 +664,8 @@ public static unsafe partial class DxgiDesktopCapturer
         return $"g={_rtGroups} b={_rtBands} sh={_rtSlotH} newS0={_rtSlot0Created} | " +
                $"topo={_rtTopo * f:F2} acq={_rtAcq * f:F2} beg={_rtBegin * f:F2} s0={_rtSlot0 * f:F2} " +
                $"s12={_rtSlot12 * f:F2} cur={_rtCursor * f:F2} map0={_rtMap0 * f:F2} mapAll={_rtMapTotal * f:F2} " +
-               $"recl={_rtReclaim * f:F2} ucopy={_rtUnmapCopy * f:F2} drain={_rtDrain * f:F2} frz={_rtFrozen * f:F2}";
+               $"recl={_rtReclaim * f:F2} ucopy={_rtUnmapCopy * f:F2} drain={_rtDrain * f:F2} frz={_rtFrozen * f:F2} | " +
+               $"eunm={_rtEarlyUnmap * f:F2} funm={_rtFinalUnmap * f:F2} mk={_rtMarkDone * f:F2}";
     }
 
     private static bool TryCaptureToDirectRingPngCore(Rectangle rect, out bool cancelRequest, out bool dxgiAcquireFailed,
@@ -661,7 +674,7 @@ public static unsafe partial class DxgiDesktopCapturer
         long tEntry = Stopwatch.GetTimestamp();
         cancelRequest = false;
         dxgiAcquireFailed = false;
-        _rtTopo = _rtAcq = _rtBegin = _rtSlot0 = _rtSlot12 = _rtCursor = _rtMap0 = _rtMapTotal = _rtReclaim = _rtUnmapCopy = _rtDrain = _rtFrozen = 0;
+        _rtTopo = _rtAcq = _rtBegin = _rtSlot0 = _rtSlot12 = _rtCursor = _rtMap0 = _rtMapTotal = _rtReclaim = _rtUnmapCopy = _rtDrain = _rtFrozen = _rtEarlyUnmap = _rtFinalUnmap = _rtMarkDone = 0;
         _rtGroups = _rtBands = _rtSlotH = _rtSlot0Created = 0;
         if (!OperatingSystem.IsWindows() || sink == null ||
             rect.Width <= 0 || rect.Height <= 0 || rect.Width > 16384 ||
@@ -860,7 +873,11 @@ public static unsafe partial class DxgiDesktopCapturer
             }
             _rtFrozen = Stopwatch.GetTimestamp() - tPreFrozen;
 
+            long tPreMarkDone = Stopwatch.GetTimestamp();
             sink.MarkCompleted();
+            long tPostMarkDone = Stopwatch.GetTimestamp();
+            _rtMarkDone = tPostMarkDone - tPreMarkDone;
+            LastMarkCompletedEndTimestamp = tPostMarkDone;
             return true;
         }
         catch (Exception ex)
@@ -1003,7 +1020,7 @@ public static unsafe partial class DxgiDesktopCapturer
             }
             finally
             {
-                LastReadDetail = work.Describe();
+                Volatile.Write(ref _lastReadWork, work);
                 _work = null;
             }
         }
@@ -3344,7 +3361,7 @@ public static unsafe partial class DxgiDesktopCapturer
             }
         }
 
-        long map0Ticks = 0, mapTotalTicks = 0, reclaimTicks = 0, unmapCopyTicks = 0, slot0Ticks = 0, slot12Ticks = 0, curTicks = 0, drainTicks = 0;
+        long map0Ticks = 0, mapTotalTicks = 0, reclaimTicks = 0, unmapCopyTicks = 0, slot0Ticks = 0, slot12Ticks = 0, curTicks = 0, drainTicks = 0, earlyUnmapTicks = 0, finalUnmapTicks = 0;
         _rtGroups = numGroups;
         _rtBands = bandCount;
         _rtSlotH = slotHeight;
@@ -3615,6 +3632,7 @@ public static unsafe partial class DxgiDesktopCapturer
                 try { sink.ReturnWorkerState(callerWorkerState); } catch { }
             }
 
+            long tFu0 = Stopwatch.GetTimestamp();
             for (int s = 0; s < 3; s++)
             {
                 if (isMapped[s] && ring[s] != null)
@@ -3623,6 +3641,7 @@ public static unsafe partial class DxgiDesktopCapturer
                     isMapped[s] = false;
                 }
             }
+            finalUnmapTicks = Stopwatch.GetTimestamp() - tFu0;
 
             _rtSlot0 = slot0Ticks;
             _rtSlot12 = slot12Ticks;
@@ -3632,6 +3651,8 @@ public static unsafe partial class DxgiDesktopCapturer
             _rtReclaim = reclaimTicks;
             _rtUnmapCopy = unmapCopyTicks;
             _rtDrain = drainTicks;
+            _rtEarlyUnmap = earlyUnmapTicks;
+            _rtFinalUnmap = finalUnmapTicks;
         }
 
         if (abortedBeforeMap) return false;

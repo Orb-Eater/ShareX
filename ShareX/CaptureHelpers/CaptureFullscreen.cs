@@ -295,6 +295,7 @@ namespace ShareX
                 }
                 if (captured && directRing.IsCompleted)
                 {
+                    metadata.S21LogEndTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
                     metadata.ImageIsKnownOpaque = true;
                     metadata.SetImageDimensions(directRing.Width, directRing.Height);
                     metadata.SetDirectRingPng(directRing);

@@ -25,11 +25,13 @@
 
 using ShareX.HelpersLib;
 using ShareX.HistoryLib;
+using ShareX.Localization;
 using ShareX.UploadersLib;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace ShareX
@@ -38,7 +40,31 @@ namespace ShareX
     {
         public TaskSettings TaskSettings { get; set; }
 
-        public string Status { get; set; }
+        private static readonly object DeferredPreparing = new();
+        private static readonly object DeferredStarting = new();
+        private object _status;
+
+        public string Status
+        {
+            get
+            {
+                while (true)
+                {
+                    object v = Volatile.Read(ref _status);
+                    if (v == null || v is string) return (string)v;
+                    string text = ReferenceEquals(v, DeferredPreparing)
+                        ? Strings.UploadTask_Prepare_Preparing
+                        : Strings.UploadTask_Prepare_Starting;
+                    object seen = Interlocked.CompareExchange(ref _status, text, v);
+                    if (ReferenceEquals(seen, v)) return text;
+                    if (seen == null || seen is string) return (string)seen;
+                }
+            }
+            set => Volatile.Write(ref _status, value);
+        }
+
+        internal void SetDeferredStatus(bool preparing) =>
+            Volatile.Write(ref _status, preparing ? DeferredPreparing : DeferredStarting);
         public TaskJob Job { get; set; }
 
         public bool IsUploadJob
