@@ -233,6 +233,13 @@ public static unsafe partial class DxgiDesktopCapturer
     internal static Func<bool?>? ProducerEventPollOverride { get; set; }
     internal static Func<(bool IsVisible, Point Position)?>? CursorInfoOverride { get; set; }
 
+    // Optional null-default native fast-interop hooks wired by DxgiFastInterop.cs (excluded from MockDxgi.cs harnesses).
+    internal delegate bool TryGetIconInfoExtentDelegate(IntPtr cursorHandle, out int xHotspot, out int yHotspot, out int width, out int height);
+    internal static TryGetIconInfoExtentDelegate? TryGetIconInfoExtentHook { get; set; }
+    internal static Func<IDXGIOutput, IDXGIOutput1>? FastQueryOutput1Hook { get; set; }
+    internal static Func<IDXGIOutput, IDXGIOutput6>? FastQueryOutput6Hook { get; set; }
+    internal static Func<IDXGIResource, ID3D11Texture2D>? FastQueryTexture2DHook { get; set; }
+
     /// <summary>
     /// Why the last TryCaptureGpuSnapshot / TryCaptureToBitmap gave nothing (empty when it did not refuse), for the
     /// capture log. Written under SyncLock, read by the caller right after the call on the same thread.
@@ -615,7 +622,22 @@ public static unsafe partial class DxgiDesktopCapturer
         }
 
         Rectangle extent = Rectangle.Empty;
-        if (NativeMethods.GetIconInfo(cursorHandle, out IconInfo info))
+        if (TryGetIconInfoExtentHook is { } fastGetIconInfoExtent)
+        {
+            try
+            {
+                if (fastGetIconInfoExtent(cursorHandle, out int xHotspot, out int yHotspot, out int width, out int height) &&
+                    width > 0 && height > 0)
+                {
+                    extent = new Rectangle(-xHotspot, -yHotspot, width, height);
+                }
+            }
+            catch
+            {
+                extent = Rectangle.Empty;
+            }
+        }
+        else if (NativeMethods.GetIconInfo(cursorHandle, out IconInfo info))
         {
             try
             {
@@ -840,9 +862,36 @@ public static unsafe partial class DxgiDesktopCapturer
             }
 
             layoutOnFailure = intersecting;
+            Rectangle[] sortedLocalMonitors = BuildSortedLocalMonitors(rect, intersecting);
+            bool precreatedRingStagings = false;
+            bool precreatedRingSlot0 = false;
+            void PrepareDirectRingStagingsOnColdWait()
+            {
+                if (sortedLocalMonitors.Length > 0 &&
+                    sink.TryComputeLayoutOnly(rect.Width, rect.Height, sortedLocalMonitors,
+                        out int[] preBandRowStarts, out int[] preGroupBandStarts, out int preSlotHeight) &&
+                    preBandRowStarts != null && preGroupBandStarts != null &&
+                    preBandRowStarts.Length > 2 && preGroupBandStarts.Length > 1 &&
+                    preSlotHeight > 0 && preSlotHeight <= 16384)
+                {
+                    int preGroups = preGroupBandStarts.Length - 1;
+                    if (!sharedAdapter.HasDirectRingSlot(0, rect.Width, preSlotHeight))
+                    {
+                        precreatedRingSlot0 = true;
+                    }
+                    sharedAdapter.PrepareDirectRingSlotArray(rect.Width, preSlotHeight);
+                    sharedAdapter.EnsureDirectRingSlot(0, rect.Width, preSlotHeight);
+                    if (preGroups > 1)
+                    {
+                        sharedAdapter.EnsureDirectRingSlot(1, rect.Width, preSlotHeight);
+                    }
+                    precreatedRingStagings = true;
+                }
+            }
+
             long tPreAcq = Stopwatch.GetTimestamp();
             _rtTopo = tPreAcq - tEntry;
-            if (!AcquireOutputsLocked(intersecting, ref anyTileCopied))
+            if (!AcquireOutputsLocked(intersecting, ref anyTileCopied, PrepareDirectRingStagingsOnColdWait))
             {
                 dxgiAcquireFailed = true;
                 if (anyTileCopied && !FrozenLayoutMatchesLocked(rect, intersecting, generation, allowStaleFactoryGdiFallback: true))
@@ -853,6 +902,7 @@ public static unsafe partial class DxgiDesktopCapturer
                 }
 
                 foreach (OutputSlot slot in _outputs) slot.ReleaseTransient();
+                if (precreatedRingStagings) sharedAdapter.ReleaseDirectRingStagings();
                 return false;
             }
 
@@ -875,15 +925,16 @@ public static unsafe partial class DxgiDesktopCapturer
 
             long tPreBegin = Stopwatch.GetTimestamp();
             _rtAcq = tPreBegin - tPreAcq;
-            Rectangle[] sortedLocalMonitors = BuildSortedLocalMonitors(rect, intersecting);
             if (sortedLocalMonitors.Length == 0 ||
                 !sink.TryBeginWithLayout(rect.Width, rect.Height, sortedLocalMonitors, out int[] bandRowStarts, out int[] groupBandStarts, out int slotHeight))
             {
+                if (precreatedRingStagings) sharedAdapter.ReleaseDirectRingStagings();
                 return false;
             }
             if (bandRowStarts == null || groupBandStarts == null ||
                 bandRowStarts.Length <= 2 || groupBandStarts.Length <= 1 || slotHeight <= 0 || slotHeight > 16384)
             {
+                if (precreatedRingStagings) sharedAdapter.ReleaseDirectRingStagings();
                 sink.Cancel();
                 return false;
             }
@@ -967,7 +1018,7 @@ public static unsafe partial class DxgiDesktopCapturer
             }
 
             if (!ReadbackOutputsToDirectRingLocked(rect, sharedAdapter, intersecting, sortedLocalMonitors, sink, bandRowStarts, groupBandStarts, slotHeight,
-                    prepareCursor != null ? () => prepareCursor(rect, ReadPatchLocked) : null))
+                    prepareCursor != null ? () => prepareCursor(rect, ReadPatchLocked) : null, precreatedRingSlot0))
             {
                 sink.Cancel();
                 return false;
@@ -2733,7 +2784,9 @@ public static unsafe partial class DxgiDesktopCapturer
                     bool isHdr = true;
                     try
                     {
-                        using IDXGIOutput6 output6 = output.QueryInterface<IDXGIOutput6>();
+                        using IDXGIOutput6 output6 = FastQueryOutput6Hook is { } fastOutput6
+                            ? fastOutput6(output)
+                            : output.QueryInterface<IDXGIOutput6>();
                         ColorSpaceType cs = output6.Description1.ColorSpace;
                         isHdr = cs == ColorSpaceType.RgbFullG2084NoneP2020 || cs == ColorSpaceType.RgbFullG10NoneP709;
                     }
@@ -2936,17 +2989,39 @@ public static unsafe partial class DxgiDesktopCapturer
         }
     }
 
-    private static bool AcquireOutputsLocked(List<OutputSlot> slots, ref bool anyTileCopied)
+    private static bool AcquireOutputsLocked(List<OutputSlot> slots, ref bool anyTileCopied, Action? onColdLinksReady = null)
     {
         // Start every cold output's duplication before waiting on any. A fresh duplication gets its first frame at that
         // screen's next present, so starting them together overlaps those waits instead of adding them up.
+        bool anyColdLink = false;
         foreach (OutputSlot slot in slots)
         {
-            if (slot.Duplication == null && (!EnsureDeviceLocked(slot.Adapter) || !TryCreateDuplicationLocked(slot)))
+            if (slot.Duplication == null)
             {
-                LastRefusal = $"{slot.DeviceName} could not be duplicated";
-                return false;
+                if (!EnsureDeviceLocked(slot.Adapter) || !TryCreateDuplicationLocked(slot))
+                {
+                    LastRefusal = $"{slot.DeviceName} could not be duplicated";
+                    return false;
+                }
+                anyColdLink = true;
             }
+        }
+
+        if (anyColdLink && onColdLinksReady != null)
+        {
+            // Step 7: pre-create cache textures after every cold DuplicateOutput has started its first-present clock,
+            // leaving HasInitialFrame false until CopyDesktopResourceToCacheLocked populates them. Must execute strictly
+            // before Step 8 because EnsureCacheTextureLocked clears adapter ring stagings when allocating LastFrameTexture.
+            foreach (OutputSlot slot in slots)
+            {
+                if (slot.LastFrameTexture == null && slot.TexWidth > 0 && slot.TexHeight > 0)
+                {
+                    EnsureCacheTextureLocked(slot, slot.TexWidth, slot.TexHeight);
+                }
+            }
+
+            // Step 8: side-effect-free ring[0..1] staging pre-creation during the first-present wait.
+            onColdLinksReady();
         }
 
         foreach (OutputSlot slot in slots)
@@ -3099,9 +3174,48 @@ public static unsafe partial class DxgiDesktopCapturer
         return false;
     }
 
+    private static void EnsureCacheTextureLocked(OutputSlot slot, int w, int h)
+    {
+        uint uw = checked((uint)w);
+        uint uh = checked((uint)h);
+        if (slot.LastFrameTexture != null &&
+            slot.LastFrameTexture.Description.Width == uw &&
+            slot.LastFrameTexture.Description.Height == uh)
+        {
+            return;
+        }
+
+        slot.LastFrameTexture?.Dispose();
+        slot.LastFrameTexture = null;
+        slot.HasInitialFrame = false;
+        slot.StagingTexture?.Dispose();
+        slot.StagingTexture = null;
+        slot.ReleaseStagingStrips();
+        slot.Adapter.ReleaseDirectRingStagings();
+        slot.TexWidth = w;
+        slot.TexHeight = h;
+
+        Texture2DDescription cacheDesc = new()
+        {
+            Width = uw,
+            Height = uh,
+            MipLevels = 1,
+            ArraySize = 1,
+            Format = Format.B8G8R8A8_UNorm,
+            SampleDescription = new SampleDescription(1, 0),
+            Usage = ResourceUsage.Default,
+            BindFlags = BindFlags.None,
+            CPUAccessFlags = CpuAccessFlags.None,
+            MiscFlags = ResourceOptionFlags.None
+        };
+        slot.LastFrameTexture = slot.Adapter.Device!.CreateTexture2D(cacheDesc);
+    }
+
     private static bool CopyDesktopResourceToCacheLocked(OutputSlot slot, IDXGIResource resource)
     {
-        using ID3D11Texture2D desktopTex = resource.QueryInterface<ID3D11Texture2D>();
+        using ID3D11Texture2D desktopTex = FastQueryTexture2DHook is { } fastTexture2D
+            ? fastTexture2D(resource)
+            : resource.QueryInterface<ID3D11Texture2D>();
         Texture2DDescription desc = desktopTex.Description;
         if (desc.Format != Format.B8G8R8A8_UNorm || desc.ArraySize != 1 || desc.MipLevels != 1 ||
             desc.SampleDescription.Count != 1 || desc.SampleDescription.Quality != 0)
@@ -3125,37 +3239,9 @@ public static unsafe partial class DxgiDesktopCapturer
             return false;
         }
 
-        if (slot.LastFrameTexture == null ||
-            slot.LastFrameTexture.Description.Width != desc.Width ||
-            slot.LastFrameTexture.Description.Height != desc.Height)
-        {
-            slot.LastFrameTexture?.Dispose();
-            slot.LastFrameTexture = null;
-            slot.HasInitialFrame = false;
-            slot.StagingTexture?.Dispose();
-            slot.StagingTexture = null;
-            slot.ReleaseStagingStrips();
-            slot.Adapter.ReleaseDirectRingStagings();
-            slot.TexWidth = w;
-            slot.TexHeight = h;
+        EnsureCacheTextureLocked(slot, w, h);
 
-            Texture2DDescription cacheDesc = new()
-            {
-                Width = desc.Width,
-                Height = desc.Height,
-                MipLevels = 1,
-                ArraySize = 1,
-                Format = Format.B8G8R8A8_UNorm,
-                SampleDescription = new SampleDescription(1, 0),
-                Usage = ResourceUsage.Default,
-                BindFlags = BindFlags.None,
-                CPUAccessFlags = CpuAccessFlags.None,
-                MiscFlags = ResourceOptionFlags.None
-            };
-            slot.LastFrameTexture = slot.Adapter.Device!.CreateTexture2D(cacheDesc);
-        }
-
-        slot.Adapter.Context!.CopyResource(slot.LastFrameTexture, desktopTex);
+        slot.Adapter.Context!.CopyResource(slot.LastFrameTexture!, desktopTex);
         return true;
     }
 
@@ -3166,7 +3252,9 @@ public static unsafe partial class DxgiDesktopCapturer
         using (output)
         {
             if (!slot.Matches(output.Description)) return false;
-            using IDXGIOutput1 output1 = output.QueryInterface<IDXGIOutput1>();
+            using IDXGIOutput1 output1 = FastQueryOutput1Hook is { } fastOutput1
+                ? fastOutput1(output)
+                : output.QueryInterface<IDXGIOutput1>();
             slot.Duplication = output1.DuplicateOutput(slot.Adapter.Device!);
             ModeRotation rotation = slot.Duplication.Description.Rotation;
             if (rotation != slot.Rotation) return false;
@@ -3477,7 +3565,7 @@ public static unsafe partial class DxgiDesktopCapturer
 
     private static bool ReadbackOutputsToDirectRingLocked(Rectangle captureRect, AdapterSession adapter, List<OutputSlot> intersecting,
         Rectangle[] sortedLocalMonitors, IDirectRingPngSink sink, int[] bandRowStarts, int[] groupBandStarts, int slotHeight,
-        Func<bool>? prepareCursorAfterPrime)
+        Func<bool>? prepareCursorAfterPrime, bool precreatedRingSlot0 = false)
     {
         int width = captureRect.Width;
         int height = captureRect.Height;
@@ -3711,7 +3799,7 @@ public static unsafe partial class DxgiDesktopCapturer
         _rtGroups = numGroups;
         _rtBands = bandCount;
         _rtSlotH = slotHeight;
-        _rtSlot0Created = adapter.HasDirectRingSlot(0, width, slotHeight) ? 0 : 1;
+        _rtSlot0Created = (precreatedRingSlot0 || !adapter.HasDirectRingSlot(0, width, slotHeight)) ? 1 : 0;
 
         try
         {
@@ -5722,6 +5810,13 @@ internal interface IProgressivePngSink : IDisposable
 
 internal interface IDirectRingPngSink : IDisposable
 {
+    bool TryComputeLayoutOnly(int width, int height, Rectangle[] sortedLocalMonitors, out int[] bandRowStarts, out int[] groupBandStarts, out int slotHeight)
+    {
+        bandRowStarts = [];
+        groupBandStarts = [];
+        slotHeight = 0;
+        return false;
+    }
     bool TryBeginWithLayout(int width, int height, Rectangle[] sortedLocalMonitors, out int[] bandRowStarts, out int[] groupBandStarts, out int slotHeight);
     void PrewarmWorkerState(ref object? workerState, int workerIndex, int workerCount, Rectangle[] sortedLocalMonitors, ref int mappedGroupCount);
     void WaitForColdDibGroup0PreFault();

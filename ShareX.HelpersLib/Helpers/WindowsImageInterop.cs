@@ -43,6 +43,22 @@ public static class WindowsImageInterop
         ref BITMAPINFOHEADER header, uint usage);
     [DllImport("gdi32.dll")]
     private static extern bool GdiFlush();
+    [DllImport("user32.dll", EntryPoint = "GetIconInfo")]
+    private static extern int GetIconInfoRaw(IntPtr hIcon, out Win32IconInfo piconinfo);
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct Win32IconInfo
+    {
+        public int fIcon;
+        public int xHotspot;
+        public int yHotspot;
+        public IntPtr hbmMask;
+        public IntPtr hbmColor;
+    }
+
+    internal static bool TryGetIconInfoBlittable(IntPtr hIcon, out Win32IconInfo iconInfo) =>
+        GetIconInfoRaw(hIcon, out iconInfo) != 0;
+
     [StructLayout(LayoutKind.Sequential)]
     private struct NativeBitmap
     {
@@ -226,7 +242,7 @@ public static class WindowsImageInterop
     {
         result = null;
         if (icon == IntPtr.Zero) return false;
-        if (size.IsEmpty && NativeMethods.GetIconInfo(icon, out IconInfo info))
+        if (size.IsEmpty && TryGetIconInfoBlittable(icon, out Win32IconInfo info))
         {
             try
             {

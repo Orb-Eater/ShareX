@@ -72,17 +72,17 @@ namespace ShareX.HelpersLib
                 if (IsVisible && Handle != IntPtr.Zero)
                 {
                     IntPtr copiedIcon = IntPtr.Zero;
-                    IconInfo iconInfo = default;
+                    WindowsImageInterop.Win32IconInfo iconInfo = default;
                     bool gotInfo = false;
                     try
                     {
-                        gotInfo = NativeMethods.GetIconInfo(Handle, out iconInfo);
+                        gotInfo = WindowsImageInterop.TryGetIconInfoBlittable(Handle, out iconInfo);
                         if (!gotInfo)
                         {
                             copiedIcon = NativeMethods.CopyIcon(Handle);
                             if (copiedIcon != IntPtr.Zero)
                             {
-                                gotInfo = NativeMethods.GetIconInfo(copiedIcon, out iconInfo);
+                                gotInfo = WindowsImageInterop.TryGetIconInfoBlittable(copiedIcon, out iconInfo);
                             }
                         }
 
