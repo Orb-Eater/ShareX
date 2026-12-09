@@ -60,17 +60,7 @@ public partial class NotificationWindow : Window
     private static int _pendingShows;
     private const uint WDA_NONE = 0x00000000;
     private const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
-    // Windows applies a display affinity change from the next frame it composes; 50 ms covers that on any screen.
-    private const double ExclusionTakesEffectMs = 50;
     private static int _exclusionRefusalLogged;
-
-    // True while Windows leaves this toast out of every screen capture (DXGI, GDI, Windows.Graphics.Capture), and since
-    // when, if it was turned on while the toast was already on screen.
-    private bool _excludedFromCapture;
-    private long _excludedSince;
-
-    private bool IsExcludedFromCaptureNow => _excludedFromCapture &&
-        (_excludedSince == 0 || Stopwatch.GetElapsedTime(_excludedSince).TotalMilliseconds >= ExclusionTakesEffectMs);
 
     private readonly DispatcherTimer _durationTimer;
     private readonly DispatcherTimer _fadeTimer;
@@ -185,9 +175,10 @@ public partial class NotificationWindow : Window
     }
 
     /// <summary>
-    /// Closes the toast before a capture, like <see cref="CloseActiveWindowAsync"/>. True when a toast that screen captures
-    /// can see was on screen, so the caller must let Windows compose a frame without it first; false when there was none
-    /// or it was already kept out of captures.
+    /// Closes the toast before a capture, like <see cref="CloseActiveWindowAsync"/>. True when a live toast was
+    /// closed (including one excluded via <c>WDA_EXCLUDEFROMCAPTURE</c>, since DWM still flags
+    /// <c>ProtectedContentMaskedOut</c> on that display until a post-close frame is composed); false when no toast
+    /// was visible.
     /// </summary>
     public static async Task<bool> CloseActiveWindowForCaptureAsync()
     {
@@ -199,7 +190,13 @@ public partial class NotificationWindow : Window
         bool wasVisible = false;
         void CloseVisible()
         {
-            wasVisible = _instance is { IsVisible: true } && !_instance.IsExcludedFromCaptureNow;
+            wasVisible = _instance is { IsVisible: true };
+            if (wasVisible && OperatingSystem.IsWindows())
+            {
+                // Drain any already-queued pre-close DXGI frame BEFORE closing the toast so DWM's clean
+                // post-close frame cannot race ahead of the drain and get discarded on a static display.
+                ShareX.ScreenCaptureLib.DxgiDesktopCapturer.DrainPendingFramesBeforeFlush();
+            }
             _instance?.Close();
         }
 
@@ -224,32 +221,23 @@ public partial class NotificationWindow : Window
         IntPtr handle = TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
         if (handle == IntPtr.Zero || !OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041))
         {
-            _excludedFromCapture = false;
             return;
         }
 
         if (exclude)
         {
-            bool wasExcluded = _excludedFromCapture;
-            _excludedFromCapture = NativeMethods.SetWindowDisplayAffinity(handle, WDA_EXCLUDEFROMCAPTURE);
-            if (!_excludedFromCapture)
+            if (!NativeMethods.SetWindowDisplayAffinity(handle, WDA_EXCLUDEFROMCAPTURE))
             {
                 if (Interlocked.Exchange(ref _exclusionRefusalLogged, 1) == 0)
                 {
                     DebugHelper.WriteLine("Toast: Windows refused to keep it out of screen captures (error " +
-                        System.Runtime.InteropServices.Marshal.GetLastPInvokeError() + "); captures wait for it to close instead.");
+                        System.Runtime.InteropServices.Marshal.GetLastPInvokeError() + "); captures still wait for it to close.");
                 }
-            }
-            else if (!wasExcluded && IsVisible)
-            {
-                _excludedSince = Stopwatch.GetTimestamp();
             }
         }
         else
         {
             NativeMethods.SetWindowDisplayAffinity(handle, WDA_NONE);
-            _excludedFromCapture = false;
-            _excludedSince = 0;
         }
     }
 

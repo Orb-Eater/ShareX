@@ -94,8 +94,122 @@ public static unsafe partial class DxgiDesktopCapturer
     // How long a cold output's capture waits for its first picture. On screens that are on, a new link gets one within
     // about 1-3 ms (measured on 540 Hz and 240 Hz screens); a screen that is off or asleep gives none, then GDI is used.
     private const int ColdFrameWaitMs = 36;
+    private const int PostToastProtectedDrainMs = 25;
+    private const int MaxPostToastProtectedDrains = 8;
     private const int DXGI_ERROR_NOT_FOUND = unchecked((int)0x887A0002);
     private const int ProducerEventTimeoutMs = 250;
+    private static long _lastExcludedWindowClosedTimestamp;
+
+    /// <summary>
+    /// Non-blocking drain of any already-queued frame on warm duplication links immediately before closing ShareX's own
+    /// <c>WDA_EXCLUDEFROMCAPTURE</c> toast and calling <c>DwmFlush()</c>, so a pre-close
+    /// <c>ProtectedContentMaskedOut</c> frame cannot OR-accumulate onto the clean post-close frame on a static display.
+    /// Uses <see cref="Monitor.TryEnter(object)"/> so it never blocks the UI thread if the keeper already holds the lock.
+    /// </summary>
+    public static void DrainPendingFramesBeforeFlush()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        if (!Monitor.TryEnter(SyncLock)) return;
+
+        try
+        {
+            if (_shutdown || _devicesBeingMade > 0 || _outputs.Count == 0) return;
+
+            ResetCursorExtentLocked();
+            bool anyDrained = false;
+            foreach (OutputSlot slot in _outputs)
+            {
+                IDXGIOutputDuplication? duplication = slot.Duplication;
+                if (duplication == null) continue;
+
+                try
+                {
+                    var result = duplication.AcquireNextFrame(0, out OutduplFrameInfo info, out IDXGIResource resource);
+                    if (result.Code == DXGI_ERROR_WAIT_TIMEOUT) continue;
+
+                    if (result.Code == DXGI_ERROR_ACCESS_LOST)
+                    {
+                        slot.ReleaseTransient();
+                        anyDrained = true;
+                        continue;
+                    }
+
+                    result.CheckError();
+                    try
+                    {
+                        using (resource)
+                        {
+                            if (info.LastMouseUpdateTime != 0)
+                            {
+                                slot.HasPointerState = true;
+                                slot.SeparatePointerVisible = info.PointerPosition.Visible;
+                            }
+
+                            if (info.ProtectedContentMaskedOut)
+                            {
+                                slot.HasInitialFrame = false;
+                                anyDrained = true;
+                            }
+                            else if (info.LastPresentTime != 0)
+                            {
+                                bool cursorMayBeDrawnIn = TryQueryCursorMayBeOnOutput(slot.Bounds) &&
+                                    (!slot.HasPointerState || !slot.SeparatePointerVisible);
+                                if (!cursorMayBeDrawnIn)
+                                {
+                                    slot.HasInitialFrame = CopyDesktopResourceToCacheLocked(slot, resource);
+                                }
+                                else
+                                {
+                                    slot.HasInitialFrame = false;
+                                }
+                                anyDrained = true;
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        duplication.ReleaseFrame().CheckError();
+                    }
+                }
+                catch
+                {
+                    try { slot.ReleaseTransient(); } catch { }
+                    anyDrained = true;
+                }
+            }
+
+            if (anyDrained)
+            {
+                FlushAdaptersLocked();
+            }
+        }
+        finally
+        {
+            Monitor.Exit(SyncLock);
+        }
+    }
+
+    /// <summary>
+    /// Records that ShareX just closed one of its own <c>WDA_EXCLUDEFROMCAPTURE</c> windows (such as
+    /// <c>NotificationWindow</c>) immediately before a capture, so warm DXGI links can drain any stale pre-close
+    /// <c>ProtectedContentMaskedOut</c> frame and wait briefly for a post-close present on slower-refresh displays.
+    /// </summary>
+    public static void NotifyExcludedWindowClosed()
+    {
+        Volatile.Write(ref _lastExcludedWindowClosedTimestamp, Stopwatch.GetTimestamp());
+    }
+
+    internal static bool ShouldDrainProtectedFrameAfterToastClose(
+        long lastClosedTimestamp, long nowTimestamp, long frequency, int drainWindowMs = PostToastProtectedDrainMs)
+    {
+        if (lastClosedTimestamp == 0 || frequency <= 0 || drainWindowMs <= 0)
+        {
+            return false;
+        }
+
+        long elapsedTicks = nowTimestamp - lastClosedTimestamp;
+        return elapsedTicks >= 0 && (double)elapsedTicks * 1000.0 / frequency < drainWindowMs;
+    }
 
     internal static readonly object SyncLock = new();
     private static IDXGIFactory1? _factory;
@@ -2236,19 +2350,24 @@ public static unsafe partial class DxgiDesktopCapturer
 
         IDXGIOutputDuplication duplication = slot.Duplication!;
         bool replacedLostLink = false;
+        bool startedWarm = slot.HasInitialFrame;
         // A warm output never waits. A cold one gets one bounded wait, counted from its first waiting look, for the first
         // real present. Pointer-only updates do not end that wait: a new link always reports the pointer before its first
         // picture, and a moving mouse reports more, which used to send the capture to the slow GDI copy.
         long waitStart = 0;
+        bool sawPostToastProtected = false;
+        int postToastDrains = 0;
+        int maxWaitMs = ColdFrameWaitMs;
         for (int look = 0; ; look++)
         {
             uint timeout = 0;
             if (look > 0)
             {
                 if (waitStart == 0) waitStart = Stopwatch.GetTimestamp();
+                maxWaitMs = sawPostToastProtected && startedWarm ? PostToastProtectedDrainMs : ColdFrameWaitMs;
                 long waitedMs = (Stopwatch.GetTimestamp() - waitStart) * 1000 / Stopwatch.Frequency;
-                if (waitedMs >= ColdFrameWaitMs) break;
-                timeout = (uint)(ColdFrameWaitMs - waitedMs);
+                if (waitedMs >= maxWaitMs) break;
+                timeout = (uint)(maxWaitMs - waitedMs);
             }
             bool cursorBefore = TryQueryCursorMayBeOnOutput(slot.Bounds);
             long lookStart = timeout > 0 ? Stopwatch.GetTimestamp() : 0;
@@ -2279,8 +2398,12 @@ public static unsafe partial class DxgiDesktopCapturer
                 }
                 duplication = slot.Duplication!;
                 replacedLostLink = true;
+                startedWarm = false;
                 look = -1;
                 waitStart = 0;
+                sawPostToastProtected = false;
+                postToastDrains = 0;
+                maxWaitMs = ColdFrameWaitMs;
                 continue;
             }
             result.CheckError();
@@ -2288,21 +2411,36 @@ public static unsafe partial class DxgiDesktopCapturer
             {
                 using (resource)
                 {
-                    if (info.ProtectedContentMaskedOut)
-                    {
-                        slot.HasInitialFrame = false;
-                        LastRefusal = $"{slot.DeviceName} shows protected content";
-                        return false;
-                    }
-
                     // PointerPosition.Visible is per-output (FALSE on every monitor not holding the cursor) and
                     // LastMouseUpdateTime is 0 whenever the cursor did not move since the last AcquireNextFrame.
-                    // Persist per-output pointer state across stationary frames and require a positively visible
-                    // separate pointer only when the OS cursor is visible on or near this output.
+                    // Persist per-output pointer state before any drain/refusal branch so draining a pre-close
+                    // protected frame never drops pointer updates before the next stationary post-close frame.
                     if (info.LastMouseUpdateTime != 0)
                     {
                         slot.HasPointerState = true;
                         slot.SeparatePointerVisible = info.PointerPosition.Visible;
+                    }
+
+                    if (info.ProtectedContentMaskedOut)
+                    {
+                        slot.HasInitialFrame = false;
+                        if (postToastDrains < MaxPostToastProtectedDrains &&
+                            ShouldDrainProtectedFrameAfterToastClose(
+                                Volatile.Read(ref _lastExcludedWindowClosedTimestamp),
+                                Stopwatch.GetTimestamp(),
+                                Stopwatch.Frequency))
+                        {
+                            // Release this pre-close frame (in finally) and wait briefly for the output's post-close
+                            // present. Real DRM/WDA_MONITOR content continues reporting ProtectedContentMaskedOut and
+                            // still refuses cleanly once the bounded drain window expires.
+                            postToastDrains++;
+                            sawPostToastProtected = true;
+                            if (waitStart == 0) waitStart = Stopwatch.GetTimestamp();
+                            continue;
+                        }
+
+                        LastRefusal = $"{slot.DeviceName} shows protected content";
+                        return false;
                     }
 
                     bool cursorMayBeOnOutput = cursorBefore || TryQueryCursorMayBeOnOutput(slot.Bounds);
@@ -2335,7 +2473,9 @@ public static unsafe partial class DxgiDesktopCapturer
             }
         }
 
-        LastRefusal = $"no new frame from {slot.DeviceName} within {ColdFrameWaitMs} ms";
+        LastRefusal = sawPostToastProtected
+            ? $"{slot.DeviceName} had no post-toast frame within {maxWaitMs} ms after protected content"
+            : $"no new frame from {slot.DeviceName} within {ColdFrameWaitMs} ms";
         return false;
     }
 
