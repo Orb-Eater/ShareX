@@ -53,38 +53,22 @@ namespace ShareX
 
         protected override TaskMetadata Execute(TaskSettings taskSettings)
         {
-            bool wantsClipboard = taskSettings != null && (taskSettings.AfterCaptureJob & AfterCaptureTasks.CopyImageToClipboard) != 0;
-            bool canFuseDib = wantsClipboard && (!HelpersOptions.UseAlternativeClipboardCopyImage || HelpersOptions.DefaultCopyImageFillBackground);
-
-            Rectangle rect = CaptureHelpers.GetScreenWorkingArea();
-            TaskMetadata metadata = CreateMetadata(rect);
+            Rectangle workingArea = CaptureHelpers.GetScreenWorkingArea();
+            TaskMetadata metadata = CreateMetadata(workingArea);
+            Rectangle captureBounds = CaptureHelpers.GetScreenBounds();
             var screenshot = TaskHelpers.GetScreenshot(taskSettings);
 
-            FastPngWriter.DirectRingSession directRing = TryCreateDirectRingSession(taskSettings, wantsClipboard, canFuseDib);
-            if (directRing != null)
+            if (TryExecuteDirectRing(screenshot, captureBounds, taskSettings, metadata, out bool cancelRequest))
             {
-                try
-                {
-                    bool captured = screenshot.TryCaptureFullscreenDirectRing(directRing, out bool cancelRequest);
-                    if (cancelRequest)
-                    {
-                        return metadata;
-                    }
-                    if (captured && directRing.IsCompleted)
-                    {
-                        metadata.ImageIsKnownOpaque = true;
-                        metadata.SetImageDimensions(directRing.Width, directRing.Height);
-                        metadata.SetDirectRingPng(directRing);
-                        directRing = null;
-                        return metadata;
-                    }
-                }
-                finally
-                {
-                    directRing?.Dispose();
-                }
+                return metadata;
+            }
+            if (cancelRequest)
+            {
+                return metadata;
             }
 
+            bool wantsClipboard = taskSettings != null && (taskSettings.AfterCaptureJob & AfterCaptureTasks.CopyImageToClipboard) != 0;
+            bool canFuseDib = wantsClipboard && (!HelpersOptions.UseAlternativeClipboardCopyImage || HelpersOptions.DefaultCopyImageFillBackground);
             FastPngWriter.ProgressiveSession progressive = TryCreateProgressiveSession(taskSettings, canFuseDib);
             try
             {
@@ -100,6 +84,81 @@ namespace ShareX
             finally
             {
                 progressive?.Dispose();
+            }
+        }
+
+        internal static bool TryExecuteDirectRing(ShareX.ScreenCaptureLib.Screenshot screenshot, Rectangle captureBounds,
+            TaskSettings taskSettings, TaskMetadata metadata, out bool cancelRequest)
+        {
+            cancelRequest = false;
+            if (screenshot == null || taskSettings == null || metadata == null ||
+                captureBounds.Width <= 0 || captureBounds.Height <= 0)
+            {
+                return false;
+            }
+
+            bool wantsClipboard = (taskSettings.AfterCaptureJob & AfterCaptureTasks.CopyImageToClipboard) != 0;
+            bool canFuseDib = wantsClipboard && (!HelpersOptions.UseAlternativeClipboardCopyImage || HelpersOptions.DefaultCopyImageFillBackground);
+            FastPngWriter.DirectRingSession directRing = TryCreateDirectRingSession(taskSettings, wantsClipboard, canFuseDib);
+            if (directRing == null) return false;
+
+            bool incrementedAutoInc = false;
+            int savedAutoInc = 0;
+            try
+            {
+                // Pre-resolve non-interactive target path so DirectRingSession overlaps CreateFileW + sequential
+                // band writes directly with the 3-slot DXGI staging ring, without ever clobbering an existing file on abort.
+                ApplicationConfig appCfg = ApplicationState.SettingsOrNull;
+                FileExistAction existAction = taskSettings.ImageSettings.FileExistAction;
+                if (appCfg != null && existAction != FileExistAction.Ask)
+                {
+                    savedAutoInc = appCfg.NameParserAutoIncrementNumber;
+                    metadata.SetImageDimensions(captureBounds.Width, captureBounds.Height);
+                    string resolvedName = TaskHelpers.GetFileName(taskSettings, "png", metadata);
+                    incrementedAutoInc = appCfg.NameParserAutoIncrementNumber == savedAutoInc + 1;
+                    string resolvedFolder = TaskHelpers.GetScreenshotsFolder(taskSettings, metadata);
+                    string resolvedPath = TaskHelpers.HandleExistsFile(resolvedFolder, resolvedName, taskSettings);
+                    metadata.PreResolvedFileName = resolvedName;
+                    metadata.PreResolvedFilePath = resolvedPath;
+                    metadata.HasPreResolvedFilePath = true;
+
+                    bool safeToPreOpen = !string.IsNullOrEmpty(resolvedPath) &&
+                        (existAction != FileExistAction.Overwrite || !System.IO.File.Exists(resolvedPath));
+                    if (safeToPreOpen)
+                    {
+                        directRing.ConfigureStreamingFilePath(resolvedPath);
+                    }
+                }
+
+                bool captured = screenshot.TryCaptureRectangleDirectRing(captureBounds, directRing, out cancelRequest);
+                if (cancelRequest)
+                {
+                    if (incrementedAutoInc && appCfg != null && appCfg.NameParserAutoIncrementNumber == savedAutoInc + 1)
+                    {
+                        appCfg.NameParserAutoIncrementNumber = savedAutoInc;
+                    }
+                    metadata.PreResolvedFileName = null;
+                    metadata.PreResolvedFilePath = null;
+                    metadata.HasPreResolvedFilePath = false;
+                    return false;
+                }
+                if (captured && directRing.IsCompleted)
+                {
+                    metadata.ImageIsKnownOpaque = true;
+                    metadata.SetImageDimensions(directRing.Width, directRing.Height);
+                    metadata.SetDirectRingPng(directRing);
+                    directRing = null;
+                    return true;
+                }
+
+                // Clear pre-resolved path on fallback (keep PreResolvedFileName so %i is never incremented twice!).
+                metadata.PreResolvedFilePath = null;
+                metadata.HasPreResolvedFilePath = false;
+                return false;
+            }
+            finally
+            {
+                directRing?.Dispose();
             }
         }
 

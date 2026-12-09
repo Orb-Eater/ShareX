@@ -80,6 +80,9 @@ namespace ShareX
         internal int ImageHeight => Image != null ? Image.Height : imageHeight;
         internal bool HasDirectRingPng => Volatile.Read(ref directRingPng) != null;
         internal bool HasImagePayload => Image != null || HasDirectRingPng;
+        internal string PreResolvedFileName { get; set; }
+        internal string PreResolvedFilePath { get; set; }
+        internal bool HasPreResolvedFilePath { get; set; }
 
         internal void SetImageDimensions(int width, int height)
         {
