@@ -38,10 +38,10 @@ namespace ShareX.HelpersLib;
 /// First-party RFC 1951 raw DEFLATE band encoder tailored for filtered PNG scanlines at ShareX's default
 /// fast compression levels (zlib levels 1-2). Uses L2-resident 2-way 13-bit 4-byte hashing (64 KB), lazy-growing
 /// sequence buffers (128 KB initial), isolated AVX2 byte-repeat RLE / all-zero / histogram leaf helpers (so the
-/// main encoder methods precompile cleanly into portable ReadyToRun native code with near-zero cold JIT),
-/// adaptive noisy-span bypass (pure dynamic Huffman on photographic/dithered patches), canonical length-limited
-/// dynamic Huffman coding (BTYPE=10), automatic 65,535-byte Stored block fallback (BTYPE=00), and a branchless
-/// 64-bit unaligned bit-writer.
+/// main encoder methods stay free of AVX2 types and precompile cleanly into ReadyToRun native code even when
+/// building with portable `-p:ShareXR2RInstructionSet=base`), adaptive noisy-span bypass (pure dynamic Huffman
+/// on photographic/dithered patches), canonical length-limited dynamic Huffman coding (BTYPE=10), automatic
+/// 65,535-byte Stored block fallback (BTYPE=00), and a branchless 64-bit unaligned bit-writer.
 /// </summary>
 internal static unsafe class FastDeflateEncoder
 {
@@ -369,7 +369,7 @@ internal static unsafe class FastDeflateEncoder
     }
 
     // Isolated AVX2 leaf helpers keep the main encoder methods free of AVX2 types so crossgen2
-    // precompiles them into portable ReadyToRun native code with near-zero cold first-capture JIT.
+    // precompiles them cleanly into ReadyToRun native code even on portable `base` R2R builds.
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
     private static int ScanByteRunAvx2(byte* p, byte b0, int maxL, int startOffset)
     {
@@ -580,10 +580,12 @@ internal static unsafe class FastDeflateEncoder
                 while (numLit > 257 && litFreq[numLit - 1] == 0) numLit--;
                 int numDist = 30;
                 while (numDist > 1 && distFreq[numDist - 1] == 0) numDist--;
-                if (numDist == 1 && distFreq[0] == 0) distFreq[0] = 1;
+                bool dummyDist = numDist == 1 && distFreq[0] == 0;
+                if (dummyDist) distFreq[0] = 1;
 
                 BuildCodeLengths(litFreq, numLit, tightMode ? 15 : 14, litLens);
                 BuildCodeLengths(distFreq, numDist, 15, distLens);
+                if (dummyDist) distFreq[0] = 0;
 
                 long dynBits = 3 + 14;
                 for (int i = 0; i < numLit; i++) if (litFreq[i] != 0) dynBits += (long)litFreq[i] * litLens[i];
@@ -725,10 +727,12 @@ internal static unsafe class FastDeflateEncoder
             while (numLit > 257 && litFreq[numLit - 1] == 0) numLit--;
             int numDist = 30;
             while (numDist > 1 && distFreq[numDist - 1] == 0) numDist--;
-            if (numDist == 1 && distFreq[0] == 0) distFreq[0] = 1;
+            bool dummyDist = numDist == 1 && distFreq[0] == 0;
+            if (dummyDist) distFreq[0] = 1;
 
             BuildCodeLengths(litFreq, numLit, tightMode ? 15 : 14, litLens);
             BuildCodeLengths(distFreq, numDist, 15, distLens);
+            if (dummyDist) distFreq[0] = 0;
 
             long dynBits = 3 + 14;
             for (int i = 0; i < numLit; i++) if (litFreq[i] != 0) dynBits += (long)litFreq[i] * litLens[i];

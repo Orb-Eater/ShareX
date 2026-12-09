@@ -150,13 +150,13 @@ namespace ShareX.HelpersLib
                             DesktopServices.InvalidateCachedServiceWindowHandle(cachedWindow);
                             if (!DesktopServices.IsExiting)
                             {
-                                copied = Avalonia.Threading.Dispatcher.UIThread.Invoke(() => CommitOnUiThread(intent, image, deferPrewarm), Avalonia.Threading.DispatcherPriority.Send);
+                                copied = Avalonia.Threading.Dispatcher.UIThread.Invoke(() => CommitOnUiThread(intent, image, deferPrewarm: false), Avalonia.Threading.DispatcherPriority.Send);
                             }
                         }
                     }
                     else
                     {
-                        copied = Avalonia.Threading.Dispatcher.UIThread.Invoke(() => CommitOnUiThread(intent, image, deferPrewarm), Avalonia.Threading.DispatcherPriority.Send);
+                        copied = Avalonia.Threading.Dispatcher.UIThread.Invoke(() => CommitOnUiThread(intent, image, deferPrewarm: false), Avalonia.Threading.DispatcherPriority.Send);
                     }
                 }
                 LogImageCopy(image, copied);

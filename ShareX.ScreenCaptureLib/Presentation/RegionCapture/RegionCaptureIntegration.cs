@@ -124,6 +124,7 @@ public static class RegionCaptureIntegration
     private static bool _cursorPreferenceHooked;
     private static bool _cursorEventsHookAttempted;
     private static int _stockCursorCacheReady;
+    private static long _cursorCacheEpoch;
 
     public static event Action? CaptureStarted;
     public static event Action? CaptureEnded;
@@ -773,6 +774,7 @@ public static class RegionCaptureIntegration
         SKBitmap? toDispose;
         lock (CursorCacheLock)
         {
+            _cursorCacheEpoch++;
             toDispose = _cachedNonXorCursorTemplate;
             _cachedNonXorCursorTemplate = null;
             _cachedDirectRingCursor = null;
@@ -830,13 +832,11 @@ public static class RegionCaptureIntegration
         return false;
     }
 
-    private static IntPtr[] GetOrBuildCacheableStaticStockCursorsLocked()
+    private static IntPtr[] BuildCacheableStaticStockCursors()
     {
-        if (_cacheableStaticStockCursors != null) return _cacheableStaticStockCursors;
         if (!OperatingSystem.IsWindows())
         {
-            _cacheableStaticStockCursors = [];
-            return _cacheableStaticStockCursors;
+            return [];
         }
 
         List<IntPtr> handles = new(CandidateStaticStockCursorDefs.Length);
@@ -864,8 +864,14 @@ public static class RegionCaptureIntegration
             cursorsKey?.Dispose();
         }
 
-        _cacheableStaticStockCursors = handles.ToArray();
-        if (_cursorPreferenceHooked)
+        return handles.ToArray();
+    }
+
+    private static IntPtr[] GetOrBuildCacheableStaticStockCursorsLocked()
+    {
+        if (_cacheableStaticStockCursors != null) return _cacheableStaticStockCursors;
+        _cacheableStaticStockCursors = BuildCacheableStaticStockCursors();
+        if (_cursorPreferenceHooked && Volatile.Read(ref _shutdown) == 0)
         {
             Volatile.Write(ref _stockCursorCacheReady, 1);
         }
@@ -879,9 +885,25 @@ public static class RegionCaptureIntegration
         try
         {
             if (!EnsureDisplayAndCursorEventsHooked()) return;
+            long epoch;
+            bool needBuild;
             lock (CursorCacheLock)
             {
-                _ = GetOrBuildCacheableStaticStockCursorsLocked();
+                epoch = _cursorCacheEpoch;
+                needBuild = _cacheableStaticStockCursors == null;
+            }
+            if (needBuild)
+            {
+                IntPtr[] built = BuildCacheableStaticStockCursors();
+                lock (CursorCacheLock)
+                {
+                    if (Volatile.Read(ref _shutdown) != 0 || !_cursorPreferenceHooked || _cursorCacheEpoch != epoch)
+                    {
+                        return;
+                    }
+                    _cacheableStaticStockCursors ??= built;
+                    Volatile.Write(ref _stockCursorCacheReady, 1);
+                }
             }
             // Populate the 1-slot template for the current static stock cursor off the capture critical path.
             CursorData cd = new();
@@ -891,7 +913,9 @@ public static class RegionCaptureIntegration
             bool cacheable;
             lock (CursorCacheLock)
             {
-                cacheable = IsCacheableStaticStockCursorLocked(cd.Handle);
+                epoch = _cursorCacheEpoch;
+                cacheable = Volatile.Read(ref _shutdown) == 0 && _cursorPreferenceHooked &&
+                    IsCacheableStaticStockCursorLocked(cd.Handle);
                 if (cacheable && cd.Handle == _cachedCursorHandle && _cachedCursorHasHotspot &&
                     _cachedCursorSize == effSize && _cachedCursorSizeMultiplier == cd.SizeMultiplier)
                 {
@@ -904,20 +928,27 @@ public static class RegionCaptureIntegration
                 if (bmp.ColorType == SKColorType.Bgra8888 && bmp.AlphaType == SKAlphaType.Premul && bmp.GetPixels() != IntPtr.Zero)
                 {
                     CachedDirectRingCursor? rawBytes = ExtractDirectRingCursorBytes(bmp);
-                    SKBitmap? oldTemplate;
+                    SKBitmap? toDispose = null;
                     lock (CursorCacheLock)
                     {
-                        oldTemplate = _cachedNonXorCursorTemplate;
-                        _cachedNonXorCursorTemplate = bmp;
-                        _cachedDirectRingCursor = rawBytes;
-                        _cachedCursorHandle = cd.Handle;
-                        _cachedCursorSize = effSize;
-                        _cachedCursorHotspot = cd.Hotspot;
-                        _cachedCursorSizeMultiplier = cd.SizeMultiplier;
-                        _cachedCursorHasHotspot = true;
-                        _cachedCursorIsXor = false;
+                        if (Volatile.Read(ref _shutdown) == 0 && _cursorPreferenceHooked && _cursorCacheEpoch == epoch)
+                        {
+                            toDispose = _cachedNonXorCursorTemplate;
+                            _cachedNonXorCursorTemplate = bmp;
+                            _cachedDirectRingCursor = rawBytes;
+                            _cachedCursorHandle = cd.Handle;
+                            _cachedCursorSize = effSize;
+                            _cachedCursorHotspot = cd.Hotspot;
+                            _cachedCursorSizeMultiplier = cd.SizeMultiplier;
+                            _cachedCursorHasHotspot = true;
+                            _cachedCursorIsXor = false;
+                        }
+                        else
+                        {
+                            toDispose = bmp;
+                        }
                     }
-                    oldTemplate?.Dispose();
+                    toDispose?.Dispose();
                 }
                 else
                 {
@@ -1058,10 +1089,14 @@ public static class RegionCaptureIntegration
 
         bool knownXor = false;
         bool canCacheCursor = EnsureDisplayAndCursorEventsHooked();
+        long capturedEpoch;
         lock (CursorCacheLock)
         {
-            canCacheCursor = canCacheCursor && IsCacheableStaticStockCursorLocked(data.Handle);
-            if (canCacheCursor && data.Handle == _cachedCursorHandle && cursorSize == _cachedCursorSize)
+            capturedEpoch = _cursorCacheEpoch;
+            canCacheCursor = canCacheCursor && Volatile.Read(ref _shutdown) == 0 && _cursorPreferenceHooked &&
+                IsCacheableStaticStockCursorLocked(data.Handle);
+            if (canCacheCursor && data.Handle == _cachedCursorHandle && cursorSize == _cachedCursorSize &&
+                _cachedCursorSizeMultiplier == data.SizeMultiplier)
             {
                 if (!_cachedCursorIsXor && _cachedNonXorCursorTemplate != null)
                 {
@@ -1101,20 +1136,27 @@ public static class RegionCaptureIntegration
                         SKBitmap? templateCopy = null;
                         try { templateCopy = fastCursor.Copy(); } catch { }
                         CachedDirectRingCursor? rawBytes = ExtractDirectRingCursorBytes(fastCursor);
-                        SKBitmap? oldTemplate = null;
+                        SKBitmap? toDispose = null;
                         lock (CursorCacheLock)
                         {
-                            oldTemplate = _cachedNonXorCursorTemplate;
-                            _cachedNonXorCursorTemplate = templateCopy;
-                            _cachedDirectRingCursor = rawBytes;
-                            _cachedCursorHandle = data.Handle;
-                            _cachedCursorSize = cursorSize;
-                            _cachedCursorHotspot = data.Hotspot;
-                            _cachedCursorSizeMultiplier = data.SizeMultiplier;
-                            _cachedCursorHasHotspot = true;
-                            _cachedCursorIsXor = false;
+                            if (Volatile.Read(ref _shutdown) == 0 && _cursorPreferenceHooked && _cursorCacheEpoch == capturedEpoch)
+                            {
+                                toDispose = _cachedNonXorCursorTemplate;
+                                _cachedNonXorCursorTemplate = templateCopy;
+                                _cachedDirectRingCursor = rawBytes;
+                                _cachedCursorHandle = data.Handle;
+                                _cachedCursorSize = cursorSize;
+                                _cachedCursorHotspot = data.Hotspot;
+                                _cachedCursorSizeMultiplier = data.SizeMultiplier;
+                                _cachedCursorHasHotspot = true;
+                                _cachedCursorIsXor = false;
+                            }
+                            else
+                            {
+                                toDispose = templateCopy;
+                            }
                         }
-                        oldTemplate?.Dispose();
+                        toDispose?.Dispose();
                     }
                     cursor = fastCursor;
                     return true;
@@ -1125,15 +1167,18 @@ public static class RegionCaptureIntegration
                     SKBitmap? displaced = null;
                     lock (CursorCacheLock)
                     {
-                        displaced = _cachedNonXorCursorTemplate;
-                        _cachedNonXorCursorTemplate = null;
-                        _cachedDirectRingCursor = null;
-                        _cachedCursorHandle = data.Handle;
-                        _cachedCursorSize = cursorSize;
-                        _cachedCursorHotspot = data.Hotspot;
-                        _cachedCursorSizeMultiplier = data.SizeMultiplier;
-                        _cachedCursorHasHotspot = true;
-                        _cachedCursorIsXor = true;
+                        if (Volatile.Read(ref _shutdown) == 0 && _cursorPreferenceHooked && _cursorCacheEpoch == capturedEpoch)
+                        {
+                            displaced = _cachedNonXorCursorTemplate;
+                            _cachedNonXorCursorTemplate = null;
+                            _cachedDirectRingCursor = null;
+                            _cachedCursorHandle = data.Handle;
+                            _cachedCursorSize = cursorSize;
+                            _cachedCursorHotspot = data.Hotspot;
+                            _cachedCursorSizeMultiplier = data.SizeMultiplier;
+                            _cachedCursorHasHotspot = true;
+                            _cachedCursorIsXor = true;
+                        }
                     }
                     displaced?.Dispose();
                 }
@@ -1229,11 +1274,14 @@ public static class RegionCaptureIntegration
         bool knownXor = false;
         bool cacheReady = Volatile.Read(ref _stockCursorCacheReady) != 0;
         bool canCacheCursor = false;
+        long capturedEpoch = 0;
         if (cacheReady)
         {
             lock (CursorCacheLock)
             {
-                canCacheCursor = _cursorPreferenceHooked && _cacheableStaticStockCursors != null &&
+                capturedEpoch = _cursorCacheEpoch;
+                canCacheCursor = Volatile.Read(ref _shutdown) == 0 && _cursorPreferenceHooked &&
+                    _cacheableStaticStockCursors != null &&
                     IsCacheableStaticStockCursorLocked(ci.hCursor);
                 if (canCacheCursor && ci.hCursor == _cachedCursorHandle && _cachedCursorHasHotspot &&
                     _cachedCursorSizeMultiplier == mult && !_cachedCursorSize.IsEmpty)
@@ -1296,33 +1344,42 @@ public static class RegionCaptureIntegration
         {
             lock (CursorCacheLock)
             {
-                canCacheResolved = _cursorPreferenceHooked && _cacheableStaticStockCursors != null &&
+                capturedEpoch = _cursorCacheEpoch;
+                canCacheResolved = Volatile.Read(ref _shutdown) == 0 && _cursorPreferenceHooked &&
+                    _cacheableStaticStockCursors != null &&
                     IsCacheableStaticStockCursorLocked(cd.Handle);
             }
         }
 
         SKBitmap? bmp = null;
-        if (!knownXor && WindowsImageInterop.TryFromIconWithoutBackground(cd.Handle, effSize, out bmp) && bmp != null)
+        if (!(knownXor && cd.Handle == ci.hCursor) && WindowsImageInterop.TryFromIconWithoutBackground(cd.Handle, effSize, out bmp) && bmp != null)
         {
             if (canCacheResolved && !effSize.IsEmpty)
             {
                 SKBitmap? templateCopy = null;
                 try { templateCopy = bmp.Copy(); } catch { }
                 CachedDirectRingCursor? rawBytes = ExtractDirectRingCursorBytes(bmp);
-                SKBitmap? oldTemplate = null;
+                SKBitmap? toDispose = null;
                 lock (CursorCacheLock)
                 {
-                    oldTemplate = _cachedNonXorCursorTemplate;
-                    _cachedNonXorCursorTemplate = templateCopy;
-                    _cachedDirectRingCursor = rawBytes;
-                    _cachedCursorHandle = cd.Handle;
-                    _cachedCursorSize = effSize;
-                    _cachedCursorHotspot = cd.Hotspot;
-                    _cachedCursorSizeMultiplier = cd.SizeMultiplier;
-                    _cachedCursorHasHotspot = true;
-                    _cachedCursorIsXor = false;
+                    if (Volatile.Read(ref _shutdown) == 0 && _cursorPreferenceHooked && _cursorCacheEpoch == capturedEpoch)
+                    {
+                        toDispose = _cachedNonXorCursorTemplate;
+                        _cachedNonXorCursorTemplate = templateCopy;
+                        _cachedDirectRingCursor = rawBytes;
+                        _cachedCursorHandle = cd.Handle;
+                        _cachedCursorSize = effSize;
+                        _cachedCursorHotspot = cd.Hotspot;
+                        _cachedCursorSizeMultiplier = cd.SizeMultiplier;
+                        _cachedCursorHasHotspot = true;
+                        _cachedCursorIsXor = false;
+                    }
+                    else
+                    {
+                        toDispose = templateCopy;
+                    }
                 }
-                oldTemplate?.Dispose();
+                toDispose?.Dispose();
             }
         }
         else
@@ -1334,15 +1391,18 @@ public static class RegionCaptureIntegration
                 SKBitmap? displaced = null;
                 lock (CursorCacheLock)
                 {
-                    displaced = _cachedNonXorCursorTemplate;
-                    _cachedNonXorCursorTemplate = null;
-                    _cachedDirectRingCursor = null;
-                    _cachedCursorHandle = cd.Handle;
-                    _cachedCursorSize = effSize;
-                    _cachedCursorHotspot = cd.Hotspot;
-                    _cachedCursorSizeMultiplier = cd.SizeMultiplier;
-                    _cachedCursorHasHotspot = true;
-                    _cachedCursorIsXor = true;
+                    if (Volatile.Read(ref _shutdown) == 0 && _cursorPreferenceHooked && _cursorCacheEpoch == capturedEpoch)
+                    {
+                        displaced = _cachedNonXorCursorTemplate;
+                        _cachedNonXorCursorTemplate = null;
+                        _cachedDirectRingCursor = null;
+                        _cachedCursorHandle = cd.Handle;
+                        _cachedCursorSize = effSize;
+                        _cachedCursorHotspot = cd.Hotspot;
+                        _cachedCursorSizeMultiplier = cd.SizeMultiplier;
+                        _cachedCursorHasHotspot = true;
+                        _cachedCursorIsXor = true;
+                    }
                 }
                 displaced?.Dispose();
             }
@@ -1419,12 +1479,14 @@ public static class RegionCaptureIntegration
 
     private static Size ResolveCursorSize(CursorData data)
     {
-        if (!data.Size.IsEmpty) return data.Size;
+        if (!data.EffectiveSize.IsEmpty) return data.EffectiveSize;
         if (data.Handle == IntPtr.Zero) return Size.Empty;
 
         lock (CursorCacheLock)
         {
-            if (data.Handle == _cachedCursorHandle && !_cachedCursorSize.IsEmpty && IsCacheableStaticStockCursorLocked(data.Handle))
+            if (data.Handle == _cachedCursorHandle && !_cachedCursorSize.IsEmpty &&
+                _cachedCursorSizeMultiplier == data.SizeMultiplier &&
+                IsCacheableStaticStockCursorLocked(data.Handle))
             {
                 return _cachedCursorSize;
             }

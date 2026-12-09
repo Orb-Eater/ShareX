@@ -255,6 +255,16 @@ namespace ShareX
             {
                 Info.TaskStartTime = DateTime.Now;
                 Status = TaskStatus.Preparing;
+                switch (Info.Job)
+                {
+                    case TaskJob.Job:
+                    case TaskJob.TextUpload:
+                        Info.Status = Strings.UploadTask_Prepare_Preparing;
+                        break;
+                    default:
+                        Info.Status = Strings.UploadTask_Prepare_Starting;
+                        break;
+                }
 
                 threadWorker = new ThreadWorker();
                 threadWorker.DoWork += ThreadDoWork;
@@ -268,9 +278,8 @@ namespace ShareX
                     threadWorker.Start(ApartmentState.STA);
                 }
 
-                // Populate localized status text and post StatusChanged after launching the worker
-                // so cold String resource lookups do not delay screenshot encode/save startup.
-                PrepareStatus();
+                // Notify listeners after launching the worker so UI status updates do not delay capture startup.
+                OnStatusChanged();
             }
         }
 
@@ -296,25 +305,6 @@ namespace ShareX
 
             return (Info.TaskSettings.AfterCaptureJob & staRequired) == 0 &&
                    (!Info.IsUploadJob || Info.TaskSettings.AfterUploadJob == AfterUploadTasks.None);
-        }
-
-        private void PrepareStatus()
-        {
-            if (Status == TaskStatus.Preparing)
-            {
-                switch (Info.Job)
-                {
-                    case TaskJob.Job:
-                    case TaskJob.TextUpload:
-                        Info.Status = Strings.UploadTask_Prepare_Preparing;
-                        break;
-                    default:
-                        Info.Status = Strings.UploadTask_Prepare_Starting;
-                        break;
-                }
-            }
-
-            OnStatusChanged();
         }
 
         public void Stop()
@@ -1924,13 +1914,37 @@ namespace ShareX
                 }
             }
 
-            if (string.IsNullOrEmpty(directFilePath))
+            void TryDecodeClipboardPreviewForToast(IntPtr pngH, int pngLen)
+            {
+                if (Image != null || pngH == IntPtr.Zero || pngLen <= 0 ||
+                    Info?.TaskSettings?.GeneralSettings?.ShowToastNotificationAfterTaskCompleted != true)
+                {
+                    return;
+                }
+                IntPtr ptr = NativeMethods.GlobalLock(pngH);
+                if (ptr == IntPtr.Zero) return;
+                try
+                {
+                    using SkiaSharp.SKData data = SkiaSharp.SKData.CreateCopy(ptr, (ulong)pngLen);
+                    Image = SkiaSharp.SKBitmap.Decode(data);
+                }
+                catch
+                {
+                }
+                finally
+                {
+                    NativeMethods.GlobalUnlock(pngH);
+                }
+            }
+
+            void CommitSaveSkipClipboard()
             {
                 if (overlappedClipboardIntent.HasValue &&
                     directRing.TryBuildClipboardHandlesOnSaveSkip(out IntPtr skipPng, out int skipPngBytes, out IntPtr skipDib, out int skipDibBytes))
                 {
                     try
                     {
+                        TryDecodeClipboardPreviewForToast(skipPng, skipPngBytes);
                         CommitClipboardHandles(overlappedClipboardIntent.Value, ref skipDib, skipDibBytes, ref skipPng, skipPngBytes);
                     }
                     finally
@@ -1939,6 +1953,11 @@ namespace ShareX
                         if (skipDib != IntPtr.Zero) WindowsClipboard.ReturnUnusedOrFreeDibHGlobal(skipDib, skipDibBytes, directRing.DibCacheEpoch);
                     }
                 }
+            }
+
+            if (string.IsNullOrEmpty(directFilePath))
+            {
+                CommitSaveSkipClipboard();
                 return true;
             }
 
@@ -1990,6 +2009,11 @@ namespace ShareX
                 }
 
                 DebugHelper.WriteException(ex);
+
+                // Commit fallback clipboard handles before showing the blocking error dialog so the user's clipboard
+                // is populated immediately even while the error dialog is open.
+                CommitSaveSkipClipboard();
+
                 string message = $"{ShareX.Localization.Strings.ImageData_Write_Error_Message}\r\n\"{directFilePath}\"";
                 if (FileHelpers.IsAccessBlocked(ex))
                 {
@@ -1997,34 +2021,28 @@ namespace ShareX
                 }
                 ShareX.AvaloniaUI.MessageBox.Show(message, "ShareX - " + ShareX.Localization.Strings.Error,
                     ShareX.AvaloniaUI.MessageBoxButtons.OK, ShareX.AvaloniaUI.MessageBoxIcon.Error);
-
-                if (wantOverlappedClip &&
-                    directRing.TryBuildClipboardHandlesOnSaveSkip(out IntPtr fbPng, out int fbPngBytes, out IntPtr fbDib, out int fbDibBytes))
-                {
-                    try
-                    {
-                        CommitClipboardHandles(overlappedClipboardIntent.Value, ref fbDib, fbDibBytes, ref fbPng, fbPngBytes);
-                    }
-                    finally
-                    {
-                        if (fbPng != IntPtr.Zero) WindowsClipboard.FreeHGlobal(fbPng);
-                        if (fbDib != IntPtr.Zero) WindowsClipboard.ReturnUnusedOrFreeDibHGlobal(fbDib, fbDibBytes, directRing.DibCacheEpoch);
-                    }
-                }
                 return true;
             }
 
             try
             {
-                if (directSaved && wantOverlappedClip)
+                if (wantOverlappedClip)
                 {
-                    if (dibHGlobal != IntPtr.Zero && pngHGlobal != IntPtr.Zero)
+                    if (directSaved)
                     {
-                        CommitClipboardHandles(overlappedClipboardIntent.Value, ref dibHGlobal, dibByteCount, ref pngHGlobal, pngByteCount);
+                        if (dibHGlobal != IntPtr.Zero && pngHGlobal != IntPtr.Zero)
+                        {
+                            CommitClipboardHandles(overlappedClipboardIntent.Value, ref dibHGlobal, dibByteCount, ref pngHGlobal, pngByteCount);
+                        }
+                        else if (!string.IsNullOrEmpty(Info.FilePath))
+                        {
+                            DebugHelper.WriteLine("Overlapped clipboard PNG/DIB handle unavailable after direct ring save; falling back to saved file.");
+                            ClipboardHelpers.CopyImageFromFile(Info.FilePath);
+                        }
                     }
                     else
                     {
-                        DebugHelper.WriteLine("Overlapped clipboard PNG/DIB handle unavailable after direct ring save.");
+                        CommitSaveSkipClipboard();
                     }
                 }
             }

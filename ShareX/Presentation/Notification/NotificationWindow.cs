@@ -195,9 +195,9 @@ public partial class NotificationWindow : Window
                         return;
                     }
                     _instance ??= new NotificationWindow();
+                    NotificationToastState.SetHasInstance(true);
                     _instance.LoadConfig(config);
                     _instance.ApplyCaptureExclusion(config.ExcludeFromCapture);
-                    NotificationToastState.SetHasInstance(true);
                     if (!_instance.IsVisible) _instance.Show();
                 }
                 finally
@@ -207,12 +207,12 @@ public partial class NotificationWindow : Window
                 }
             });
         }
-        catch
+        catch (Exception ex)
         {
+            DebugHelper.WriteException(ex, "Toast notification UI post failed.");
             Interlocked.Decrement(ref _pendingShows);
             NotificationToastState.DecrementPending();
             config.Dispose();
-            throw;
         }
     }
 

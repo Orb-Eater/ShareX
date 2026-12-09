@@ -257,74 +257,82 @@ internal static class WindowsClipboard
                 if (handle == IntPtr.Zero) return;
 
                 IntPtr ptr = NativeMethods.GlobalLock(handle);
-                if (ptr != IntPtr.Zero)
+                if (ptr == IntPtr.Zero)
                 {
-                    try
+                    NativeMethods.GlobalFree(handle);
+                    handle = IntPtr.Zero;
+                    return;
+                }
+
+                try
+                {
+                    byte* p = (byte*)ptr;
+                    if (targetBytes >= 4 * 1024 * 1024)
                     {
-                        byte* p = (byte*)ptr;
-                        if (targetBytes >= 4 * 1024 * 1024)
+                        int pageCount = (int)(((long)targetBytes + 4095L) >> 12);
+                        int faultWorkers = Math.Clamp(FastPngWriter.GetEffectiveProcessorCount() >> 2, 2, 4);
+                        FaultSliceBatch batch = new(ptr, pageCount, faultWorkers);
+                        static void TouchSlice(FaultSliceBatch b)
                         {
-                            int pageCount = (int)(((long)targetBytes + 4095L) >> 12);
-                            int faultWorkers = Math.Clamp(FastPngWriter.GetEffectiveProcessorCount() >> 2, 2, 4);
-                            FaultSliceBatch batch = new(ptr, pageCount, faultWorkers);
-                            static void TouchSlice(FaultSliceBatch b)
+                            int w = Interlocked.Increment(ref b.NextWorker);
+                            if (w >= b.WorkerCount) return;
+                            int p0 = (int)((long)b.PageCount * w / b.WorkerCount);
+                            int p1 = (int)((long)b.PageCount * (w + 1) / b.WorkerCount);
+                            byte* wp = (byte*)b.BasePtr;
+                            for (int pg = p0; pg < p1; pg++)
                             {
-                                int w = Interlocked.Increment(ref b.NextWorker);
-                                if (w >= b.WorkerCount) return;
-                                int p0 = (int)((long)b.PageCount * w / b.WorkerCount);
-                                int p1 = (int)((long)b.PageCount * (w + 1) / b.WorkerCount);
-                                byte* wp = (byte*)b.BasePtr;
-                                for (int pg = p0; pg < p1; pg++)
-                                {
-                                    wp[(long)pg << 12] = 0;
-                                }
+                                wp[(long)pg << 12] = 0;
                             }
-                            for (int i = 1; i < faultWorkers; i++)
+                        }
+                        for (int i = 1; i < faultWorkers; i++)
+                        {
+                            Interlocked.Increment(ref batch.Pending);
+                            if (!ThreadPool.UnsafeQueueUserWorkItem(static b =>
                             {
-                                Interlocked.Increment(ref batch.Pending);
-                                if (!ThreadPool.UnsafeQueueUserWorkItem(static b =>
+                                try { TouchSlice(b); }
+                                finally
                                 {
-                                    try { TouchSlice(b); }
-                                    finally
+                                    if (Interlocked.Decrement(ref b.Pending) == 0)
                                     {
-                                        if (Interlocked.Decrement(ref b.Pending) == 0)
-                                        {
-                                            lock (b.DoneGate) Monitor.Pulse(b.DoneGate);
-                                        }
+                                        lock (b.DoneGate) Monitor.Pulse(b.DoneGate);
                                     }
-                                }, batch, preferLocal: false))
-                                {
-                                    Interlocked.Decrement(ref batch.Pending);
-                                    TouchSlice(batch);
                                 }
-                            }
-                            while (Volatile.Read(ref batch.NextWorker) < faultWorkers - 1)
+                            }, batch, preferLocal: false))
                             {
+                                Interlocked.Decrement(ref batch.Pending);
                                 TouchSlice(batch);
                             }
-                            if (Interlocked.Decrement(ref batch.Pending) > 0)
+                        }
+                        while (Volatile.Read(ref batch.NextWorker) < faultWorkers - 1)
+                        {
+                            TouchSlice(batch);
+                        }
+                        if (Interlocked.Decrement(ref batch.Pending) > 0)
+                        {
+                            lock (batch.DoneGate)
                             {
-                                lock (batch.DoneGate)
+                                while (Volatile.Read(ref batch.Pending) > 0)
                                 {
-                                    while (Volatile.Read(ref batch.Pending) > 0)
-                                    {
-                                        Monitor.Wait(batch.DoneGate);
-                                    }
+                                    Monitor.Wait(batch.DoneGate);
                                 }
                             }
                         }
-                        else
+                    }
+                    else
+                    {
+                        for (int offset = 0; offset < targetBytes; offset += 4096)
                         {
-                            for (int offset = 0; offset < targetBytes; offset += 4096)
-                            {
-                                p[offset] = 0;
-                            }
+                            p[offset] = 0;
                         }
                     }
-                    finally
+                    if (targetBytes > 0)
                     {
-                        NativeMethods.GlobalUnlock(handle);
+                        p[targetBytes - 1] = 0;
                     }
+                }
+                finally
+                {
+                    NativeMethods.GlobalUnlock(handle);
                 }
 
                 IntPtr displaced = IntPtr.Zero;

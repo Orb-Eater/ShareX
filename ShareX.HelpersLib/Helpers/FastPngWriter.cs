@@ -65,6 +65,10 @@ public static unsafe class FastPngWriter
         width > 0 && height > 0 && rowBytes >= checked((long)width * 4) &&
         byteCount >= checked((long)(height - 1) * rowBytes + (long)width * 4);
 
+    public static bool CanUseDirectRingSize(int width, int height) =>
+        width > 0 && height > 0 && width <= 16384 && height <= MaxSide &&
+        (long)height * ((long)width * 3L + 1L) >= SmallImageBytes;
+
     private const int Slack = 64;              // room behind a row buffer so 32-byte loads may run past its end
     private const int SmallImageBytes = 384 * 1024;
     private const int MinBandBytes = 256 * 1024;
@@ -735,6 +739,7 @@ public static unsafe class FastPngWriter
         private int _streamStop; // 0 = running, 1 = abort & delete, 2 = commit
         private int _streamThreadActive;
         private bool _streamFileCompleted;
+        private bool _streamFileConsumed;
         private Exception _streamFailure;
         private long _streamTotalBytes;
         private double _streamWriteMs;
@@ -987,15 +992,6 @@ public static unsafe class FastPngWriter
                     {
                         BinaryPrimitives.WriteUInt32BigEndian(trailerAndCrc.Slice(0, 4), band.IdatCrc ^ 0xFFFFFFFFu);
                         WriteToDiskStage(trailerAndCrc.Slice(0, 4));
-                    }
-
-                    // On disk-only saves, immediately recycle large (>32 KB) per-band buffers once copied to ioBuf
-                    // so dense desktop captures never pin 9+ MB of compressed bands simultaneously.
-                    if (!_allocDibHGlobal && band.Data != null && band.DataCapacity > 0)
-                    {
-                        buffers.Return(band.Data, band.DataCapacity);
-                        results[i].Data = null;
-                        results[i].DataCapacity = 0;
                     }
                 }
 
@@ -1392,71 +1388,59 @@ public static unsafe class FastPngWriter
                     int g0Pages = pageCount - g0StartPage;
 
                     int workers = Math.Clamp(GetEffectiveProcessorCount() >> 2, 2, 4);
-                    Volatile.Write(ref _dibGroup0FaultPending, workers);
-                    Volatile.Write(ref _dibFaultPending, workers);
-                    for (int w = 0; w < workers; w++)
+                    Volatile.Write(ref _dibGroup0FaultPending, 1);
+                    Volatile.Write(ref _dibFaultPending, 1);
+                    try
                     {
-                        int a0 = g0StartPage + (int)((long)g0Pages * w / workers);
-                        int a1 = g0StartPage + (int)((long)g0Pages * (w + 1) / workers);
-                        int b0 = (int)((long)g0StartPage * w / workers);
-                        int b1 = (int)((long)g0StartPage * (w + 1) / workers);
-                        if (!ThreadPool.UnsafeQueueUserWorkItem(static st =>
+                        for (int w = 0; w < workers; w++)
                         {
-                            bool g0Signaled = false;
+                            int a0 = g0StartPage + (int)((long)g0Pages * w / workers);
+                            int a1 = g0StartPage + (int)((long)g0Pages * (w + 1) / workers);
+                            int b0 = (int)((long)g0StartPage * w / workers);
+                            int b1 = (int)((long)g0StartPage * (w + 1) / workers);
+                            Interlocked.Increment(ref _dibGroup0FaultPending);
+                            Interlocked.Increment(ref _dibFaultPending);
+                            bool queued = false;
                             try
                             {
-                                byte* p = st.Session._liveDibPixelsBase;
-                                for (int pg = st.A0; pg < st.A1; pg++)
+                                queued = ThreadPool.UnsafeQueueUserWorkItem(static st =>
                                 {
-                                    if (((pg - st.A0) & 31) == 0 && Volatile.Read(ref st.Session._cancelled) != 0) break;
-                                    p[(long)pg << 12] = 0;
-                                }
-                                g0Signaled = true;
-                                if (Interlocked.Decrement(ref st.Session._dibGroup0FaultPending) == 0)
-                                {
-                                    lock (st.Session._dibFaultGate) Monitor.PulseAll(st.Session._dibFaultGate);
-                                }
-                                for (int pg = st.B0; pg < st.B1; pg++)
-                                {
-                                    if (((pg - st.B0) & 31) == 0 && Volatile.Read(ref st.Session._cancelled) != 0) break;
-                                    p[(long)pg << 12] = 0;
-                                }
+                                    bool g0Signaled = false;
+                                    try
+                                    {
+                                        byte* p = st.Session._liveDibPixelsBase;
+                                        for (int pg = st.A0; pg < st.A1; pg++)
+                                        {
+                                            if (((pg - st.A0) & 31) == 0 && Volatile.Read(ref st.Session._cancelled) != 0) break;
+                                            p[(long)pg << 12] = 0;
+                                        }
+                                        g0Signaled = true;
+                                        if (Interlocked.Decrement(ref st.Session._dibGroup0FaultPending) == 0)
+                                        {
+                                            lock (st.Session._dibFaultGate) Monitor.PulseAll(st.Session._dibFaultGate);
+                                        }
+                                        for (int pg = st.B0; pg < st.B1; pg++)
+                                        {
+                                            if (((pg - st.B0) & 31) == 0 && Volatile.Read(ref st.Session._cancelled) != 0) break;
+                                            p[(long)pg << 12] = 0;
+                                        }
+                                    }
+                                    finally
+                                    {
+                                        if (!g0Signaled && Interlocked.Decrement(ref st.Session._dibGroup0FaultPending) == 0)
+                                        {
+                                            lock (st.Session._dibFaultGate) Monitor.PulseAll(st.Session._dibFaultGate);
+                                        }
+                                        if (Interlocked.Decrement(ref st.Session._dibFaultPending) == 0)
+                                        {
+                                            lock (st.Session._dibFaultGate) Monitor.PulseAll(st.Session._dibFaultGate);
+                                        }
+                                    }
+                                }, (Session: this, A0: a0, A1: a1, B0: b0, B1: b1), preferLocal: false);
                             }
-                            finally
+                            catch
                             {
-                                if (!g0Signaled && Interlocked.Decrement(ref st.Session._dibGroup0FaultPending) == 0)
-                                {
-                                    lock (st.Session._dibFaultGate) Monitor.PulseAll(st.Session._dibFaultGate);
-                                }
-                                if (Interlocked.Decrement(ref st.Session._dibFaultPending) == 0)
-                                {
-                                    lock (st.Session._dibFaultGate) Monitor.PulseAll(st.Session._dibFaultGate);
-                                }
-                            }
-                        }, (Session: this, A0: a0, A1: a1, B0: b0, B1: b1), preferLocal: false))
-                        {
-                            bool g0Signaled = false;
-                            try
-                            {
-                                for (int pg = a0; pg < a1; pg++)
-                                {
-                                    if (((pg - a0) & 31) == 0 && Volatile.Read(ref _cancelled) != 0) break;
-                                    dibPixels[(long)pg << 12] = 0;
-                                }
-                                g0Signaled = true;
                                 if (Interlocked.Decrement(ref _dibGroup0FaultPending) == 0)
-                                {
-                                    lock (_dibFaultGate) Monitor.PulseAll(_dibFaultGate);
-                                }
-                                for (int pg = b0; pg < b1; pg++)
-                                {
-                                    if (((pg - b0) & 31) == 0 && Volatile.Read(ref _cancelled) != 0) break;
-                                    dibPixels[(long)pg << 12] = 0;
-                                }
-                            }
-                            finally
-                            {
-                                if (!g0Signaled && Interlocked.Decrement(ref _dibGroup0FaultPending) == 0)
                                 {
                                     lock (_dibFaultGate) Monitor.PulseAll(_dibFaultGate);
                                 }
@@ -1464,7 +1448,52 @@ public static unsafe class FastPngWriter
                                 {
                                     lock (_dibFaultGate) Monitor.PulseAll(_dibFaultGate);
                                 }
+                                throw;
                             }
+                            if (!queued)
+                            {
+                                bool g0Signaled = false;
+                                try
+                                {
+                                    for (int pg = a0; pg < a1; pg++)
+                                    {
+                                        if (((pg - a0) & 31) == 0 && Volatile.Read(ref _cancelled) != 0) break;
+                                        dibPixels[(long)pg << 12] = 0;
+                                    }
+                                    g0Signaled = true;
+                                    if (Interlocked.Decrement(ref _dibGroup0FaultPending) == 0)
+                                    {
+                                        lock (_dibFaultGate) Monitor.PulseAll(_dibFaultGate);
+                                    }
+                                    for (int pg = b0; pg < b1; pg++)
+                                    {
+                                        if (((pg - b0) & 31) == 0 && Volatile.Read(ref _cancelled) != 0) break;
+                                        dibPixels[(long)pg << 12] = 0;
+                                    }
+                                }
+                                finally
+                                {
+                                    if (!g0Signaled && Interlocked.Decrement(ref _dibGroup0FaultPending) == 0)
+                                    {
+                                        lock (_dibFaultGate) Monitor.PulseAll(_dibFaultGate);
+                                    }
+                                    if (Interlocked.Decrement(ref _dibFaultPending) == 0)
+                                    {
+                                        lock (_dibFaultGate) Monitor.PulseAll(_dibFaultGate);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        if (Interlocked.Decrement(ref _dibGroup0FaultPending) == 0)
+                        {
+                            lock (_dibFaultGate) Monitor.PulseAll(_dibFaultGate);
+                        }
+                        if (Interlocked.Decrement(ref _dibFaultPending) == 0)
+                        {
+                            lock (_dibFaultGate) Monitor.PulseAll(_dibFaultGate);
                         }
                     }
                 }
@@ -1478,7 +1507,7 @@ public static unsafe class FastPngWriter
             _hasCursor = false;
             _cursorOwner = null;
             _cursorPixels = null;
-            if (!_begun || pixelsPtr == IntPtr.Zero || width <= 0 || height <= 0 || rowBytes < width * 4) return;
+            if (!_begun || pixelsPtr == IntPtr.Zero || width <= 0 || height <= 0 || (long)rowBytes < (long)width * 4L) return;
             int cx0 = Math.Max(0, drawX);
             int cy0 = Math.Max(0, drawY);
             int cx1 = Math.Min(_width, drawX + width);
@@ -1524,6 +1553,11 @@ public static unsafe class FastPngWriter
             _completed = false;
             WaitForColdDibPreFault();
             SignalAndWaitStreamThread(1);
+            if (_streamFileCompleted && !_streamFileConsumed && !string.IsNullOrEmpty(_streamFilePath))
+            {
+                try { if (File.Exists(_streamFilePath)) File.Delete(_streamFilePath); } catch { }
+                _streamFileCompleted = false;
+            }
             IntPtr leftoverPng = Interlocked.Exchange(ref _streamClipPngHandle, IntPtr.Zero);
             if (leftoverPng != IntPtr.Zero) WindowsClipboard.FreeHGlobal(leftoverPng);
         }
@@ -2096,6 +2130,7 @@ public static unsafe class FastPngWriter
                         pngByteCount = (int)Math.Min(int.MaxValue, _streamTotalBytes);
                         double workerWaitMs = System.Diagnostics.Stopwatch.GetElapsedTime(tsStart, System.Diagnostics.Stopwatch.GetTimestamp()).TotalMilliseconds;
                         double remainingWriteMs = Math.Max(0.0, workerWaitMs - streamedClipMs);
+                        _streamFileConsumed = true;
                         LastDirectWriteProfile = new DirectWriteStageProfile(remainingWriteMs, _streamCloseMs, streamedClipMs, bc);
                         return true;
                     }
@@ -2353,6 +2388,13 @@ public static unsafe class FastPngWriter
             dibByteCount = 0;
             if (!IsCompleted || _liveDibHandle == IntPtr.Zero) return false;
 
+            SignalAndWaitStreamThread(1);
+            if (_streamFileCompleted && !_streamFileConsumed && !string.IsNullOrEmpty(_streamFilePath))
+            {
+                try { if (File.Exists(_streamFilePath)) File.Delete(_streamFilePath); } catch { }
+                _streamFileCompleted = false;
+            }
+
             long totalFileSize = ComputeTotalPngFileSize(_results, _bandCount);
             if (totalFileSize <= 0 || totalFileSize > int.MaxValue) return false;
 
@@ -2397,6 +2439,11 @@ public static unsafe class FastPngWriter
             Interlocked.Exchange(ref _cancelled, 1);
             WaitForColdDibPreFault();
             SignalAndWaitStreamThread(1);
+            if (_streamFileCompleted && !_streamFileConsumed && !string.IsNullOrEmpty(_streamFilePath))
+            {
+                try { if (File.Exists(_streamFilePath)) File.Delete(_streamFilePath); } catch { }
+                _streamFileCompleted = false;
+            }
             IntPtr leftoverPng = Interlocked.Exchange(ref _streamClipPngHandle, IntPtr.Zero);
             if (leftoverPng != IntPtr.Zero) WindowsClipboard.FreeHGlobal(leftoverPng);
             ClearCursorOverlay();
@@ -2660,9 +2707,9 @@ public static unsafe class FastPngWriter
             if (hDib != IntPtr.Zero) WindowsClipboard.FreeHGlobal(hDib);
 
             // Warm DirectRingSession R2R/metadata path inertly in memory (no disk touch) with >= 384 KB
-            // (512x256 -> bc=2). Run enough band calls (>= 32) across mixed gradient + flat rows so CoreCLR
-            // TieredCompilation retires CallCountingStubs on hot per-band/per-row PNG/DEFLATE kernels during
-            // background startup warmup rather than contending on shared counters across 16-32 cores on cold capture.
+            // (512x256 -> 4 bands x 2 passes = 8 band calls across mixed gradient + flat rows) so R2R metadata,
+            // DirectRingSession/FastDeflateEncoder static constructors, and SIMD helper stubs warm up during
+            // background startup rather than on the first cold capture.
             const int rw = 512, rh = 256;
             using SkiaSharp.SKBitmap ringBmp = new(new SkiaSharp.SKImageInfo(rw, rh, SkiaSharp.SKColorType.Bgra8888, SkiaSharp.SKAlphaType.Premul));
             byte* rPtr = (byte*)ringBmp.GetPixels();
@@ -4104,13 +4151,17 @@ public static unsafe class FastPngWriter
                 }
                 if (_activeChunk == null || _activeChunkOffset + SubSliceBytes > _activeChunkCap)
                 {
-                    byte* chunk = pool.Rent(VirtualChunkBytes, out int cap);
                     if (_count == _ptrs.Length)
                     {
                         int nextLen = _ptrs.Length << 1;
-                        Array.Resize(ref _ptrs, nextLen);
-                        Array.Resize(ref _caps, nextLen);
+                        IntPtr[] nextPtrs = new IntPtr[nextLen];
+                        int[] nextCaps = new int[nextLen];
+                        Array.Copy(_ptrs, nextPtrs, _count);
+                        Array.Copy(_caps, nextCaps, _count);
+                        _ptrs = nextPtrs;
+                        _caps = nextCaps;
                     }
+                    byte* chunk = pool.Rent(VirtualChunkBytes, out int cap);
                     _ptrs[_count] = (IntPtr)chunk;
                     _caps[_count] = cap;
                     _count++;
@@ -4184,22 +4235,32 @@ public static unsafe class FastPngWriter
         public void PreFaultSlabIfCold(ref int stopSignal)
         {
             if (Volatile.Read(ref _slabPreFaulted) != 0 || _slabBase == null) return;
+            // If this WorkerBandContext was already used outside DirectRingSession, its slab pages are already hot
+            // and Hash2 holds active generation tags; mark pre-faulted without zeroing Hash2 bytes.
+            if (_deflateScratch != null && _deflateScratch.Gen != 0)
+            {
+                Volatile.Write(ref _slabPreFaulted, 1);
+                return;
+            }
             byte* p = _slabBase;
             // Touch only the hot active slices (Hash2 64K + Seqs 32K + Rows 32K + Filtered 240K = ~368 KB).
-            static void TouchRange(byte* basePtr, int start, int len, ref int stop)
+            static bool TouchRange(byte* basePtr, int start, int len, ref int stop)
             {
                 int end = start + len;
                 for (int off = start; off < end; off += 4096)
                 {
-                    if ((off & 0x7FFF) == 0 && Volatile.Read(ref stop) > 0) return;
+                    if ((off & 0x7FFF) == 0 && Volatile.Read(ref stop) > 0) return false;
                     basePtr[off] = 0;
                 }
+                return true;
             }
-            TouchRange(p, SlabHash2Offset, SlabHash2Size, ref stopSignal);
-            TouchRange(p, SlabSeqsOffset, 32768, ref stopSignal);
-            TouchRange(p, SlabRowsOffset, 32768, ref stopSignal);
-            TouchRange(p, SlabFilteredOffset, 245760, ref stopSignal);
-            Volatile.Write(ref _slabPreFaulted, 1);
+            if (TouchRange(p, SlabHash2Offset, SlabHash2Size, ref stopSignal) &&
+                TouchRange(p, SlabSeqsOffset, 32768, ref stopSignal) &&
+                TouchRange(p, SlabRowsOffset, 32768, ref stopSignal) &&
+                TouchRange(p, SlabFilteredOffset, 245760, ref stopSignal))
+            {
+                Volatile.Write(ref _slabPreFaulted, 1);
+            }
         }
 
         public WorkerBandContext(NativeBufferPool pool)
