@@ -280,7 +280,7 @@ public partial class RegionCaptureWindow : Window
         Opened += OnOpened;
     }
 
-    internal void CompleteDeferredParkCleanup(bool uiThreadAvailable = true)
+    internal void CompleteDeferredParkCleanup(bool uiThreadAvailable = true, bool waitForTeardown = false)
     {
         Interlocked.Increment(ref _deferredParkTicket);
         if (uiThreadAvailable && Interlocked.Exchange(ref _deferredParkNeedsWorkspaceReset, 0) != 0)
@@ -304,7 +304,7 @@ public partial class RegionCaptureWindow : Window
         DxgiGpuDesktopSnapshot? gpuSnapshot = Interlocked.Exchange(ref _deferredParkGpuSnapshot, null);
         if (gpuSource != null)
         {
-            if (uiThreadAvailable)
+            if (uiThreadAvailable && !waitForTeardown)
             {
                 gpuSource.DisposeAsyncAndReleaseSnapshot(gpuSnapshot);
             }
@@ -734,7 +734,7 @@ public partial class RegionCaptureWindow : Window
     internal void ForceCloseForShutdown()
     {
         if (_disposed) return;
-        CompleteDeferredParkCleanup();
+        CompleteDeferredParkCleanup(waitForTeardown: true);
         _closing = true;
         RegionCaptureIntegration.NotifyWindowClosing(this, triggeredByEscape: false);
         _pendingResult?.Image.Dispose();
@@ -768,7 +768,7 @@ public partial class RegionCaptureWindow : Window
     private void CleanupOwnedResourcesOnClose()
     {
         if (_disposed) return;
-        CompleteDeferredParkCleanup();
+        CompleteDeferredParkCleanup(waitForTeardown: true);
         Exception? closeException = _startupException;
         _disposed = true;
         _closing = true;

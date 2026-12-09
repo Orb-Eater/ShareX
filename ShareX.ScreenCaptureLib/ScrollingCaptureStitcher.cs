@@ -1354,6 +1354,12 @@ namespace ShareX.ScreenCaptureLib
             // scroll-fade masks attenuated text pixels near the viewport edges while leaving a clean unfaded interior core.
             if (hasAnyTexture && fadeShortlistCount > 0 && !(dy0.OverallMatch >= 0.995 && dy0.TexturedMatch >= 0.990))
             {
+                bool IsFullFadeValid(CandidateMetrics m) =>
+                    m.OverallMatch >= 0.92
+                    && m.TexturedMatch >= 0.86
+                    && m.GoodRowRatio >= 0.88
+                    && IsValidShift(m, dy0, minOverlap, hasAnyTexture);
+
                 CandidateMetrics bestFade = default;
                 int bestFadeEdge = 0;
                 bool hasFadeValid = false;
@@ -1364,26 +1370,25 @@ namespace ShareX.ScreenCaptureLib
 
                     bool fadeMatched = TryEvaluateFadeEdgeShift(prev, curr, xLeft, xRight, yTop, yBottom, rawCand.Dy,
                         MaxFadeEdgeHeight, out CandidateMetrics fadeMetrics, out int usedFadeEdge);
+                    bool fullValid = fadeMatched && IsFullFadeValid(fadeMetrics);
 
-                    if (!fadeMatched && rawCand.OverlapHeight >= MinTallFadeVerifyOverlap)
+                    if (!fullValid && rawCand.OverlapHeight >= MinTallFadeVerifyOverlap)
                     {
-                        fadeMatched = TryEvaluateFadeEdgeShift(prev, curr, xLeft, xRight, yTop, yBottom, rawCand.Dy,
-                            MaxTallFadeEdgeHeight, out fadeMetrics, out usedFadeEdge);
+                        if (TryEvaluateFadeEdgeShift(prev, curr, xLeft, xRight, yTop, yBottom, rawCand.Dy,
+                            MaxTallFadeEdgeHeight, out CandidateMetrics tallFadeMetrics, out int tallFadeEdge)
+                            && IsFullFadeValid(tallFadeMetrics))
+                        {
+                            fadeMetrics = tallFadeMetrics;
+                            usedFadeEdge = tallFadeEdge;
+                            fullValid = true;
+                        }
                     }
 
-                    if (fadeMatched)
+                    if (fullValid && (!hasFadeValid || IsBetterValidCandidate(fadeMetrics, bestFade, fallbackDy)))
                     {
-                        bool fullValid = fadeMetrics.OverallMatch >= 0.92
-                            && fadeMetrics.TexturedMatch >= 0.86
-                            && fadeMetrics.GoodRowRatio >= 0.88
-                            && IsValidShift(fadeMetrics, dy0, minOverlap, hasAnyTexture);
-
-                        if (fullValid && (!hasFadeValid || IsBetterValidCandidate(fadeMetrics, bestFade, fallbackDy)))
-                        {
-                            bestFade = fadeMetrics;
-                            bestFadeEdge = usedFadeEdge;
-                            hasFadeValid = true;
-                        }
+                        bestFade = fadeMetrics;
+                        bestFadeEdge = usedFadeEdge;
+                        hasFadeValid = true;
                     }
                 }
 
@@ -1396,58 +1401,123 @@ namespace ShareX.ScreenCaptureLib
                 // If neither normal matching nor linear fade verification succeeded, check whether a localized non-scrolling
                 // or state-changing band (e.g. a sticky header/card, focus-ring/dimming transition, or tall non-linear edge
                 // overlay) left a dominant, near-exact contiguous interior core that genuinely shifted by dy.
-                CandidateMetrics bestCore = default;
-                int bestCoreStart = 0;
-                int bestCoreEnd = 0;
-                double bestCoreScore = double.NegativeInfinity;
-                bool hasCoreValid = false;
-                bool coreAmbiguous = false;
+                // Collect all passing candidates first, collapse +/- 4 px neighbors to their highest-scoring peak, and then
+                // check every remaining distinct shift for near-ties so evaluation order can never clear ambiguity.
+                var corePeaks = new List<(CandidateMetrics Metrics, int StartOffset, int EndOffset, double Score)>(fadeShortlistCount);
 
                 for (int i = 0; i < fadeShortlistCount; i++)
                 {
                     CandidateMetrics rawCand = fadeShortlist[i];
-                    if (TryEvaluateCleanCoreShift(prev, curr, xLeft, xRight, yTop, yBottom, rawCand,
+                    if (!TryEvaluateCleanCoreShift(prev, curr, xLeft, xRight, yTop, yBottom, rawCand,
                         out CandidateMetrics coreMetrics, out int coreStartOffset, out int coreEndOffset))
                     {
-                        double score = ComputeCandidateScore(coreMetrics);
-                        if (!hasCoreValid)
+                        continue;
+                    }
+
+                    double score = ComputeCandidateScore(coreMetrics);
+                    int mergedIdx = -1;
+                    for (int p = 0; p < corePeaks.Count; p++)
+                    {
+                        if (Math.Abs(corePeaks[p].Metrics.Dy - coreMetrics.Dy) <= 4)
                         {
-                            bestCore = coreMetrics;
-                            bestCoreStart = coreStartOffset;
-                            bestCoreEnd = coreEndOffset;
-                            bestCoreScore = score;
-                            hasCoreValid = true;
+                            mergedIdx = p;
+                            break;
                         }
-                        else
+                    }
+
+                    if (mergedIdx >= 0)
+                    {
+                        var existing = corePeaks[mergedIdx];
+                        bool betterPeak = score > existing.Score + 1e-9
+                            || (Math.Abs(score - existing.Score) <= 1e-9 && coreMetrics.OverlapHeight > existing.Metrics.OverlapHeight);
+                        if (betterPeak)
                         {
-                            bool distinctShift = Math.Abs(coreMetrics.Dy - bestCore.Dy) > 4;
-                            bool nearTie = Math.Abs(score - bestCoreScore) <= 0.008;
-                            if (IsBetterValidCandidate(coreMetrics, bestCore, fallbackDy))
-                            {
-                                bool resolvedByFallback = fallbackDy > 0
-                                    && Math.Abs(coreMetrics.Dy - fallbackDy) < Math.Abs(bestCore.Dy - fallbackDy);
-                                coreAmbiguous = distinctShift && nearTie && !resolvedByFallback;
-                                bestCore = coreMetrics;
-                                bestCoreStart = coreStartOffset;
-                                bestCoreEnd = coreEndOffset;
-                                bestCoreScore = score;
-                            }
-                            else if (distinctShift && nearTie)
-                            {
-                                bool resolvedByFallback = fallbackDy > 0
-                                    && Math.Abs(bestCore.Dy - fallbackDy) < Math.Abs(coreMetrics.Dy - fallbackDy);
-                                if (!resolvedByFallback)
-                                {
-                                    coreAmbiguous = true;
-                                }
-                            }
+                            corePeaks[mergedIdx] = (coreMetrics, coreStartOffset, coreEndOffset, score);
                         }
+                    }
+                    else
+                    {
+                        corePeaks.Add((coreMetrics, coreStartOffset, coreEndOffset, score));
                     }
                 }
 
-                if (hasCoreValid && !coreAmbiguous)
+                if (corePeaks.Count > 0)
                 {
-                    return new ShiftMatch(StitchOutcome.Matched, bestCore, dy0, "MatchedCleanCore", bestCoreStart, bestCoreEnd);
+                    int maxFallbackTolerance = fallbackDy > 0 ? Math.Max(16, fallbackDy / 3) : 0;
+
+                    int bestIdx = 0;
+                    for (int p = 1; p < corePeaks.Count; p++)
+                    {
+                        var cur = corePeaks[p];
+                        var best = corePeaks[bestIdx];
+                        bool better;
+                        if (Math.Abs(cur.Score - best.Score) <= 0.008)
+                        {
+                            if (fallbackDy > 0)
+                            {
+                                int curDist = Math.Abs(cur.Metrics.Dy - fallbackDy);
+                                int bestDist = Math.Abs(best.Metrics.Dy - fallbackDy);
+                                bool curClose = curDist <= maxFallbackTolerance;
+                                bool bestClose = bestDist <= maxFallbackTolerance;
+                                if (curClose && (!bestClose || curDist + 4 < bestDist))
+                                {
+                                    better = true;
+                                }
+                                else if (bestClose && (!curClose || bestDist + 4 < curDist))
+                                {
+                                    better = false;
+                                }
+                                else
+                                {
+                                    better = cur.Score > best.Score;
+                                }
+                            }
+                            else
+                            {
+                                better = cur.Score > best.Score;
+                            }
+                        }
+                        else
+                        {
+                            better = cur.Score > best.Score;
+                        }
+
+                        if (better)
+                        {
+                            bestIdx = p;
+                        }
+                    }
+
+                    var winner = corePeaks[bestIdx];
+                    bool coreAmbiguous = false;
+                    for (int p = 0; p < corePeaks.Count; p++)
+                    {
+                        if (p == bestIdx) continue;
+                        var other = corePeaks[p];
+                        if (Math.Abs(other.Metrics.Dy - winner.Metrics.Dy) <= 4) continue;
+                        if (Math.Abs(other.Score - winner.Score) <= 0.008)
+                        {
+                            bool resolvedByFallback = false;
+                            if (fallbackDy > 0)
+                            {
+                                int winDist = Math.Abs(winner.Metrics.Dy - fallbackDy);
+                                int otherDist = Math.Abs(other.Metrics.Dy - fallbackDy);
+                                resolvedByFallback = winDist <= maxFallbackTolerance && winDist + 4 < otherDist;
+                            }
+
+                            if (!resolvedByFallback)
+                            {
+                                coreAmbiguous = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (!coreAmbiguous)
+                    {
+                        return new ShiftMatch(StitchOutcome.Matched, winner.Metrics, dy0, "MatchedCleanCore",
+                            winner.StartOffset, winner.EndOffset);
+                    }
                 }
             }
 
@@ -1841,6 +1911,21 @@ namespace ShareX.ScreenCaptureLib
         private static void InsertFadeShortlist(
             CandidateMetrics[] items, double[] scores, ref int count, CandidateMetrics candidate, double score)
         {
+            // Deduplicate +/- 2 px neighbors from Stage-2 refinement so 1-2 valleys cannot fill all 8 slots
+            // and crowd out either the true shift or a competing periodic shift.
+            for (int i = 0; i < count; i++)
+            {
+                if (Math.Abs(items[i].Dy - candidate.Dy) <= 2)
+                {
+                    if (score > scores[i])
+                    {
+                        items[i] = candidate;
+                        scores[i] = score;
+                    }
+                    return;
+                }
+            }
+
             if (count < items.Length)
             {
                 items[count] = candidate;
