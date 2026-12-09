@@ -119,7 +119,10 @@ namespace ShareX.HelpersLib
 
         internal static WindowsClipboard.Intent RegisterFastIntent() => WindowsClipboard.RegisterFast();
 
-        internal static bool CommitPreparedImage(WindowsClipboard.Intent intent, PreparedClipboardImage image)
+        internal static bool CommitPreparedImage(WindowsClipboard.Intent intent, PreparedClipboardImage image) =>
+            CommitPreparedImageCore(intent, image, deferPrewarm: false);
+
+        internal static bool CommitPreparedImageCore(WindowsClipboard.Intent intent, PreparedClipboardImage image, bool deferPrewarm)
         {
             if (image == null || !OperatingSystem.IsWindows()) return false;
             if (CopyImageOverrideForTests != null)
@@ -131,7 +134,7 @@ namespace ShareX.HelpersLib
                 bool copied;
                 if (Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
                 {
-                    copied = CommitOnUiThread(intent, image);
+                    copied = CommitOnUiThread(intent, image, deferPrewarm);
                 }
                 else
                 {
@@ -141,19 +144,19 @@ namespace ShareX.HelpersLib
                     IntPtr cachedWindow = DesktopServices.TryGetCachedServiceWindowHandle();
                     if (cachedWindow != IntPtr.Zero)
                     {
-                        copied = WindowsClipboard.CommitWithHandleCheck(cachedWindow, intent, image, out bool invalidWindow);
+                        copied = WindowsClipboard.CommitWithHandleCheck(cachedWindow, intent, image, out bool invalidWindow, deferPrewarm);
                         if (!copied && invalidWindow)
                         {
                             DesktopServices.InvalidateCachedServiceWindowHandle(cachedWindow);
                             if (!DesktopServices.IsExiting)
                             {
-                                copied = Avalonia.Threading.Dispatcher.UIThread.Invoke(() => CommitOnUiThread(intent, image), Avalonia.Threading.DispatcherPriority.Send);
+                                copied = Avalonia.Threading.Dispatcher.UIThread.Invoke(() => CommitOnUiThread(intent, image, deferPrewarm), Avalonia.Threading.DispatcherPriority.Send);
                             }
                         }
                     }
                     else
                     {
-                        copied = Avalonia.Threading.Dispatcher.UIThread.Invoke(() => CommitOnUiThread(intent, image), Avalonia.Threading.DispatcherPriority.Send);
+                        copied = Avalonia.Threading.Dispatcher.UIThread.Invoke(() => CommitOnUiThread(intent, image, deferPrewarm), Avalonia.Threading.DispatcherPriority.Send);
                     }
                 }
                 LogImageCopy(image, copied);
@@ -166,11 +169,11 @@ namespace ShareX.HelpersLib
             }
         }
 
-        private static bool CommitOnUiThread(WindowsClipboard.Intent intent, PreparedClipboardImage image)
+        private static bool CommitOnUiThread(WindowsClipboard.Intent intent, PreparedClipboardImage image, bool deferPrewarm = false)
         {
             var serviceWindow = DesktopServices.GetServiceWindow();
             IntPtr window = serviceWindow.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
-            return window != IntPtr.Zero && WindowsClipboard.Commit(window, intent, image);
+            return window != IntPtr.Zero && WindowsClipboard.Commit(window, intent, image, deferPrewarm);
         }
 
         public static async Task<ArraySegment<byte>> CopyImageAsync(Image img, string fileName = null)
@@ -247,17 +250,28 @@ namespace ShareX.HelpersLib
             internal int PngByteLength;
             internal IntPtr DibHandle;
             internal int DibByteLength;
-            internal int CacheEpoch = WindowsClipboard.CurrentCacheEpoch;
+            internal int CacheEpoch;
             internal IntPtr HtmlHandle;
+            internal int HtmlByteLength;
             internal ArraySegment<byte> Png;
             internal bool ReusableForDefaultSave;
             // For the log line, set before Commit hands the handles to Windows: "5120x1440", "DIB 21600 KB + PNG 2391 KB + HTML".
             internal string Size;
             internal string Formats;
 
+            internal PreparedClipboardImage()
+            {
+                CacheEpoch = WindowsClipboard.CurrentCacheEpoch;
+            }
+
+            internal PreparedClipboardImage(int cacheEpoch)
+            {
+                CacheEpoch = cacheEpoch;
+            }
+
             public void Dispose()
             {
-                if (HtmlHandle != IntPtr.Zero) { WindowsClipboard.FreeHGlobal(HtmlHandle); HtmlHandle = IntPtr.Zero; }
+                if (HtmlHandle != IntPtr.Zero) { WindowsClipboard.FreeHGlobal(HtmlHandle); HtmlHandle = IntPtr.Zero; HtmlByteLength = 0; }
                 if (PngHandle != IntPtr.Zero) { WindowsClipboard.FreeHGlobal(PngHandle); PngHandle = IntPtr.Zero; PngByteLength = 0; }
                 if (DibHandle != IntPtr.Zero)
                 {
@@ -307,14 +321,13 @@ namespace ShareX.HelpersLib
             }
         }
 
-        internal static PreparedClipboardImage CreateFromDirectDibAndPngHGlobals(
-            int width, int height, string fileName, IntPtr dibHandle, int dibBytes, IntPtr pngHandle, int pngBytes)
+        internal static PreparedClipboardImage CreateFromDirectDibAndPngHGlobalsWithEpoch(
+            int width, int height, string fileName, IntPtr dibHandle, int dibBytes, IntPtr pngHandle, int pngBytes, int cacheEpoch)
         {
-            PreparedClipboardImage image = new()
+            PreparedClipboardImage image = new(cacheEpoch)
             {
                 DibHandle = dibHandle,
                 DibByteLength = dibBytes,
-                CacheEpoch = WindowsClipboard.ResolveCapturedEpochForHandle(dibHandle),
                 PngHandle = pngHandle,
                 PngByteLength = pngBytes,
                 ReusableForDefaultSave = true,
@@ -323,7 +336,12 @@ namespace ShareX.HelpersLib
             try
             {
                 string html = CreateImageHtml(fileName);
-                if (html != null) image.HtmlHandle = WindowsClipboard.AllocHGlobal(Encoding.UTF8.GetBytes(html + "\0"));
+                if (html != null)
+                {
+                    byte[] htmlUtf8 = Encoding.UTF8.GetBytes(html + "\0");
+                    image.HtmlHandle = WindowsClipboard.AllocHGlobal(htmlUtf8);
+                    image.HtmlByteLength = htmlUtf8.Length;
+                }
                 image.Formats = $"DIB {(dibBytes + 1023) / 1024} KB + PNG {(pngBytes + 1023) / 1024} KB" +
                     (image.HtmlHandle != IntPtr.Zero ? " + HTML" : "");
                 return image;
@@ -334,6 +352,11 @@ namespace ShareX.HelpersLib
                 throw;
             }
         }
+
+        internal static PreparedClipboardImage CreateFromDirectDibAndPngHGlobals(
+            int width, int height, string fileName, IntPtr dibHandle, int dibBytes, IntPtr pngHandle, int pngBytes) =>
+            CreateFromDirectDibAndPngHGlobalsWithEpoch(width, height, fileName, dibHandle, dibBytes, pngHandle, pngBytes,
+                WindowsClipboard.ResolveCapturedEpochForHandle(dibHandle));
 
         public static void PrewarmDibForSize(int width, int height)
         {

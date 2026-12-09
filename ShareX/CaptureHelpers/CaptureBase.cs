@@ -50,7 +50,54 @@ namespace ShareX
         {
             if (taskSettings == null) taskSettings = TaskSettings.GetDefaultTaskSettings();
 
+            Type selfType = GetType();
+            bool isSyncCaptureType =
+                selfType == typeof(CaptureFullscreen) ||
+                selfType == typeof(CaptureActiveMonitor) ||
+                selfType == typeof(CaptureActiveWindow) ||
+                selfType == typeof(CaptureCustomRegion) ||
+                selfType == typeof(CaptureCustomWindow);
+            if (isSyncCaptureType &&
+                taskSettings.CaptureSettings.ScreenshotDelay <= 0 &&
+                (!taskSettings.GeneralSettings.ToastWindowAutoHide || !NotificationToastState.HasActiveOrPending) &&
+                !taskSettings.CaptureSettings.CaptureAutoHideDesktopIcons &&
+                !(autoHideForm && AllowAutoHideForm))
+            {
+                CaptureFastSync(taskSettings);
+                return;
+            }
+
             _ = CaptureAsync(taskSettings, autoHideForm);
+        }
+
+        private void CaptureFastSync(TaskSettings taskSettings)
+        {
+            IdleMemoryCoordinator.NotifyCaptureActivity();
+            TaskMetadata metadata = null;
+            try
+            {
+                AllowAnnotation = true;
+                long execStart = System.Diagnostics.Stopwatch.GetTimestamp();
+                metadata = Execute(taskSettings);
+                long execEnd = System.Diagnostics.Stopwatch.GetTimestamp();
+                if (metadata != null)
+                {
+                    metadata.ExecuteStartTimestamp = execStart;
+                    metadata.ExecuteEndTimestamp = execEnd;
+                }
+            }
+            catch (Exception ex)
+            {
+                DebugHelper.WriteException(ex);
+            }
+            finally
+            {
+                bool startedTask = AfterCapture(metadata, taskSettings);
+                if (!startedTask)
+                {
+                    IdleMemoryCoordinator.Schedule();
+                }
+            }
         }
 
         protected abstract TaskMetadata Execute(TaskSettings taskSettings);

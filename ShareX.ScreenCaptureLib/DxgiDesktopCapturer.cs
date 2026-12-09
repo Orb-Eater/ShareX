@@ -639,9 +639,22 @@ public static unsafe partial class DxgiDesktopCapturer
         }
     }
 
+    private static long _rtTopo, _rtAcq, _rtBegin, _rtSlot0, _rtSlot12, _rtCursor, _rtMap0, _rtMapTotal, _rtReclaim, _rtUnmapCopy, _rtDrain, _rtFrozen;
+    private static int _rtGroups, _rtBands, _rtSlotH, _rtSlot0Created;
+
+    internal static string GetLastRingTiming()
+    {
+        double f = 1000.0 / Stopwatch.Frequency;
+        return $"g={_rtGroups} b={_rtBands} sh={_rtSlotH} newS0={_rtSlot0Created} | " +
+               $"topo={_rtTopo * f:F2} acq={_rtAcq * f:F2} beg={_rtBegin * f:F2} s0={_rtSlot0 * f:F2} " +
+               $"s12={_rtSlot12 * f:F2} cur={_rtCursor * f:F2} map0={_rtMap0 * f:F2} mapAll={_rtMapTotal * f:F2} " +
+               $"recl={_rtReclaim * f:F2} ucopy={_rtUnmapCopy * f:F2} drain={_rtDrain * f:F2} frz={_rtFrozen * f:F2}";
+    }
+
     private static bool TryCaptureToDirectRingPngCore(Rectangle rect, out bool cancelRequest, IDirectRingPngSink sink,
         Func<Rectangle, Func<Rectangle, uint[], bool>, bool>? prepareCursor)
     {
+        long tEntry = Stopwatch.GetTimestamp();
         cancelRequest = false;
         if (!OperatingSystem.IsWindows() || sink == null ||
             rect.Width <= 0 || rect.Height <= 0 || rect.Width > 16384 ||
@@ -697,6 +710,8 @@ public static unsafe partial class DxgiDesktopCapturer
             }
 
             layoutOnFailure = intersecting;
+            long tPreAcq = Stopwatch.GetTimestamp();
+            _rtTopo = tPreAcq - tEntry;
             if (!AcquireOutputsLocked(intersecting, ref anyTileCopied))
             {
                 if (anyTileCopied && !FrozenLayoutMatchesLocked(rect, intersecting, generation, allowStaleFactoryGdiFallback: true))
@@ -726,11 +741,17 @@ public static unsafe partial class DxgiDesktopCapturer
                 return false;
             }
 
-            if (!sink.TryBegin(rect.Width, rect.Height, out int bandCount, out int groupSizeBands, out int slotHeight) ||
-                bandCount <= 1 || groupSizeBands <= 0 || slotHeight <= 0 || slotHeight > 16384)
+            long tPreBegin = Stopwatch.GetTimestamp();
+            _rtAcq = tPreBegin - tPreAcq;
+            Rectangle[] sortedLocalMonitors = BuildSortedLocalMonitors(rect, intersecting);
+            if (sortedLocalMonitors.Length == 0 ||
+                !sink.TryBeginWithLayout(rect.Width, rect.Height, sortedLocalMonitors, out int[] bandRowStarts, out int[] groupBandStarts, out int slotHeight) ||
+                bandRowStarts == null || groupBandStarts == null ||
+                bandRowStarts.Length <= 2 || groupBandStarts.Length <= 1 || slotHeight <= 0 || slotHeight > 16384)
             {
                 return false;
             }
+            _rtBegin = Stopwatch.GetTimestamp() - tPreBegin;
 
             bool ReadPatchLocked(Rectangle patchWorld, uint[] destBgra)
             {
@@ -809,13 +830,14 @@ public static unsafe partial class DxgiDesktopCapturer
                 return true;
             }
 
-            if (!ReadbackOutputsToDirectRingLocked(rect, sharedAdapter, intersecting, sink, bandCount, groupSizeBands, slotHeight,
+            if (!ReadbackOutputsToDirectRingLocked(rect, sharedAdapter, intersecting, sortedLocalMonitors, sink, bandRowStarts, groupBandStarts, slotHeight,
                     prepareCursor != null ? () => prepareCursor(rect, ReadPatchLocked) : null))
             {
                 sink.Cancel();
                 return false;
             }
 
+            long tPreFrozen = Stopwatch.GetTimestamp();
             if (!FrozenLayoutMatchesLocked(rect, intersecting, generation))
             {
                 sink.Cancel();
@@ -823,6 +845,7 @@ public static unsafe partial class DxgiDesktopCapturer
                 DisposeAllLocked();
                 return false;
             }
+            _rtFrozen = Stopwatch.GetTimestamp() - tPreFrozen;
 
             sink.MarkCompleted();
             return true;
@@ -3048,16 +3071,46 @@ public static unsafe partial class DxgiDesktopCapturer
         return Math.Max(1, effProcs);
     }
 
+    private static Rectangle[] BuildSortedLocalMonitors(Rectangle captureRect, List<OutputSlot> intersecting)
+    {
+        Rectangle[] sorted = new Rectangle[intersecting.Count];
+        int count = 0;
+        for (int i = 0; i < intersecting.Count; i++)
+        {
+            Rectangle inter = Rectangle.Intersect(captureRect, intersecting[i].Bounds);
+            if (inter.Width <= 0 || inter.Height <= 0) continue;
+            sorted[count++] = new Rectangle(inter.X - captureRect.X, inter.Y - captureRect.Y, inter.Width, inter.Height);
+        }
+        if (count < sorted.Length)
+        {
+            Array.Resize(ref sorted, count);
+        }
+        for (int i = 1; i < count; i++)
+        {
+            Rectangle key = sorted[i];
+            int j = i - 1;
+            while (j >= 0 && sorted[j].X > key.X)
+            {
+                sorted[j + 1] = sorted[j];
+                j--;
+            }
+            sorted[j + 1] = key;
+        }
+        return sorted;
+    }
+
     private static bool ReadbackOutputsToDirectRingLocked(Rectangle captureRect, AdapterSession adapter, List<OutputSlot> intersecting,
-        IDirectRingPngSink sink, int bandCount, int groupSizeBands, int slotHeight, Func<bool>? prepareCursorAfterPrime)
+        Rectangle[] sortedLocalMonitors, IDirectRingPngSink sink, int[] bandRowStarts, int[] groupBandStarts, int slotHeight,
+        Func<bool>? prepareCursorAfterPrime)
     {
         int width = captureRect.Width;
         int height = captureRect.Height;
+        int bandCount = bandRowStarts.Length - 1;
+        int numGroups = groupBandStarts.Length - 1;
         ID3D11DeviceContext ctx = adapter.Context!;
 
         int outCount = 0;
         RingOutputCopy[] copies = new RingOutputCopy[intersecting.Count];
-        Rectangle[] sortedLocalMonitors = new Rectangle[intersecting.Count];
         for (int i = 0; i < intersecting.Count; i++)
         {
             OutputSlot slot = intersecting[i];
@@ -3073,29 +3126,10 @@ public static unsafe partial class DxgiDesktopCapturer
             int srcY = inter.Y - slot.Bounds.Y;
             ValidateBox(new Box(srcX, srcY, 0, srcX + inter.Width, srcY + inter.Height, 1), slot.LastFrameTexture.Description);
             copies[outCount] = new RingOutputCopy(slot.LastFrameTexture, srcX, srcY, localX, localY, inter.Width, inter.Height);
-            sortedLocalMonitors[outCount] = new Rectangle(localX, localY, inter.Width, inter.Height);
             outCount++;
         }
         if (outCount == 0) return false;
-        if (outCount < sortedLocalMonitors.Length)
-        {
-            Array.Resize(ref sortedLocalMonitors, outCount);
-        }
 
-        // Inline insertion sort ascending by X so DirectRingSession walks disjoint monitor spans left-to-right.
-        for (int i = 1; i < outCount; i++)
-        {
-            Rectangle key = sortedLocalMonitors[i];
-            int j = i - 1;
-            while (j >= 0 && sortedLocalMonitors[j].X > key.X)
-            {
-                sortedLocalMonitors[j + 1] = sortedLocalMonitors[j];
-                j--;
-            }
-            sortedLocalMonitors[j + 1] = key;
-        }
-
-        int numGroups = (bandCount + groupSizeBands - 1) / groupSizeBands;
         int[] groupB0 = new int[numGroups];
         int[] groupB1 = new int[numGroups];
         int[] groupCopyFirst = new int[numGroups];
@@ -3103,10 +3137,11 @@ public static unsafe partial class DxgiDesktopCapturer
         int[] groupNextBand = new int[numGroups];
         for (int g = 0; g < numGroups; g++)
         {
-            int b0 = g * groupSizeBands;
-            int b1 = Math.Min(bandCount, b0 + groupSizeBands);
-            int firstY = (int)((long)height * b0 / bandCount);
-            int endY = (int)((long)height * b1 / bandCount);
+            int b0 = groupBandStarts[g];
+            int b1 = groupBandStarts[g + 1];
+            if (b0 < 0 || b1 <= b0 || b1 > bandCount) return false;
+            int firstY = bandRowStarts[b0];
+            int endY = bandRowStarts[b1];
             int copyFirstY = firstY == 0 ? 0 : firstY - 1;
             int copyRowCount = endY - copyFirstY;
             if (copyRowCount <= 0 || copyRowCount > slotHeight)
@@ -3141,13 +3176,14 @@ public static unsafe partial class DxgiDesktopCapturer
         }
 
         int effProcs = GetEffectiveProcessorCount();
-        int helperCount = Math.Min(bandCount, effProcs) - 1;
+        int helperCount = Math.Max(1, Math.Min(bandCount, effProcs) - 1);
         IntPtr[] slotPtr = new IntPtr[3];
         int[] slotPitch = new int[3];
         int[] slotCopyFirst = new int[3];
         int[] slotCopyCount = new int[3];
         int[] slotRemaining = new int[3];
         bool[] isMapped = new bool[3];
+        bool[] alreadyMapped = new bool[3];
 
         int activeGroupHead = 0;
         int mappedGroupCount = 0;
@@ -3280,23 +3316,33 @@ public static unsafe partial class DxgiDesktopCapturer
             }
             finally
             {
-                if (workerState != null)
-                {
-                    try { sink.ReturnWorkerState(workerState); } catch { }
-                }
                 if (Interlocked.Decrement(ref activeWorkers) == 0)
                 {
                     lock (gate) Monitor.PulseAll(gate);
                 }
+                if (workerState != null)
+                {
+                    try { sink.ReturnWorkerState(workerState); } catch { }
+                }
             }
         }
 
+        long map0Ticks = 0, mapTotalTicks = 0, reclaimTicks = 0, unmapCopyTicks = 0, slot0Ticks = 0, slot12Ticks = 0, curTicks = 0, drainTicks = 0;
+        _rtGroups = numGroups;
+        _rtBands = bandCount;
+        _rtSlotH = slotHeight;
+        _rtSlot0Created = adapter.HasDirectRingSlot(0, width, slotHeight) ? 0 : 1;
+
         try
         {
-            // Create slot 0 first and kick off PCIe DMA #0 immediately, then spawn helpers in parallel so cold thread
-            // wake + worker slab + DIB pre-fault run concurrently with ring[1]/[2] creation and cursor extraction.
+            // Create ring[0] first with zero CreateTexture2D lock contention (NVIDIA serializes device texture
+            // creation internally), kick off DMA #0 immediately, then spawn encoder helpers right away.
+            adapter.PrepareDirectRingSlotArray(width, slotHeight);
+
+            long tS0 = Stopwatch.GetTimestamp();
             ring[0] = adapter.EnsureDirectRingSlot(0, width, slotHeight);
             QueueCopyGroup(0, ring[0]!);
+            slot0Ticks = Stopwatch.GetTimestamp() - tS0;
 
             Action helperAction = HelperLoop;
             for (int w = 0; w < helperCount; w++)
@@ -3309,16 +3355,17 @@ public static unsafe partial class DxgiDesktopCapturer
                 }
             }
 
+            // Create ring[1] uncontended + kick off Group 1 DMA before Map(0); defer cold ring[2] creation
+            // to the caller thread immediately after Map(0) wakes all workers so it runs hidden behind Group 0 encode.
+            long tS1 = Stopwatch.GetTimestamp();
             if (numGroups > 1)
             {
                 ring[1] = adapter.EnsureDirectRingSlot(1, width, slotHeight);
                 QueueCopyGroup(1, ring[1]!);
             }
-            if (numGroups > 2)
-            {
-                ring[2] = adapter.EnsureDirectRingSlot(2, width, slotHeight);
-            }
+            slot12Ticks = Stopwatch.GetTimestamp() - tS1;
 
+            long tCur0 = Stopwatch.GetTimestamp();
             if (prepareCursorAfterPrime != null && !prepareCursorAfterPrime())
             {
                 abortedBeforeMap = true;
@@ -3329,39 +3376,65 @@ public static unsafe partial class DxgiDesktopCapturer
                 }
                 return false;
             }
+            curTicks = Stopwatch.GetTimestamp() - tCur0;
 
             for (int g = 0; g < numGroups; g++)
             {
                 if (Volatile.Read(ref failure) != null) break;
 
                 int s = g % 3;
-                ID3D11Texture2D slotTex = ring[s]!;
-                if (ctx.Map(slotTex, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None, out MappedSubresource mj).Failure)
+                if (alreadyMapped[s])
                 {
-                    throw new InvalidOperationException("Failed to map D3D11 direct ring staging texture.");
+                    alreadyMapped[s] = false;
                 }
-                isMapped[s] = true;
-
-                int pitch = checked((int)mj.RowPitch);
-                int copyRows = groupCopyCount[g];
-                Texture2DDescription sDesc = slotTex.Description;
-                if (mj.DataPointer == IntPtr.Zero || pitch <= 0 || checked((long)width * 4) > pitch ||
-                    copyRows > sDesc.Height || ((long)copyRows - 1) * pitch + (long)width * 4 > (long)sDesc.Height * pitch)
+                else
                 {
-                    throw new InvalidOperationException("Invalid D3D11 direct ring staging mapping.");
+                    ID3D11Texture2D slotTex = ring[s]!;
+                    long tM0 = Stopwatch.GetTimestamp();
+                    if (ctx.Map(slotTex, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None, out MappedSubresource mj).Failure)
+                    {
+                        throw new InvalidOperationException("Failed to map D3D11 direct ring staging texture.");
+                    }
+                    long dtM = Stopwatch.GetTimestamp() - tM0;
+                    if (g == 0) map0Ticks = dtM;
+                    mapTotalTicks += dtM;
+                    isMapped[s] = true;
+
+                    int pitch = checked((int)mj.RowPitch);
+                    int copyRows = groupCopyCount[g];
+                    Texture2DDescription sDesc = slotTex.Description;
+                    if (mj.DataPointer == IntPtr.Zero || pitch <= 0 || checked((long)width * 4) > pitch ||
+                        copyRows > sDesc.Height || ((long)copyRows - 1) * pitch + (long)width * 4 > (long)sDesc.Height * pitch)
+                    {
+                        throw new InvalidOperationException("Invalid D3D11 direct ring staging mapping.");
+                    }
+
+                    slotPtr[s] = mj.DataPointer;
+                    slotPitch[s] = pitch;
+                    slotCopyFirst[s] = groupCopyFirst[g];
+                    slotCopyCount[s] = copyRows;
+                    Volatile.Write(ref slotRemaining[s], groupB1[g] - groupB0[g]);
+                    if (g == 0)
+                    {
+                        // Join the 4 early linear DIB pre-fault workers (started at BeginCore) before publishing
+                        // Group 0 so encoders never race with zero-page writes and hit zero DIB page faults.
+                        sink.WaitForColdDibPreFault();
+                    }
+                    Volatile.Write(ref mappedGroupCount, g + 1);
+
+                    Interlocked.MemoryBarrier();
+                    if (Volatile.Read(ref waitingWorkers) > 0)
+                    {
+                        lock (gate) Monitor.PulseAll(gate);
+                    }
                 }
 
-                slotPtr[s] = mj.DataPointer;
-                slotPitch[s] = pitch;
-                slotCopyFirst[s] = groupCopyFirst[g];
-                slotCopyCount[s] = copyRows;
-                Volatile.Write(ref slotRemaining[s], groupB1[g] - groupB0[g]);
-                Volatile.Write(ref mappedGroupCount, g + 1);
-
-                Interlocked.MemoryBarrier();
-                if (Volatile.Read(ref waitingWorkers) > 0)
+                // Create ring[2] on caller thread right behind Group 0 encode now that all workers are running.
+                if (g == 0 && numGroups > 2)
                 {
-                    lock (gate) Monitor.PulseAll(gate);
+                    long tS2 = Stopwatch.GetTimestamp();
+                    ring[2] = adapter.EnsureDirectRingSlot(2, width, slotHeight);
+                    slot12Ticks += Stopwatch.GetTimestamp() - tS2;
                 }
 
                 if (g + 2 < numGroups)
@@ -3369,6 +3442,7 @@ public static unsafe partial class DxgiDesktopCapturer
                     int rs = (g + 2) % 3;
                     if (isMapped[rs])
                     {
+                        long tR0 = Stopwatch.GetTimestamp();
                         int oldG = g - 1;
                         int oldB1 = groupB1[oldG];
                         // Caller steals any unclaimed bands of the oldest mapped slot first so progress holds even with 0 helpers.
@@ -3382,6 +3456,45 @@ public static unsafe partial class DxgiDesktopCapturer
                             else
                             {
                                 break;
+                            }
+                        }
+
+                        // Opportunistic slot-3 map-ahead: while waiting on a straggler band in oldG (slot rs),
+                        // non-blockingly map g+1 (slot nextS) if its DMA already finished so idle workers keep encoding.
+                        int nextG = g + 1;
+                        int nextS = nextG % 3;
+                        if (Volatile.Read(ref slotRemaining[rs]) > 0 &&
+                            Volatile.Read(ref failure) == null &&
+                            nextG < numGroups &&
+                            !isMapped[nextS] &&
+                            ring[nextS] != null)
+                        {
+                            ID3D11Texture2D nextTex = ring[nextS]!;
+                            long tMNext0 = Stopwatch.GetTimestamp();
+                            if (ctx.Map(nextTex, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.DoNotWait, out MappedSubresource mNext).Success)
+                            {
+                                mapTotalTicks += Stopwatch.GetTimestamp() - tMNext0;
+                                isMapped[nextS] = true;
+                                int nextPitch = checked((int)mNext.RowPitch);
+                                int nextCopyRows = groupCopyCount[nextG];
+                                Texture2DDescription nDesc = nextTex.Description;
+                                if (mNext.DataPointer == IntPtr.Zero || nextPitch <= 0 || checked((long)width * 4) > nextPitch ||
+                                    nextCopyRows > nDesc.Height || ((long)nextCopyRows - 1) * nextPitch + (long)width * 4 > (long)nDesc.Height * nextPitch)
+                                {
+                                    throw new InvalidOperationException("Invalid D3D11 direct ring staging mapping.");
+                                }
+                                slotPtr[nextS] = mNext.DataPointer;
+                                slotPitch[nextS] = nextPitch;
+                                slotCopyFirst[nextS] = groupCopyFirst[nextG];
+                                slotCopyCount[nextS] = nextCopyRows;
+                                Volatile.Write(ref slotRemaining[nextS], groupB1[nextG] - groupB0[nextG]);
+                                alreadyMapped[nextS] = true;
+                                Volatile.Write(ref mappedGroupCount, nextG + 1);
+                                Interlocked.MemoryBarrier();
+                                if (Volatile.Read(ref waitingWorkers) > 0)
+                                {
+                                    lock (gate) Monitor.PulseAll(gate);
+                                }
                             }
                         }
 
@@ -3404,17 +3517,27 @@ public static unsafe partial class DxgiDesktopCapturer
                                 }
                             }
                         }
+                        reclaimTicks += Stopwatch.GetTimestamp() - tR0;
 
                         if (Volatile.Read(ref failure) != null) break;
 
+                        long tU0 = Stopwatch.GetTimestamp();
                         ctx.Unmap(ring[rs]!, 0);
                         isMapped[rs] = false;
+                        alreadyMapped[rs] = false;
+                        QueueCopyGroup(g + 2, ring[rs]!);
+                        unmapCopyTicks += Stopwatch.GetTimestamp() - tU0;
                     }
-
-                    QueueCopyGroup(g + 2, ring[rs]!);
+                    else
+                    {
+                        long tU0 = Stopwatch.GetTimestamp();
+                        QueueCopyGroup(g + 2, ring[rs]!);
+                        unmapCopyTicks += Stopwatch.GetTimestamp() - tU0;
+                    }
                 }
             }
 
+            long tD0 = Stopwatch.GetTimestamp();
             lock (gate)
             {
                 Volatile.Write(ref mappingFinished, 1);
@@ -3424,6 +3547,7 @@ public static unsafe partial class DxgiDesktopCapturer
             while (Volatile.Read(ref failure) == null && TryClaimAndRunAnyMapped(ref callerWorkerState))
             {
             }
+            drainTicks = Stopwatch.GetTimestamp() - tD0;
         }
         catch (Exception ex)
         {
@@ -3437,6 +3561,7 @@ public static unsafe partial class DxgiDesktopCapturer
         }
         finally
         {
+            long tW0 = Stopwatch.GetTimestamp();
             lock (gate)
             {
                 while (Volatile.Read(ref activeWorkers) != 0)
@@ -3444,6 +3569,7 @@ public static unsafe partial class DxgiDesktopCapturer
                     Monitor.Wait(gate);
                 }
             }
+            drainTicks += Stopwatch.GetTimestamp() - tW0;
 
             if (callerWorkerState != null)
             {
@@ -3458,6 +3584,15 @@ public static unsafe partial class DxgiDesktopCapturer
                     isMapped[s] = false;
                 }
             }
+
+            _rtSlot0 = slot0Ticks;
+            _rtSlot12 = slot12Ticks;
+            _rtCursor = curTicks;
+            _rtMap0 = map0Ticks;
+            _rtMapTotal = mapTotalTicks;
+            _rtReclaim = reclaimTicks;
+            _rtUnmapCopy = unmapCopyTicks;
+            _rtDrain = drainTicks;
         }
 
         if (abortedBeforeMap) return false;
@@ -4610,6 +4745,50 @@ public static unsafe partial class DxgiDesktopCapturer
             return tex;
         }
 
+        public bool HasDirectRingSlot(int slotIndex, int width, int height) =>
+            _ringStagings != null && (uint)slotIndex < (uint)_ringStagings.Length &&
+            _ringW == width && _ringH == height && _ringStagings[slotIndex] != null;
+
+        public void PrepareDirectRingSlotArray(int width, int height)
+        {
+            const int slotCount = 3;
+            if (_ringStagings == null || _ringStagings.Length != slotCount || _ringW != width || _ringH != height)
+            {
+                ReleaseDirectRingStagings();
+                _ringStagings = new ID3D11Texture2D?[slotCount];
+                _ringW = width;
+                _ringH = height;
+            }
+        }
+
+        public ID3D11Texture2D CreateDirectRingTextureFreeThreaded(int width, int height)
+        {
+            return Device!.CreateTexture2D(new Texture2DDescription
+            {
+                Width = checked((uint)width),
+                Height = checked((uint)height),
+                MipLevels = 1,
+                ArraySize = 1,
+                Format = Format.B8G8R8A8_UNorm,
+                SampleDescription = new SampleDescription(1, 0),
+                Usage = ResourceUsage.Staging,
+                BindFlags = BindFlags.None,
+                CPUAccessFlags = CpuAccessFlags.Read,
+                MiscFlags = ResourceOptionFlags.None
+            });
+        }
+
+        public void AdoptDirectRingSlot(int slotIndex, ID3D11Texture2D texture)
+        {
+            if (_ringStagings == null || (uint)slotIndex >= (uint)_ringStagings.Length)
+            {
+                texture.Dispose();
+                throw new InvalidOperationException("Direct ring slot array was not prepared.");
+            }
+            _ringStagings[slotIndex]?.Dispose();
+            _ringStagings[slotIndex] = texture;
+        }
+
         public ID3D11Texture2D EnsureDirectRingSlot(int slotIndex, int width, int height)
         {
             const int slotCount = 3;
@@ -4623,33 +4802,15 @@ public static unsafe partial class DxgiDesktopCapturer
                     "Ring staging texture dimensions must be positive.");
             }
 
-            if (_ringStagings == null || _ringStagings.Length != slotCount || _ringW != width || _ringH != height)
-            {
-                ReleaseDirectRingStagings();
-                _ringStagings = new ID3D11Texture2D?[slotCount];
-                _ringW = width;
-                _ringH = height;
-            }
+            PrepareDirectRingSlotArray(width, height);
 
-            ID3D11Texture2D? existing = _ringStagings[slotIndex];
+            ID3D11Texture2D? existing = _ringStagings![slotIndex];
             if (existing != null)
             {
                 return existing;
             }
 
-            ID3D11Texture2D tex = Device!.CreateTexture2D(new Texture2DDescription
-            {
-                Width = checked((uint)width),
-                Height = checked((uint)height),
-                MipLevels = 1,
-                ArraySize = 1,
-                Format = Format.B8G8R8A8_UNorm,
-                SampleDescription = new SampleDescription(1, 0),
-                Usage = ResourceUsage.Staging,
-                BindFlags = BindFlags.None,
-                CPUAccessFlags = CpuAccessFlags.Read,
-                MiscFlags = ResourceOptionFlags.None
-            });
+            ID3D11Texture2D tex = CreateDirectRingTextureFreeThreaded(width, height);
             _ringStagings[slotIndex] = tex;
             return tex;
         }
@@ -5161,7 +5322,9 @@ internal interface IProgressivePngSink : IDisposable
 internal interface IDirectRingPngSink : IDisposable
 {
     bool TryBegin(int width, int height, out int bandCount, out int groupSizeBands, out int slotHeight);
+    bool TryBeginWithLayout(int width, int height, Rectangle[] sortedLocalMonitors, out int[] bandRowStarts, out int[] groupBandStarts, out int slotHeight);
     void PrewarmWorkerState(ref object? workerState, int workerIndex, int workerCount, Rectangle[] sortedLocalMonitors, ref int mappedGroupCount);
+    void WaitForColdDibPreFault();
     void EncodeBandFromRingSlot(int bandIndex, IntPtr slotPtr, int slotRowPitch, int slotCopyFirstY, int slotCopyRowCount,
         Rectangle[] sortedLocalMonitors, ref object? workerState);
     void ReturnWorkerState(object workerState);

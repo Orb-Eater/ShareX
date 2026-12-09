@@ -304,8 +304,6 @@ internal static unsafe class FastDeflateEncoder
     ];
 
     private static readonly byte[] LenSymTable = BuildLenSymTable();
-    private static readonly byte[] DistSymSmall = BuildDistSymSmall();
-    private static readonly byte[] DistSymHi = BuildDistSymHi();
 
     private static byte[] BuildLenSymTable()
     {
@@ -315,32 +313,6 @@ internal static unsafe class FastDeflateEncoder
             int lo = LenBase[s] - 3;
             int hi = s == 28 ? 255 : LenBase[s + 1] - 4;
             for (int k = lo; k <= hi; k++) t[k] = (byte)s;
-        }
-        return t;
-    }
-
-    private static byte[] BuildDistSymSmall()
-    {
-        byte[] t = new byte[512];
-        for (int d = 0; d < 512; d++)
-        {
-            int dist = d + 1;
-            int s = 0;
-            while (s + 1 < 30 && DistBase[s + 1] <= dist) s++;
-            t[d] = (byte)s;
-        }
-        return t;
-    }
-
-    private static byte[] BuildDistSymHi()
-    {
-        byte[] t = new byte[256];
-        for (int i = 0; i < 256; i++)
-        {
-            int dist = (i << 7) + 1;
-            int s = 0;
-            while (s + 1 < 30 && DistBase[s + 1] <= dist) s++;
-            t[i] = (byte)s;
         }
         return t;
     }
@@ -367,8 +339,12 @@ internal static unsafe class FastDeflateEncoder
     private static uint Hash3(uint v) => ((v & 0x00FFFFFFu) * 0x1E35A7BDu) >> (32 - Hash3Bits);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int GetDistSym(int distMinus1, byte* smallTbl, byte* hiTbl)
-        => distMinus1 < 512 ? smallTbl[distMinus1] : hiTbl[distMinus1 >> 7];
+    private static int GetDistSym(int distMinus1)
+    {
+        uint d = (uint)distMinus1;
+        int msb = BitOperations.Log2(d | 2u);
+        return d < 2u ? (int)d : ((msb << 1) + (int)((d >> (msb - 1)) & 1u));
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsTinyResidualByte(byte b, uint halfRange)
@@ -395,9 +371,9 @@ internal static unsafe class FastDeflateEncoder
     // Isolated AVX2 leaf helpers keep the main encoder methods free of AVX2 types so crossgen2
     // precompiles them into portable ReadyToRun native code with near-zero cold first-capture JIT.
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static int ScanByteRunAvx2(byte* p, byte b0, int maxL)
+    private static int ScanByteRunAvx2(byte* p, byte b0, int maxL, int startOffset)
     {
-        int rlen = 4;
+        int rlen = startOffset;
         Vector256<byte> vrep = Vector256.Create(b0);
         while (rlen + 32 <= maxL)
         {
@@ -415,14 +391,23 @@ internal static unsafe class FastDeflateEncoder
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int ScanByteRun(byte* p, byte b0, int maxL)
+    private static int ScanByteRun(byte* p, byte b0, int maxL, uint v4)
     {
-        if (Avx2.IsSupported && maxL >= 36)
-        {
-            return ScanByteRunAvx2(p, b0, maxL);
-        }
         int rlen = 4;
-        ulong rep8 = (ulong)b0 * 0x0101_0101_0101_0101ul;
+        ulong rep8 = ((ulong)v4 << 32) | v4;
+        if (maxL >= 12)
+        {
+            ulong diff = Unsafe.ReadUnaligned<ulong>(p + 4) ^ rep8;
+            if (diff != 0)
+            {
+                return 4 + (BitOperations.TrailingZeroCount(diff) >> 3);
+            }
+            if (Avx2.IsSupported && maxL >= 44)
+            {
+                return ScanByteRunAvx2(p, b0, maxL, 12);
+            }
+            rlen = 12;
+        }
         while (rlen + 8 <= maxL && Unsafe.ReadUnaligned<ulong>(p + rlen) == rep8) rlen += 8;
         while (rlen < maxL && p[rlen] == b0) rlen++;
         return rlen;
@@ -481,6 +466,11 @@ internal static unsafe class FastDeflateEncoder
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void AppendLitAndMatch(WorkerScratch scratch, ref Seq* seqs, ref int seqCap, ref int seqCount, int litLen, int matchLen, int dist, ushort pad)
     {
+        if ((uint)litLen <= 65535u && seqCount < seqCap)
+        {
+            seqs[seqCount++] = new Seq { LitLen = (ushort)litLen, MatchLen = (ushort)matchLen, Dist = (ushort)dist, Pad = pad };
+            return;
+        }
         int litChunks = litLen > 0 ? (litLen - 1) / 65535 : 0;
         int needed = seqCount + litChunks + 1;
         if (needed > seqCap)
@@ -553,8 +543,6 @@ internal static unsafe class FastDeflateEncoder
         int* h3 = tightMode ? scratch.EnsureHash3() : null;
 
         fixed (byte* lenSymTbl = LenSymTable)
-        fixed (byte* distSmallTbl = DistSymSmall)
-        fixed (byte* distHiTbl = DistSymHi)
         fixed (ushort* lenBasePtr = LenBase)
         fixed (byte* lenExtraPtr = LenExtra)
         fixed (ushort* distBasePtr = DistBase)
@@ -584,7 +572,7 @@ internal static unsafe class FastDeflateEncoder
                 else
                 {
                     seqCount = FindSequences(src, blkStart, blkEnd, baseOff, h2, h3, scratch, tightMode, litFreq, distFreq,
-                        lenSymTbl, distSmallTbl, distHiTbl, hA, hB, hC);
+                        lenSymTbl, hA, hB, hC);
                 }
 
                 litFreq[256] = 1; // End-of-block symbol
@@ -620,11 +608,11 @@ internal static unsafe class FastDeflateEncoder
                 else
                 {
                     BuildCanonicalCodes16(preLens, 19, preCodes, rev8);
-                    BuildCanonicalCodesPacked(litLens, numLit, litPacked, rev8);
-                    BuildCanonicalCodesPacked(distLens, numDist, distPacked, rev8);
+                    BuildCanonicalCodesPacked(litLens, numLit, litPacked, rev8, lenExtraPtr, 257);
+                    BuildCanonicalCodesPacked(distLens, numDist, distPacked, rev8, distExtraPtr, 0);
                     EmitDynamicBlock(src + blkStart, scratch.Seqs, seqCount, lastBlock, numLit, numDist, numPre,
                         preLens, preCodes, rleSyms, rleExtra, rleCount, litLens, litPacked, distPacked,
-                        lenBasePtr, lenExtraPtr, distBasePtr, distExtraPtr,
+                        lenBasePtr, distBasePtr,
                         ref bitBuf, ref bitCnt, ref op);
                 }
 
@@ -654,6 +642,162 @@ internal static unsafe class FastDeflateEncoder
         }
 
         return (int)(op - dst);
+    }
+
+    /// <summary>
+    /// Compresses a single-block band (0 &lt; <paramref name="len"/> &lt;= <see cref="DefaultBlockSize"/>) directly into
+    /// an exact-sized output buffer allocated via <paramref name="allocTarget"/> (which must provide at least 8 bytes
+    /// of writable tail slack beyond the requested size for unaligned 64-bit bit-writer flushes), eliminating any
+    /// intermediate tempOut buffer and post-compress copy.
+    /// </summary>
+    [SkipLocalsInit]
+    internal static int CompressSingleBlockDirect(
+        byte* src, int len, WorkerScratch scratch, bool isFinal, bool tightMode, int allZeroUpLine,
+        int prefixBytes, int suffixBytes, object allocOwner, void* allocCursor,
+        delegate*<object, void*, int, out int, byte*> allocTarget, out byte* targetBase, out int ownedCapacity)
+    {
+        if (!BitConverter.IsLittleEndian)
+            throw new PlatformNotSupportedException("FastDeflateEncoder requires a little-endian platform.");
+        if (len <= 0 || len > DefaultBlockSize)
+            throw new ArgumentOutOfRangeException(nameof(len));
+
+        int baseOff = 0;
+        if (tightMode)
+        {
+            if ((long)scratch.BaseOffset + len + MaxWindow + 16 > int.MaxValue - 1024)
+            {
+                if (scratch.Hash3 != null)
+                {
+                    NativeMemory.Clear(scratch.Hash3, (nuint)(Hash3Size * sizeof(int)));
+                }
+                scratch.BaseOffset = MaxWindow + 16;
+            }
+            baseOff = scratch.BaseOffset;
+            scratch.BaseOffset = baseOff + len + MaxWindow + 16;
+        }
+
+        uint* litFreq = stackalloc uint[288];
+        uint* distFreq = stackalloc uint[32];
+        byte* litLens = stackalloc byte[288];
+        byte* distLens = stackalloc byte[32];
+        uint* litPacked = stackalloc uint[288];
+        uint* distPacked = stackalloc uint[32];
+        byte* allLens = stackalloc byte[320];
+        byte* rleSyms = stackalloc byte[320];
+        byte* rleExtra = stackalloc byte[320];
+        uint* preFreq = stackalloc uint[20];
+        byte* preLens = stackalloc byte[20];
+        ushort* preCodes = stackalloc ushort[20];
+        uint* hA = stackalloc uint[256];
+        uint* hB = stackalloc uint[256];
+        uint* hC = stackalloc uint[256];
+
+        Bucket2* h2 = scratch.Hash2;
+        int* h3 = tightMode ? scratch.EnsureHash3() : null;
+
+        fixed (byte* lenSymTbl = LenSymTable)
+        fixed (ushort* lenBasePtr = LenBase)
+        fixed (byte* lenExtraPtr = LenExtra)
+        fixed (ushort* distBasePtr = DistBase)
+        fixed (byte* distExtraPtr = DistExtra)
+        fixed (byte* rev8 = BitRev8)
+        {
+            new Span<uint>(litFreq, 286).Clear();
+            new Span<uint>(distFreq, 30).Clear();
+
+            int seqCount;
+            if (allZeroUpLine > 1 && (len % allZeroUpLine) == 0)
+            {
+                seqCount = FillAllZeroUpRowsBlock(len, allZeroUpLine, scratch, litFreq, distFreq, lenSymTbl);
+            }
+            else if (IsAllZero(src, len))
+            {
+                seqCount = FillAllZeroBlock(len, scratch, litFreq, distFreq, lenSymTbl);
+            }
+            else
+            {
+                seqCount = FindSequences(src, 0, len, baseOff, h2, h3, scratch, tightMode, litFreq, distFreq,
+                    lenSymTbl, hA, hB, hC);
+            }
+
+            litFreq[256] = 1;
+            int numLit = 286;
+            while (numLit > 257 && litFreq[numLit - 1] == 0) numLit--;
+            int numDist = 30;
+            while (numDist > 1 && distFreq[numDist - 1] == 0) numDist--;
+            if (numDist == 1 && distFreq[0] == 0) distFreq[0] = 1;
+
+            BuildCodeLengths(litFreq, numLit, tightMode ? 15 : 14, litLens);
+            BuildCodeLengths(distFreq, numDist, 15, distLens);
+
+            long dynBits = 3 + 14;
+            for (int i = 0; i < numLit; i++) if (litFreq[i] != 0) dynBits += (long)litFreq[i] * litLens[i];
+            for (int i = 257; i < numLit; i++) if (litFreq[i] != 0) dynBits += (long)litFreq[i] * lenExtraPtr[i - 257];
+            for (int i = 0; i < numDist; i++) if (distFreq[i] != 0) dynBits += (long)distFreq[i] * (distLens[i] + distExtraPtr[i]);
+
+            int storedChunks = (len + 65534) / 65535;
+            long storedBits = 5L + (storedChunks * 35L) + ((storedChunks - 1) * 5L) + ((long)len * 8L);
+
+            int rleCount = EncodePrecodeRle(litLens, numLit, distLens, numDist, allLens, rleSyms, rleExtra, preFreq);
+            BuildCodeLengths(preFreq, 19, 7, preLens);
+            int numPre = 19;
+            while (numPre > 4 && preLens[PrecodeOrder[numPre - 1]] == 0) numPre--;
+            long hdrBits = numPre * 3L;
+            for (int i = 0; i < 19; i++) if (preFreq[i] != 0) hdrBits += preFreq[i] * preLens[i];
+            hdrBits += (preFreq[16] * 2L) + (preFreq[17] * 3L) + (preFreq[18] * 7L);
+
+            long totalDynBits = dynBits + hdrBits;
+            bool useStored = totalDynBits >= storedBits;
+            long chosenBits = useStored ? storedBits : totalDynBits;
+            int exactDeflateBytes = isFinal
+                ? (int)((chosenBits + 7L) >> 3)
+                : ((int)((chosenBits + 3L + 7L) >> 3) + 4);
+
+            int totalAlloc = checked(prefixBytes + exactDeflateBytes + suffixBytes);
+            byte* basePtr = allocTarget(allocOwner, allocCursor, totalAlloc, out ownedCapacity);
+            targetBase = basePtr;
+            byte* dst = basePtr + prefixBytes;
+            ulong bitBuf = 0;
+            int bitCnt = 0;
+            byte* op = dst;
+
+            if (useStored)
+            {
+                EmitStoredBlocks(src, 0, len, isFinal, ref bitBuf, ref bitCnt, ref op);
+            }
+            else
+            {
+                BuildCanonicalCodes16(preLens, 19, preCodes, rev8);
+                BuildCanonicalCodesPacked(litLens, numLit, litPacked, rev8, lenExtraPtr, 257);
+                BuildCanonicalCodesPacked(distLens, numDist, distPacked, rev8, distExtraPtr, 0);
+                EmitDynamicBlock(src, scratch.Seqs, seqCount, isFinal, numLit, numDist, numPre,
+                    preLens, preCodes, rleSyms, rleExtra, rleCount, litLens, litPacked, distPacked,
+                    lenBasePtr, distBasePtr,
+                    ref bitBuf, ref bitCnt, ref op);
+            }
+
+            if (!isFinal)
+            {
+                PutBits(ref bitBuf, ref bitCnt, ref op, 0u, 3);
+                FlushToByte(ref bitBuf, ref bitCnt, ref op);
+                op[0] = 0x00;
+                op[1] = 0x00;
+                op[2] = 0xFF;
+                op[3] = 0xFF;
+                op += 4;
+            }
+            else
+            {
+                FlushToByte(ref bitBuf, ref bitCnt, ref op);
+            }
+
+            int actualBytes = (int)(op - dst);
+            if (actualBytes != exactDeflateBytes)
+            {
+                throw new InvalidOperationException($"Direct DEFLATE size mismatch: expected {exactDeflateBytes}, wrote {actualBytes}.");
+            }
+            return actualBytes;
+        }
     }
 
     private static int FillAllZeroBlock(int rawBlkLen, WorkerScratch scratch, uint* litFreq, uint* distFreq, byte* lenSymTbl)
@@ -756,7 +900,7 @@ internal static unsafe class FastDeflateEncoder
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static int FindSequences(byte* src, int blkStart, int blkEnd, int baseOff, Bucket2* h2, int* h3,
         WorkerScratch scratch, bool tightMode, uint* litFreq, uint* distFreq,
-        byte* lenSymTbl, byte* distSmallTbl, byte* distHiTbl, uint* hA, uint* hB, uint* hC)
+        byte* lenSymTbl, uint* hA, uint* hB, uint* hC)
     {
         uint gen = scratch.Gen + 1u;
         if (gen >= 64u)
@@ -766,6 +910,7 @@ internal static unsafe class FastDeflateEncoder
         }
         scratch.Gen = gen;
         uint genPrefix = gen << 19;
+        ulong* h2u = (ulong*)h2;
 
         int skipShift = tightMode ? 4 : 1;
         int maxStep = tightMode ? 16 : 24;
@@ -815,14 +960,14 @@ internal static unsafe class FastDeflateEncoder
             uint v4 = Unsafe.ReadUnaligned<uint>(src + p);
             byte b0 = (byte)v4;
 
-            // Byte-repeat RLE (uncapped single AVX2 scan across entire run; avoids Hash4(0) collisions & per-258B calls).
-            if (v4 == (uint)b0 * 0x0101_0101u)
+            // Byte-repeat RLE (1-cycle ror check + inline 4..11B ulong scan; AVX2 for >= 12B runs).
+            if (v4 == BitOperations.RotateRight(v4, 8))
             {
                 bool cont = p > 0 && src[p - 1] == b0;
                 if (cont || (p + 4 < blkEnd && src[p + 4] == b0))
                 {
                     if (!cont) p++;
-                    int totalRun = ScanByteRun(src + p, b0, blkEnd - p);
+                    int totalRun = ScanByteRun(src + p, b0, blkEnd - p, v4);
                     int q = totalRun / MaxMatch;
                     int rem = totalRun - q * MaxMatch;
                     int emitRem = rem >= 3 ? rem : 0;
@@ -878,9 +1023,10 @@ internal static unsafe class FastDeflateEncoder
             int bestLen = 0;
             int bestDist = 0;
 
-            Bucket2 bk = h2[h];
-            h2[h] = new Bucket2 { A = curEntry, B = bk.A };
-            uint diff1 = unchecked(curEntry - bk.A - 1u);
+            ulong bk = h2u[h];
+            h2u[h] = (ulong)curEntry | (bk << 32);
+            uint bkA = (uint)bk;
+            uint diff1 = unchecked(curEntry - bkA - 1u);
             if (diff1 < (uint)MaxWindow)
             {
                 int d1 = (int)diff1 + 1;
@@ -894,12 +1040,14 @@ internal static unsafe class FastDeflateEncoder
             }
             if (bestLen < secondProbeCut && (tightMode || missRun < 8))
             {
-                uint diff2 = unchecked(curEntry - bk.B - 1u);
+                uint bkB = (uint)(bk >> 32);
+                uint diff2 = unchecked(curEntry - bkB - 1u);
                 if (diff2 < (uint)MaxWindow)
                 {
                     int d2 = (int)diff2 + 1;
                     byte* q2 = src + (p - d2);
-                    if (Unsafe.ReadUnaligned<uint>(q2) == v4)
+                    if ((bestLen == 0 || (p + bestLen < blkEnd && q2[bestLen] == src[p + bestLen])) &&
+                        Unsafe.ReadUnaligned<uint>(q2) == v4)
                     {
                         byte* endPtr = src + p + Math.Min(MaxMatch, blkEnd - p);
                         int l2 = 4 + MatchLen(src + p + 4, q2 + 4, endPtr);
@@ -968,7 +1116,7 @@ internal static unsafe class FastDeflateEncoder
                 int litLen = p - anchor;
                 if (litLen > 0) CountLiterals(src + anchor, litLen, litFreq, hA, hB, hC, ref usedMultiHist);
                 byte ls = lenSymTbl[bestLen - 3];
-                byte ds = (byte)GetDistSym(bestDist - 1, distSmallTbl, distHiTbl);
+                byte ds = (byte)GetDistSym(bestDist - 1);
                 AppendLitAndMatch(scratch, ref seqs, ref seqCap, ref seqCount, litLen, bestLen, bestDist, (ushort)(ls | (ds << 8)));
                 litFreq[257 + ls]++;
                 distFreq[ds]++;
@@ -985,13 +1133,13 @@ internal static unsafe class FastDeflateEncoder
                     {
                         int tp1 = p + 1;
                         uint ih = Hash4WithSig(Unsafe.ReadUnaligned<uint>(src + tp1), out uint isig1);
-                        h2[ih] = new Bucket2 { A = isig1 | genPrefix | (uint)(tp1 - blkStart), B = h2[ih].A };
+                        h2u[ih] = (ulong)(isig1 | genPrefix | (uint)(tp1 - blkStart)) | (h2u[ih] << 32);
                     }
                     if (nextP - 2 > p + 1 && nextP - 2 <= matchLimit)
                     {
                         int tp2 = nextP - 2;
                         uint ih2 = Hash4WithSig(Unsafe.ReadUnaligned<uint>(src + tp2), out uint isig2);
-                        h2[ih2] = new Bucket2 { A = isig2 | genPrefix | (uint)(tp2 - blkStart), B = h2[ih2].A };
+                        h2u[ih2] = (ulong)(isig2 | genPrefix | (uint)(tp2 - blkStart)) | (h2u[ih2] << 32);
                     }
                 }
 
@@ -1083,7 +1231,7 @@ internal static unsafe class FastDeflateEncoder
     private static void EmitDynamicBlock(byte* lp, Seq* seqs, int seqCount, bool lastBlock,
         int numLit, int numDist, int numPre, byte* preLens, ushort* preCodes,
         byte* rleSyms, byte* rleExtra, int rleCount, byte* litLens, uint* litPacked, uint* distPacked,
-        ushort* lenBasePtr, byte* lenExtraPtr, ushort* distBasePtr, byte* distExtraPtr,
+        ushort* lenBasePtr, ushort* distBasePtr,
         ref ulong bitBuf, ref int bitCnt, ref byte* op)
     {
         PutBits(ref bitBuf, ref bitCnt, ref op, (uint)((lastBlock ? 1 : 0) | (2 << 1)), 3);
@@ -1113,6 +1261,12 @@ internal static unsafe class FastDeflateEncoder
         int cnt = bitCnt;
         byte* dst = op;
 
+        // Establish cnt <= 7 invariant before sequence loop so every flush inside is branchless (zero cnt > 7 mispredicts).
+        Unsafe.WriteUnaligned(dst, buf);
+        dst += cnt >> 3;
+        buf >>= (cnt & ~7);
+        cnt &= 7;
+
         for (int s = 0; s < seqCount; s++)
         {
             Seq sq = seqs[s];
@@ -1120,13 +1274,7 @@ internal static unsafe class FastDeflateEncoder
             int li = 0;
             if (maxLitLen <= 14 && ll >= 4)
             {
-                // Flush so cnt <= 7; 7 + 4*14 = 63 <= 64 bits per unrolled pairwise quad group.
-                if (cnt > 7)
-                {
-                    Unsafe.WriteUnaligned(dst, buf);
-                    int nb0 = cnt >> 3;
-                    dst += nb0; buf >>= (nb0 << 3); cnt &= 7;
-                }
+                // cnt <= 7; 7 + 4*14 = 63 <= 64 bits per unrolled pairwise quad group.
                 for (; li <= ll - 4; li += 4)
                 {
                     uint w = Unsafe.ReadUnaligned<uint>(lp + li);
@@ -1145,19 +1293,14 @@ internal static unsafe class FastDeflateEncoder
                     buf |= quad << cnt;
                     cnt += l01 + l2 + l3;
                     Unsafe.WriteUnaligned(dst, buf);
-                    int nb = cnt >> 3;
-                    dst += nb; buf >>= (nb << 3); cnt &= 7;
+                    dst += cnt >> 3;
+                    buf >>= (cnt & ~7);
+                    cnt &= 7;
                 }
             }
             else if (ll >= 3)
             {
-                // Flush so cnt <= 7; 7 + 3*15 = 52 <= 64 bits per unrolled group.
-                if (cnt > 7)
-                {
-                    Unsafe.WriteUnaligned(dst, buf);
-                    int nb0 = cnt >> 3;
-                    dst += nb0; buf >>= (nb0 << 3); cnt &= 7;
-                }
+                // cnt <= 7; 7 + 3*15 = 52 <= 64 bits per unrolled group.
                 for (; li <= ll - 3; li += 3)
                 {
                     uint p0 = litPacked[lp[li]];
@@ -1172,52 +1315,49 @@ internal static unsafe class FastDeflateEncoder
                     buf |= (ulong)(p2 & 0xFFFFu) << (cnt + l01);
                     cnt += l01 + l2;
                     Unsafe.WriteUnaligned(dst, buf);
-                    int nb = cnt >> 3;
-                    dst += nb; buf >>= (nb << 3); cnt &= 7;
+                    dst += cnt >> 3;
+                    buf >>= (cnt & ~7);
+                    cnt &= 7;
                 }
             }
             int remLit = ll - li;
             if (remLit > 0)
             {
-                // remLit is 1..3; only flush when loop above didn't already leave cnt <= 7.
-                if (li == 0 && cnt > 7)
-                {
-                    Unsafe.WriteUnaligned(dst, buf);
-                    int nb = cnt >> 3;
-                    dst += nb; buf >>= (nb << 3); cnt &= 7;
-                }
+                // cnt <= 7 and remLit is 1..3 -> 7 + 3*15 = 52 <= 64 bits; flush branchlessly to restore cnt <= 7.
                 for (; li < ll; li++)
                 {
                     uint pk = litPacked[lp[li]];
                     buf |= (ulong)(pk & 0xFFFFu) << cnt;
                     cnt += (int)(pk >> 16);
                 }
+                Unsafe.WriteUnaligned(dst, buf);
+                dst += cnt >> 3;
+                buf >>= (cnt & ~7);
+                cnt &= 7;
             }
             lp += ll + sq.MatchLen;
 
             int ml = sq.MatchLen;
             if (ml > 0)
             {
-                // Flush so cnt <= 7; max match is 15+5+15+13 = 48 bits -> 7+48 = 55 <= 64.
-                if (cnt > 7)
-                {
-                    Unsafe.WriteUnaligned(dst, buf);
-                    int nb = cnt >> 3;
-                    dst += nb; buf >>= (nb << 3); cnt &= 7;
-                }
+                // cnt <= 7; max match is 15+5+15+13 = 48 bits -> 7+48 = 55 <= 64; flush branchlessly to restore cnt <= 7.
                 int ls = sq.Pad & 0xFF;
                 int ds = sq.Pad >> 8;
                 uint lpk = litPacked[257 + ls];
                 uint dpk = distPacked[ds];
-                int lBits = (int)(lpk >> 16);
-                int dBits = (int)(dpk >> 16);
+                int lBits = (int)((lpk >> 16) & 0xFFu);
+                int lenTotal = (int)(lpk >> 24);
+                int dBits = (int)((dpk >> 16) & 0xFFu);
+                int distTotal = (int)(dpk >> 24);
                 uint lenVal = (lpk & 0xFFFFu) | ((uint)(ml - lenBasePtr[ls]) << lBits);
-                int lenTotal = lBits + lenExtraPtr[ls];
                 uint distVal = (dpk & 0xFFFFu) | ((uint)(sq.Dist - distBasePtr[ds]) << dBits);
-                int distTotal = dBits + distExtraPtr[ds];
                 ulong matchBits = lenVal | ((ulong)distVal << lenTotal);
                 buf |= matchBits << cnt;
                 cnt += lenTotal + distTotal;
+                Unsafe.WriteUnaligned(dst, buf);
+                dst += cnt >> 3;
+                buf >>= (cnt & ~7);
+                cnt &= 7;
             }
         }
 
@@ -1313,7 +1453,7 @@ internal static unsafe class FastDeflateEncoder
         }
     }
 
-    private static void BuildCanonicalCodesPacked(byte* lens, int count, uint* packed, byte* rev8)
+    private static void BuildCanonicalCodesPacked(byte* lens, int count, uint* packed, byte* rev8, byte* extraBits, int extraStart)
     {
         int* bl = stackalloc int[16];
         int* nc = stackalloc int[16];
@@ -1326,62 +1466,146 @@ internal static unsafe class FastDeflateEncoder
             code = (code + bl[b - 1]) << 1;
             nc[b] = code;
         }
-        for (int i = 0; i < count; i++)
+        int plainEnd = Math.Min(count, extraStart);
+        for (int i = 0; i < plainEnd; i++)
         {
             int l = lens[i];
             packed[i] = l != 0 ? (((uint)l << 16) | ReverseBits(nc[l]++, l, rev8)) : 0u;
         }
+        for (int i = plainEnd; i < count; i++)
+        {
+            int l = lens[i];
+            if (l != 0)
+            {
+                uint total = (uint)(l + extraBits[i - extraStart]);
+                packed[i] = (total << 24) | ((uint)l << 16) | ReverseBits(nc[l]++, l, rev8);
+            }
+            else
+            {
+                packed[i] = 0u;
+            }
+        }
     }
 
-    // Min-heap Huffman tree builder with exact Kraft-inequality length clamping to maxBits (7, 14, or 15).
+    // Radix-sorted van Leeuwen 2-queue linear Huffman tree builder with exact Kraft-inequality length clamping to maxBits (7, 14, or 15).
     [SkipLocalsInit]
     internal static void BuildCodeLengths(uint* freqs, int count, int maxBits, byte* lens)
     {
         new Span<byte>(lens, count).Clear();
-        ulong* heap = stackalloc ulong[288];
-        int* parent = stackalloc int[576];
-        int* order = stackalloc int[576];
-        int heapSize = 0;
+        uint* leaves = stackalloc uint[288];
+        int n = 0;
         int singleSym = -1;
+        uint maxFreq = 0;
         for (int i = 0; i < count; i++)
         {
-            if (freqs[i] > 0)
+            uint f = freqs[i];
+            if (f > 0)
             {
                 singleSym = i;
-                heap[heapSize++] = ((ulong)freqs[i] << 16) | (uint)i;
+                if (f > maxFreq) maxFreq = f;
+                leaves[n++] = (f << 9) | (uint)i;
             }
         }
-        if (heapSize == 0) return;
-        if (heapSize == 1)
+        if (n == 0) return;
+        if (n == 1)
         {
             lens[singleSym] = 1;
             return;
         }
 
-        for (int i = (heapSize >> 1) - 1; i >= 0; i--) SiftDown(heap, heapSize, i);
+        // Sort active leaves ascending by frequency (insertion sort for small dist/precode alphabets, 2-pass 9-bit radix for litLen).
+        if (n <= 32 || maxFreq >= (1u << 18))
+        {
+            for (int i = 1; i < n; i++)
+            {
+                uint key = leaves[i];
+                int j = i - 1;
+                while (j >= 0 && leaves[j] > key)
+                {
+                    leaves[j + 1] = leaves[j];
+                    j--;
+                }
+                leaves[j + 1] = key;
+            }
+        }
+        else
+        {
+            uint* tmp = stackalloc uint[288];
+            ushort* cnt = stackalloc ushort[512];
+            new Span<ushort>(cnt, 512).Clear();
+            for (int i = 0; i < n; i++) cnt[(leaves[i] >> 9) & 511u]++;
+            ushort sum = 0;
+            for (int b = 0; b < 512; b++) { ushort c = cnt[b]; cnt[b] = sum; sum += c; }
+            for (int i = 0; i < n; i++)
+            {
+                uint v = leaves[i];
+                tmp[cnt[(v >> 9) & 511u]++] = v;
+            }
+            if (maxFreq >= 512u)
+            {
+                new Span<ushort>(cnt, 512).Clear();
+                for (int i = 0; i < n; i++) cnt[(tmp[i] >> 18) & 511u]++;
+                sum = 0;
+                for (int b = 0; b < 512; b++) { ushort c = cnt[b]; cnt[b] = sum; sum += c; }
+                for (int i = 0; i < n; i++)
+                {
+                    uint v = tmp[i];
+                    leaves[cnt[(v >> 18) & 511u]++] = v;
+                }
+            }
+            else
+            {
+                Buffer.MemoryCopy(tmp, leaves, (long)n * sizeof(uint), (long)n * sizeof(uint));
+            }
+        }
 
+        int* parent = stackalloc int[576];
+        int* order = stackalloc int[576];
+        uint* intFreq = stackalloc uint[288];
+        int* intNode = stackalloc int[288];
+        int li = 0, ii = 0, iCount = 0;
         int nextNode = count;
         int ordLen = 0;
-        while (heapSize > 1)
+        int merges = n - 1;
+        for (int m = 0; m < merges; m++)
         {
-            ulong a = heap[0];
-            heap[0] = heap[--heapSize];
-            SiftDown(heap, heapSize, 0);
-            ulong b = heap[0];
-            int na = (int)(a & 0x3FFu);
-            int nb = (int)(b & 0x3FFu);
-            int d = Math.Min(63, Math.Max((int)((a >> 10) & 0x3Fu), (int)((b >> 10) & 0x3Fu)) + 1);
-            ulong freqSum = (a >> 16) + (b >> 16);
+            uint fa, fb;
+            int na, nb;
+            if (li < n && (ii >= iCount || (leaves[li] >> 9) <= intFreq[ii]))
+            {
+                uint v = leaves[li++];
+                fa = v >> 9;
+                na = (int)(v & 511u);
+            }
+            else
+            {
+                fa = intFreq[ii];
+                na = intNode[ii++];
+            }
+
+            if (li < n && (ii >= iCount || (leaves[li] >> 9) <= intFreq[ii]))
+            {
+                uint v = leaves[li++];
+                fb = v >> 9;
+                nb = (int)(v & 511u);
+            }
+            else
+            {
+                fb = intFreq[ii];
+                nb = intNode[ii++];
+            }
+
             int pn = nextNode++;
             parent[na] = pn;
             parent[nb] = pn;
             order[ordLen++] = na;
             order[ordLen++] = nb;
-            heap[0] = (freqSum << 16) | ((ulong)(uint)d << 10) | (uint)pn;
-            SiftDown(heap, heapSize, 0);
+            intFreq[iCount] = fa + fb;
+            intNode[iCount] = pn;
+            iCount++;
         }
 
-        int root = (int)(heap[0] & 0x3FFu);
+        int root = intNode[iCount - 1];
         int* depth = stackalloc int[576];
         depth[root] = 0;
         int* blCount = stackalloc int[32];
@@ -1389,10 +1613,10 @@ internal static unsafe class FastDeflateEncoder
         int overflow = 0;
         for (int i = ordLen - 1; i >= 0; i--)
         {
-            int n = order[i];
-            int d = depth[parent[n]] + 1;
-            depth[n] = d;
-            if (n < count)
+            int node = order[i];
+            int d = depth[parent[node]] + 1;
+            depth[node] = d;
+            if (node < count)
             {
                 if (d > maxBits)
                 {
@@ -1418,8 +1642,6 @@ internal static unsafe class FastDeflateEncoder
             }
             while (kraft < maxUnit)
             {
-                // Promote shortest eligible bit length first so highest-frequency symbols gain the freed Kraft mass.
-                // Guaranteed to find a candidate because 2^(maxBits - b_max) divides both kraft and maxUnit.
                 for (int b = 2; b <= maxBits; b++)
                 {
                     int add = 1 << (maxBits - b);
@@ -1432,41 +1654,22 @@ internal static unsafe class FastDeflateEncoder
                     }
                 }
             }
+            // Leaves are already sorted in ascending frequency order: assign longest lengths to lowest frequencies.
             int curBit = maxBits;
-            for (int i = 0; i < ordLen; i++)
+            for (int i = 0; i < n; i++)
             {
-                int n = order[i];
-                if (n < count)
-                {
-                    while (blCount[curBit] == 0) curBit--;
-                    lens[n] = (byte)curBit;
-                    blCount[curBit]--;
-                }
+                while (blCount[curBit] == 0) curBit--;
+                lens[leaves[i] & 511u] = (byte)curBit;
+                blCount[curBit]--;
             }
         }
         else
         {
-            for (int i = 0; i < count; i++)
+            for (int i = 0; i < n; i++)
             {
-                if (freqs[i] > 0) lens[i] = (byte)depth[i];
+                int sym = (int)(leaves[i] & 511u);
+                lens[sym] = (byte)depth[sym];
             }
         }
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void SiftDown(ulong* heap, int n, int i)
-    {
-        ulong v = heap[i];
-        while (true)
-        {
-            int l = (i << 1) + 1;
-            if (l >= n) break;
-            int r = l + 1;
-            int sm = (r < n && heap[r] < heap[l]) ? r : l;
-            if (v <= heap[sm]) break;
-            heap[i] = heap[sm];
-            i = sm;
-        }
-        heap[i] = v;
     }
 }

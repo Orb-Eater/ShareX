@@ -62,6 +62,7 @@ namespace ShareX.ScreenCaptureLib
             }
 
             Bitmap? cursorBmp = null;
+            System.Runtime.InteropServices.GCHandle pinnedCursorHandle = default;
             DirectRingPngSinkAdapter adapter = new(directRing);
             long dxgiStart = System.Diagnostics.Stopwatch.GetTimestamp();
             try
@@ -71,81 +72,24 @@ namespace ShareX.ScreenCaptureLib
                     {
                         try
                         {
-                            CursorData cd = new();
-                            if (!cd.IsVisible || cd.Handle == IntPtr.Zero) return true;
-
-                            Point pos = new(cd.DrawPosition.X - captureBounds.X, cd.DrawPosition.Y - captureBounds.Y);
-                            Size effSize = cd.EffectiveSize;
-                            const int maxCursorExtent = 512;
-                            int estW = effSize.Width > 0 ? effSize.Width : maxCursorExtent;
-                            int estH = effSize.Height > 0 ? effSize.Height : maxCursorExtent;
-                            if (pos.X + estW <= 0 || pos.Y + estH <= 0 ||
-                                pos.X >= captureBounds.Width || pos.Y >= captureBounds.Height)
+                            if (!Presentation.RegionCapture.RegionCaptureIntegration.TryCaptureCursorForDirectRing(
+                                captureBounds, readPatch, out Bitmap? bmp, out var cachedCursor, out Point pos))
                             {
-                                return true;
-                            }
-
-                            if (!WindowsImageInterop.TryFromIconWithoutBackground(cd.Handle, effSize, out Bitmap? bmp))
-                            {
-                                if (effSize.IsEmpty && NativeMethods.GetIconInfo(cd.Handle, out IconInfo info))
-                                {
-                                    try
-                                    {
-                                        IntPtr hbm = info.hbmColor != IntPtr.Zero ? info.hbmColor : info.hbmMask;
-                                        if (hbm != IntPtr.Zero)
-                                        {
-                                            Size maskSize = WindowsImageInterop.GetBitmapSize(hbm);
-                                            effSize = new Size(maskSize.Width,
-                                                info.hbmColor != IntPtr.Zero ? maskSize.Height : maskSize.Height / 2);
-                                        }
-                                    }
-                                    finally
-                                    {
-                                        if (info.hbmColor != IntPtr.Zero) NativeMethods.DeleteObject(info.hbmColor);
-                                        if (info.hbmMask != IntPtr.Zero) NativeMethods.DeleteObject(info.hbmMask);
-                                    }
-                                }
-
-                                if (effSize.Width <= 0 || effSize.Height <= 0) return true;
-
-                                int cx0 = Math.Max(0, pos.X);
-                                int cy0 = Math.Max(0, pos.Y);
-                                int cx1 = Math.Min(captureBounds.Width, pos.X + effSize.Width);
-                                int cy1 = Math.Min(captureBounds.Height, pos.Y + effSize.Height);
-                                if (cx1 <= cx0 || cy1 <= cy0) return true;
-
-                                int pw = cx1 - cx0;
-                                int ph = cy1 - cy0;
-                                uint[] patchPixels = new uint[checked(pw * ph)];
-                                Rectangle patchWorld = new(checked(captureBounds.X + cx0), checked(captureBounds.Y + cy0), pw, ph);
-                                if (!readPatch(patchWorld, patchPixels)) return false;
-
-                                using Bitmap patchBmp = new(new SkiaSharp.SKImageInfo(pw, ph, SkiaSharp.SKColorType.Bgra8888, SkiaSharp.SKAlphaType.Opaque));
-                                IntPtr dstInt = patchBmp.GetPixels();
-                                if (dstInt == IntPtr.Zero) return false;
-                                byte* dstBase = (byte*)dstInt;
-                                int dstStride = patchBmp.RowBytes;
-                                fixed (uint* srcBase = patchPixels)
-                                {
-                                    long rowCopyBytes = (long)pw * 4;
-                                    for (int y = 0; y < ph; y++)
-                                    {
-                                        Buffer.MemoryCopy(srcBase + (long)y * pw, dstBase + (long)y * dstStride, dstStride, rowCopyBytes);
-                                    }
-                                }
-                                patchBmp.NotifyPixelsChanged();
-                                bmp = WindowsImageInterop.FromIcon(cd.Handle, effSize, patchBmp, new Point(pos.X - cx0, pos.Y - cy0));
-                            }
-
-                            if (bmp == null) return true;
-                            if (bmp.ColorType != SkiaSharp.SKColorType.Bgra8888 ||
-                                bmp.AlphaType != SkiaSharp.SKAlphaType.Premul ||
-                                bmp.GetPixels() == IntPtr.Zero)
-                            {
-                                bmp.Dispose();
                                 return false;
                             }
 
+                            if (cachedCursor != null)
+                            {
+                                pinnedCursorHandle = System.Runtime.InteropServices.GCHandle.Alloc(
+                                    cachedCursor.Pixels, System.Runtime.InteropServices.GCHandleType.Pinned);
+                                directRing.SetCursorOverlay(
+                                    pinnedCursorHandle.AddrOfPinnedObject(),
+                                    cachedCursor.RowBytes, cachedCursor.Width, cachedCursor.Height,
+                                    pos.X, pos.Y, cachedCursor);
+                                return true;
+                            }
+
+                            if (bmp == null) return true;
                             cursorBmp = bmp;
                             directRing.SetCursorOverlay(bmp.GetPixels(), bmp.RowBytes, bmp.Width, bmp.Height, pos.X, pos.Y, bmp);
                             return true;
@@ -174,6 +118,7 @@ namespace ShareX.ScreenCaptureLib
             finally
             {
                 directRing.ClearCursorOverlay();
+                if (pinnedCursorHandle.IsAllocated) pinnedCursorHandle.Free();
                 cursorBmp?.Dispose();
             }
         }
@@ -204,6 +149,9 @@ namespace ShareX.ScreenCaptureLib
             public bool TryBegin(int width, int height, out int bandCount, out int groupSizeBands, out int slotHeight) =>
                 session.TryBegin(width, height, out bandCount, out groupSizeBands, out slotHeight);
 
+            public bool TryBeginWithLayout(int width, int height, Rectangle[] sortedLocalMonitors, out int[] bandRowStarts, out int[] groupBandStarts, out int slotHeight) =>
+                session.TryBeginWithLayout(width, height, GetMonitors(sortedLocalMonitors), out bandRowStarts, out groupBandStarts, out slotHeight);
+
             public void PrewarmWorkerState(ref object? workerState, int workerIndex, int workerCount, Rectangle[] sortedLocalMonitors, ref int mappedGroupCount)
             {
                 FastPngWriter.PixelRect[] monitors = GetMonitors(sortedLocalMonitors);
@@ -217,6 +165,8 @@ namespace ShareX.ScreenCaptureLib
                     workerState = state;
                 }
             }
+
+            public void WaitForColdDibPreFault() => session.WaitForColdDibPreFault();
 
             public void EncodeBandFromRingSlot(int bandIndex, IntPtr slotPtr, int slotRowPitch, int slotCopyFirstY, int slotCopyRowCount,
                 Rectangle[] sortedLocalMonitors, ref object? workerState)

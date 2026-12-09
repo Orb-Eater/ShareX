@@ -81,7 +81,7 @@ namespace ShareX
 
             DebugHelper.WriteLine("Executing: " + job.GetLocalizedDescription());
 
-            TaskSettings safeTaskSettings = TaskSettings.GetSafeTaskSettings(taskSettings, job);
+            TaskSettings safeTaskSettings = TaskSettings.GetSafeTaskSettingsCore(taskSettings, job);
 
             switch (job)
             {

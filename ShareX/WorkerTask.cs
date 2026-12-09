@@ -79,10 +79,10 @@ namespace ShareX
 
         #region Constructors
 
-        private WorkerTask(TaskSettings taskSettings)
+        private WorkerTask(TaskSettings taskSettings, TaskMetadata metadata = null)
         {
             Status = TaskStatus.InQueue;
-            Info = new TaskInfo(taskSettings);
+            Info = new TaskInfo(taskSettings, metadata);
         }
 
         public static WorkerTask CreateHistoryTask(RecentTask recentTask)
@@ -142,7 +142,7 @@ namespace ShareX
 
         public static WorkerTask CreateImageUploaderTask(TaskMetadata metadata, TaskSettings taskSettings, string customFileName = null)
         {
-            WorkerTask task = new WorkerTask(taskSettings);
+            WorkerTask task = new WorkerTask(taskSettings, metadata);
             task.Info.Job = TaskJob.Job;
             task.Info.DataType = EDataType.Image;
 
@@ -159,7 +159,6 @@ namespace ShareX
                 task.Info.FileName = TaskHelpers.GetFileName(taskSettings, "bmp", metadata);
             }
 
-            task.Info.Metadata = metadata;
             task.Image = metadata.Image;
             return task;
         }
@@ -354,7 +353,6 @@ namespace ShareX
 
         private void ThreadDoWork()
         {
-            CreateTaskReferenceHelper();
             bool previewHandedOff = false;
 
             try
@@ -363,12 +361,18 @@ namespace ShareX
 
                 // For pure local jobs (not uploading, not deleting the file), disk write, file close,
                 // clipboard commit, and DoFileJobs/DoOCR have all finished synchronously inside DoThreadJob().
-                // Signal completion before preview UI dispatch and 51 MB bitmap teardown; NotifyFileSaved is idempotent.
+                // Signal completion before preview UI dispatch, background DIB prewarm, and 51 MB bitmap teardown;
+                // NotifyFileSaved is idempotent.
                 if (!StopRequested && !imageEditorOpenFailed && !Info.IsUploadJob &&
                     !string.IsNullOrEmpty(Info.FilePath) &&
                     (Info.TaskSettings.AfterCaptureJob & AfterCaptureTasks.DeleteFile) == 0)
                 {
                     Info?.Metadata?.NotifyFileSaved(Info.FilePath, lastClipboardCopied);
+                }
+
+                if (OperatingSystem.IsWindows())
+                {
+                    WindowsClipboard.FlushDeferredPrewarmDib();
                 }
 
                 previewHandedOff = OnImageReady();
@@ -420,6 +424,10 @@ namespace ShareX
                     ? Info.FilePath
                     : null;
                 Info?.Metadata?.NotifyFileSaved(notifyFilePath, lastClipboardCopied);
+                if (OperatingSystem.IsWindows())
+                {
+                    WindowsClipboard.FlushDeferredPrewarmDib();
+                }
                 ShareX.ScreenCaptureLib.Presentation.RegionCapture.RegionCaptureIntegration.NotifyPostCaptureSettled();
             }
 
@@ -436,8 +444,9 @@ namespace ShareX
             }
         }
 
-        private void CreateTaskReferenceHelper()
+        private void EnsureTaskReferenceHelper()
         {
+            if (taskReferenceHelper != null) return;
             taskReferenceHelper = new TaskReferenceHelper()
             {
                 DataType = Info.DataType,
@@ -516,6 +525,7 @@ namespace ShareX
 
             try
             {
+                EnsureTaskReferenceHelper();
                 if (!CheckUploadFilters(data, fileName))
                 {
                     switch (Info.UploadDestination)
@@ -1504,6 +1514,7 @@ namespace ShareX
                 return GetInvalidConfigResult(service);
             }
 
+            EnsureTaskReferenceHelper();
             uploader = service.CreateUploader(ApplicationState.UploadersConfig, taskReferenceHelper);
 
             if (uploader != null)
@@ -1595,6 +1606,7 @@ namespace ShareX
                 return GetInvalidConfigResult(service);
             }
 
+            EnsureTaskReferenceHelper();
             URLShortener urlShortener = service.CreateShortener(ApplicationState.UploadersConfig, taskReferenceHelper);
 
             if (urlShortener != null)
@@ -1616,6 +1628,7 @@ namespace ShareX
                     return GetInvalidConfigResult(service);
                 }
 
+                EnsureTaskReferenceHelper();
                 URLSharer urlSharer = service.CreateSharer(ApplicationState.UploadersConfig, taskReferenceHelper);
 
                 if (urlSharer != null)
@@ -1856,7 +1869,10 @@ namespace ShareX
                 }
             }
 
-            Info.FileName = Path.ChangeExtension(Info.FileName, "png");
+            if (Info.FileName == null || !Info.FileName.EndsWith(".png", StringComparison.OrdinalIgnoreCase))
+            {
+                Info.FileName = Path.ChangeExtension(Info.FileName, "png");
+            }
             string directFilePath;
             if (Info.Metadata is { HasPreResolvedFilePath: true })
             {
@@ -1871,23 +1887,23 @@ namespace ShareX
             void CommitClipboardHandles(WindowsClipboard.Intent intent, ref IntPtr dibH, int dibBytes, ref IntPtr pngH, int pngBytes)
             {
                 long tsClipCommit0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                bool copiedNow = false;
                 try
                 {
                     IntPtr takeDib = dibH;
                     IntPtr takePng = pngH;
                     dibH = IntPtr.Zero;
                     pngH = IntPtr.Zero;
+                    // Pass the DIB cache epoch captured on the allocating UI thread directly so PreparedClipboardImage
+                    // skips two redundant dibCacheLock acquisitions and preserves idle-trim invalidation on failure.
                     using ClipboardHelpers.PreparedClipboardImage prepared =
-                        ClipboardHelpers.CreateFromDirectDibAndPngHGlobals(
+                        ClipboardHelpers.CreateFromDirectDibAndPngHGlobalsWithEpoch(
                             directRing.Width, directRing.Height, Info.FileName,
-                            takeDib, dibBytes, takePng, pngBytes);
-                    // Preserve the DIB cache epoch captured on the allocating UI thread so idle trim invalidation
-                    // cannot be bypassed if clipboard commit fails on this worker thread.
-                    prepared.CacheEpoch = directRing.DibCacheEpoch;
-                    if (ClipboardHelpers.CommitPreparedImage(intent, prepared))
+                            takeDib, dibBytes, takePng, pngBytes, directRing.DibCacheEpoch);
+                    if (ClipboardHelpers.CommitPreparedImageCore(intent, prepared, deferPrewarm: true))
                     {
                         lastClipboardCopied = true;
-                        DebugHelper.WriteLine("Image copied to clipboard.");
+                        copiedNow = true;
                     }
                 }
                 catch (Exception clipEx)
@@ -1900,6 +1916,10 @@ namespace ShareX
                     {
                         Info.Metadata.ClipboardCommitMs = System.Diagnostics.Stopwatch
                             .GetElapsedTime(tsClipCommit0, System.Diagnostics.Stopwatch.GetTimestamp()).TotalMilliseconds;
+                    }
+                    if (copiedNow)
+                    {
+                        DebugHelper.WriteLine("Image copied to clipboard.");
                     }
                 }
             }
