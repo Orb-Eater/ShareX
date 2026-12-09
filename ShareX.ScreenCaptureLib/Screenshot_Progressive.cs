@@ -45,6 +45,9 @@ namespace ShareX.ScreenCaptureLib
             return CaptureRectangleNative(NativeMethods.GetDesktopWindow(), bounds, CaptureCursor, allowDxgi, sink, cursorDrawer);
         }
 
+        internal static long LastS21LogStartTimestamp { get; private set; }
+        internal static long LastS21LogEndTimestamp { get; private set; }
+
         public bool TryCaptureFullscreenDirectRing(FastPngWriter.DirectRingSession directRing, out bool cancelRequest) =>
             TryCaptureRectangleDirectRing(CaptureHelpers.GetScreenBounds(), directRing, out cancelRequest, out _);
 
@@ -122,15 +125,21 @@ namespace ShareX.ScreenCaptureLib
                     : null;
 
                 bool captured = DxgiDesktopCapturer.TryCaptureToDirectRingPng(bounds, out cancelRequest, out dxgiAcquireFailed, adapter, prepareCursor);
+                LastS21LogStartTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
                 if (captured)
                 {
-                    string dxgiDetail = DxgiDesktopCapturer.LastReadDetail;
+                    DxgiDesktopCapturer.LinkWork? readWork = DxgiDesktopCapturer.LastReadWork;
                     double readMs = System.Diagnostics.Stopwatch.GetElapsedTime(dxgiStart).TotalMilliseconds;
-                    if (readMs >= 20 || !string.IsNullOrEmpty(dxgiDetail))
+                    if (readMs >= 20 || readWork?.HasDetail == true)
                     {
-                        DebugHelper.WriteLine($"Screen capture read: DXGI direct ring, {readMs:0.0} ms" +
-                            $"{(string.IsNullOrEmpty(dxgiDetail) ? "" : " (" + dxgiDetail + ")")}.");
+                        System.Globalization.CultureInfo uiCulture = System.Globalization.CultureInfo.CurrentCulture;
+                        DebugHelper.WriteLineDeferred(() =>
+                        {
+                            string dxgiDetail = readWork?.Describe() ?? "";
+                            return string.Create(uiCulture, $"Screen capture read: DXGI direct ring, {readMs:0.0} ms{(string.IsNullOrEmpty(dxgiDetail) ? "" : " (" + dxgiDetail + ")")}.");
+                        });
                     }
+                    LastS21LogEndTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
                 }
                 return captured;
             }

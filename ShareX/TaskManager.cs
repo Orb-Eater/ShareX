@@ -29,6 +29,7 @@ using ShareX.Localization;
 using ShareX.UploadersLib;
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Linq;
 using System.Threading.Tasks;
@@ -102,7 +103,9 @@ namespace ShareX
                     task.UploadersConfigWindowRequested += Task_UploadersConfigWindowRequested;
                 }
 
+                if (task.Info?.Metadata != null) task.Info.Metadata.BeforeTaskAddedTimestamp = Stopwatch.GetTimestamp();
                 TaskAdded?.Invoke(task);
+                if (task.Info?.Metadata != null) task.Info.Metadata.AfterTaskAddedTimestamp = Stopwatch.GetTimestamp();
                 TaskCollectionChanged?.Invoke();
 
                 if (task.Status != TaskStatus.History)
