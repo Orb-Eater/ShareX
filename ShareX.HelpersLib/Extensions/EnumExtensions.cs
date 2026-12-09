@@ -73,15 +73,28 @@ namespace ShareX.HelpersLib
 
         public static string GetLocalizedDescription(this Enum value)
         {
-            string culture = System.Globalization.CultureInfo.CurrentUICulture.Name;
-            return LocalizedDescriptionCache.GetOrAdd((culture, value),
-                static key => key.Value.GetLocalizedDescription(Localization.Strings.ResourceManager));
+            return value.GetLocalizedDescription(System.Globalization.CultureInfo.CurrentUICulture);
+        }
+
+        public static string GetLocalizedDescription(this Enum value, System.Globalization.CultureInfo culture)
+        {
+            culture ??= System.Globalization.CultureInfo.CurrentUICulture;
+            return LocalizedDescriptionCache.GetOrAdd((culture.Name, value),
+                static (key, c) => key.Value.GetLocalizedDescription(Localization.Strings.ResourceManager, c),
+                culture);
         }
 
         public static string GetLocalizedDescription(this Enum value, ResourceManager resourceManager)
         {
+            return value.GetLocalizedDescription(resourceManager, null);
+        }
+
+        public static string GetLocalizedDescription(this Enum value, ResourceManager resourceManager, System.Globalization.CultureInfo culture)
+        {
             string resourceName = value.GetType().Name + "_" + value;
-            string description = resourceManager.GetString(resourceName);
+            string description = culture != null
+                ? resourceManager.GetString(resourceName, culture)
+                : resourceManager.GetString(resourceName);
 
             if (string.IsNullOrEmpty(description))
             {

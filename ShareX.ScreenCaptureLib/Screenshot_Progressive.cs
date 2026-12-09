@@ -51,7 +51,10 @@ namespace ShareX.ScreenCaptureLib
         public bool TryCaptureRectangleDirectRing(Rectangle bounds, FastPngWriter.DirectRingSession directRing, out bool cancelRequest) =>
             TryCaptureRectangleDirectRing(bounds, directRing, out cancelRequest, out _);
 
-        public unsafe bool TryCaptureRectangleDirectRing(Rectangle bounds, FastPngWriter.DirectRingSession directRing, out bool cancelRequest, out bool dxgiAcquireFailed)
+        public unsafe bool TryCaptureRectangleDirectRing(Rectangle bounds, FastPngWriter.DirectRingSession directRing, out bool cancelRequest, out bool dxgiAcquireFailed) =>
+            TryCaptureRectangleDirectRing(bounds, directRing, beforeBegin: null, out cancelRequest, out dxgiAcquireFailed);
+
+        internal unsafe bool TryCaptureRectangleDirectRing(Rectangle bounds, FastPngWriter.DirectRingSession directRing, Func<bool>? beforeBegin, out bool cancelRequest, out bool dxgiAcquireFailed)
         {
             cancelRequest = false;
             dxgiAcquireFailed = false;
@@ -72,7 +75,7 @@ namespace ShareX.ScreenCaptureLib
 
             Bitmap? cursorBmp = null;
             System.Runtime.InteropServices.GCHandle pinnedCursorHandle = default;
-            DirectRingPngSinkAdapter adapter = new(directRing);
+            DirectRingPngSinkAdapter adapter = new(directRing, beforeBegin);
             long dxgiStart = System.Diagnostics.Stopwatch.GetTimestamp();
             try
             {
@@ -139,7 +142,7 @@ namespace ShareX.ScreenCaptureLib
             }
         }
 
-        private sealed class DirectRingPngSinkAdapter(FastPngWriter.DirectRingSession session) : IDirectRingPngSink
+        private sealed class DirectRingPngSinkAdapter(FastPngWriter.DirectRingSession session, Func<bool>? beforeBegin = null) : IDirectRingPngSink
         {
             private sealed class CachedMonitorsPair(Rectangle[] source, FastPngWriter.PixelRect[] monitors)
             {
@@ -166,8 +169,18 @@ namespace ShareX.ScreenCaptureLib
                 return pair.Monitors;
             }
 
-            public bool TryBeginWithLayout(int width, int height, Rectangle[] sortedLocalMonitors, out int[] bandRowStarts, out int[] groupBandStarts, out int slotHeight) =>
-                session.TryBeginWithLayout(width, height, GetMonitors(sortedLocalMonitors), out bandRowStarts, out groupBandStarts, out slotHeight);
+            public bool TryBeginWithLayout(int width, int height, Rectangle[] sortedLocalMonitors, out int[] bandRowStarts, out int[] groupBandStarts, out int slotHeight)
+            {
+                if (beforeBegin != null && !beforeBegin())
+                {
+                    bandRowStarts = null!;
+                    groupBandStarts = null!;
+                    slotHeight = 0;
+                    return false;
+                }
+
+                return session.TryBeginWithLayout(width, height, GetMonitors(sortedLocalMonitors), out bandRowStarts, out groupBandStarts, out slotHeight);
+            }
 
             public void PrewarmWorkerState(ref object? workerState, int workerIndex, int workerCount, Rectangle[] sortedLocalMonitors, ref int mappedGroupCount)
             {

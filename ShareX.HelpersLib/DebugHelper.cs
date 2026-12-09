@@ -54,6 +54,20 @@ namespace ShareX.HelpersLib
             WriteLine(string.Format(format, args));
         }
 
+        public static void WriteLineDeferred(Func<string> messageFactory)
+        {
+            if (messageFactory == null) return;
+
+            if (Logger != null)
+            {
+                Logger.WriteLineDeferred(messageFactory);
+            }
+            else
+            {
+                Debug.WriteLine(messageFactory());
+            }
+        }
+
         public static void WriteException(string exception, string message = "Exception")
         {
             if (Logger != null)

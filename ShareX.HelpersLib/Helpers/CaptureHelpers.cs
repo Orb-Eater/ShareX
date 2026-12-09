@@ -68,29 +68,27 @@ namespace ShareX.HelpersLib
             public uint dwFlags;
         }
 
-        private delegate bool MonitorEnumDelegate(IntPtr hMonitor, IntPtr hdcMonitor, IntPtr lprcMonitor, IntPtr dwData);
-
         [System.Runtime.InteropServices.DllImport("user32.dll")]
-        [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
-        private static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, MonitorEnumDelegate lpfnEnum, IntPtr dwData);
+        private static unsafe extern int EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, IntPtr, int> lpfnEnum, IntPtr dwData);
 
         [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "GetMonitorInfoW")]
-        [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
-        private static extern bool GetMonitorInfoBasic(IntPtr hMonitor, ref WIN32_MONITORINFO lpmi);
+        private static unsafe extern int GetMonitorInfoW(IntPtr hMonitor, WIN32_MONITORINFO* lpmi);
 
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         private static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
 
         private const uint MONITOR_DEFAULTTOPRIMARY = 1;
 
-        private static bool TryGetWin32MonitorRect(Point point, bool workingArea, out Rectangle rect)
+        internal static volatile bool ForceWin32WorkingAreaFailureForTesting;
+
+        private static unsafe bool TryGetWin32MonitorRect(Point point, bool workingArea, out Rectangle rect)
         {
             rect = Rectangle.Empty;
             if (!OperatingSystem.IsWindows()) return false;
             IntPtr hMon = MonitorFromPoint(new POINT(point.X, point.Y), MONITOR_DEFAULTTOPRIMARY);
             if (hMon == IntPtr.Zero) return false;
-            WIN32_MONITORINFO mi = new() { cbSize = System.Runtime.CompilerServices.Unsafe.SizeOf<WIN32_MONITORINFO>() };
-            if (!GetMonitorInfoBasic(hMon, ref mi)) return false;
+            WIN32_MONITORINFO mi = new() { cbSize = sizeof(WIN32_MONITORINFO) };
+            if (GetMonitorInfoW(hMon, &mi) == 0) return false;
             RECT r = workingArea ? mi.rcWork : mi.rcMonitor;
             int w = r.Right - r.Left;
             int h = r.Bottom - r.Top;
@@ -99,54 +97,73 @@ namespace ShareX.HelpersLib
             return true;
         }
 
-        private struct WorkingAreaUnionState
+        internal struct WorkingAreaUnionState
         {
             public int HasAny;
             public int Left, Top, Right, Bottom;
         }
 
-        [ThreadStatic]
-        private static WorkingAreaUnionState _workingAreaState;
-
-        private static readonly MonitorEnumDelegate WorkingAreaEnumProc = CollectWorkingAreaMonitor;
-
-        private static bool CollectWorkingAreaMonitor(IntPtr hMon, IntPtr hdcMonitor, IntPtr lprcMonitor, IntPtr dwData)
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        internal static void AccumulateWorkingAreaRect(ref WorkingAreaUnionState st, RECT w)
         {
-            WIN32_MONITORINFO mi = new() { cbSize = System.Runtime.CompilerServices.Unsafe.SizeOf<WIN32_MONITORINFO>() };
-            if (GetMonitorInfoBasic(hMon, ref mi))
+            if (w.Right > w.Left && w.Bottom > w.Top)
             {
-                RECT w = mi.rcWork;
-                if (w.Right > w.Left && w.Bottom > w.Top)
+                if (st.HasAny == 0)
                 {
-                    ref WorkingAreaUnionState st = ref _workingAreaState;
-                    if (st.HasAny == 0)
-                    {
-                        st.Left = w.Left; st.Top = w.Top; st.Right = w.Right; st.Bottom = w.Bottom;
-                        st.HasAny = 1;
-                    }
-                    else
-                    {
-                        if (w.Left < st.Left) st.Left = w.Left;
-                        if (w.Top < st.Top) st.Top = w.Top;
-                        if (w.Right > st.Right) st.Right = w.Right;
-                        if (w.Bottom > st.Bottom) st.Bottom = w.Bottom;
-                    }
+                    st.Left = w.Left;
+                    st.Top = w.Top;
+                    st.Right = w.Right;
+                    st.Bottom = w.Bottom;
+                    st.HasAny = 1;
+                }
+                else
+                {
+                    if (w.Left < st.Left) st.Left = w.Left;
+                    if (w.Top < st.Top) st.Top = w.Top;
+                    if (w.Right > st.Right) st.Right = w.Right;
+                    if (w.Bottom > st.Bottom) st.Bottom = w.Bottom;
                 }
             }
-            return true;
+        }
+
+        [System.Runtime.InteropServices.UnmanagedCallersOnly(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
+        private static unsafe int CollectWorkingAreaMonitor(IntPtr hMon, IntPtr hdcMonitor, IntPtr lprcMonitor, IntPtr dwData)
+        {
+            if (dwData != IntPtr.Zero)
+            {
+                WIN32_MONITORINFO mi = new() { cbSize = sizeof(WIN32_MONITORINFO) };
+                if (GetMonitorInfoW(hMon, &mi) != 0)
+                {
+                    AccumulateWorkingAreaRect(ref *(WorkingAreaUnionState*)dwData, mi.rcWork);
+                }
+            }
+            return 1;
+        }
+
+        internal static unsafe bool TryGetScreenWorkingAreaWin32(out Rectangle rect)
+        {
+            rect = Rectangle.Empty;
+            if (!OperatingSystem.IsWindows() || ForceWin32WorkingAreaFailureForTesting)
+            {
+                return false;
+            }
+
+            WorkingAreaUnionState st = default;
+            int ok = EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, &CollectWorkingAreaMonitor, (IntPtr)(&st));
+            if (ok != 0 && st.HasAny != 0)
+            {
+                rect = new Rectangle(st.Left, st.Top, st.Right - st.Left, st.Bottom - st.Top);
+                return true;
+            }
+
+            return false;
         }
 
         public static Rectangle GetScreenWorkingArea()
         {
-            if (OperatingSystem.IsWindows())
+            if (TryGetScreenWorkingAreaWin32(out Rectangle rect))
             {
-                _workingAreaState = default;
-                bool ok = EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, WorkingAreaEnumProc, IntPtr.Zero);
-                WorkingAreaUnionState st = _workingAreaState;
-                if (ok && st.HasAny != 0)
-                {
-                    return new Rectangle(st.Left, st.Top, st.Right - st.Left, st.Bottom - st.Top);
-                }
+                return rect;
             }
 
             return ShareX.AvaloniaUI.Integration.DesktopServices.Run(() =>

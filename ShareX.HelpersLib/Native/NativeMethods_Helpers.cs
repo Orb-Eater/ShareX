@@ -321,16 +321,43 @@ namespace ShareX.HelpersLib
             return result;
         }
 
-        public static bool IsDWMEnabled()
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        internal static bool InterpretDwmCompositionResult(int hr, int enabled)
         {
-            return Helpers.IsWindowsVistaOrGreater() && DwmIsCompositionEnabled();
+            if (hr < 0)
+            {
+                Marshal.ThrowExceptionForHR(hr);
+            }
+
+            return enabled != 0;
         }
 
-        public static bool GetExtendedFrameBounds(IntPtr handle, out Rectangle rectangle)
+        public static unsafe bool IsDWMEnabled()
         {
-            int result = DwmGetWindowAttribute(handle, (int)DWMWINDOWATTRIBUTE.DWMWA_EXTENDED_FRAME_BOUNDS, out RECT rect, Marshal.SizeOf(typeof(RECT)));
+            if (!Helpers.IsWindowsVistaOrGreater())
+            {
+                return false;
+            }
+
+            int enabled = 0;
+            int hr = DwmIsCompositionEnabledNative(&enabled);
+            return InterpretDwmCompositionResult(hr, enabled);
+        }
+
+        public static unsafe bool GetExtendedFrameBounds(IntPtr handle, out Rectangle rectangle)
+        {
+            RECT rect = default;
+            int result = DwmGetWindowAttributeRectNative(handle, (int)DWMWINDOWATTRIBUTE.DWMWA_EXTENDED_FRAME_BOUNDS, &rect, sizeof(RECT));
             rectangle = rect;
             return result == 0;
+        }
+
+        internal static unsafe bool TryGetWindowProcessId(IntPtr hWnd, out uint processId)
+        {
+            uint pid = 0;
+            bool ok = GetWindowThreadProcessIdNative(hWnd, &pid) != 0;
+            processId = pid;
+            return ok;
         }
 
         public static bool GetNCRenderingEnabled(IntPtr handle)

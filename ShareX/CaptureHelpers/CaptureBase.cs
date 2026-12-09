@@ -278,6 +278,17 @@ namespace ShareX
                 return metadata;
             }
 
+            PopulateMetadata(metadata, handle, insideRect, ignoreProcess);
+            return metadata;
+        }
+
+        protected static void PopulateMetadata(TaskMetadata metadata, IntPtr handle, Rectangle insideRect, string ignoreProcess)
+        {
+            if (metadata == null || handle == IntPtr.Zero)
+            {
+                return;
+            }
+
             WindowInfo windowInfo = new WindowInfo(handle);
 
             // Check geometry containment first so multi-monitor fullscreen captures skip OpenProcess/QueryFullProcessImageName
@@ -291,8 +302,6 @@ namespace ShareX
                     metadata.WindowTitle = windowInfo.Text;
                 }
             }
-
-            return metadata;
         }
     }
 }

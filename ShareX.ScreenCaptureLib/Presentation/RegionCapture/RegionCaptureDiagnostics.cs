@@ -53,10 +53,12 @@ internal static class RegionCaptureDiagnostics
         Interlocked.CompareExchange(ref _activeSink, sink, null);
 
     /// <summary>A capture hotkey was pressed: a capture starting within 2 s counts its time from this moment.</summary>
-    public static void NoteHotkey()
+    public static void NoteHotkey() => NoteHotkey(wantMark: true);
+
+    public static void NoteHotkey(bool wantMark)
     {
         // Taken before the timestamp, so the counters cover all of the hotkey's time.
-        Volatile.Write(ref _pendingHotkeyMark, Volatile.Read(ref _activeSink) != null ? ResourceMark.Take() : null);
+        Volatile.Write(ref _pendingHotkeyMark, wantMark && Volatile.Read(ref _activeSink) != null ? ResourceMark.Take() : null);
         Volatile.Write(ref _pendingHotkeyTimestamp, Stopwatch.GetTimestamp());
     }
 

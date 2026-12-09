@@ -91,13 +91,21 @@ internal sealed class MainForm
         DebugHelper.WriteLine("HotkeyManager started.");
     }
 
-    private async void HandleHotkeys(HotkeySettings hotkeySetting)
+    private void HandleHotkeys(HotkeySettings hotkeySetting)
     {
-        ShareX.ScreenCaptureLib.Presentation.RegionCapture.RegionCaptureIntegration.NoteHotkey();
-        IdleMemoryCoordinator.Wake(forCapture: IdleMemoryCoordinator.IsCaptureJob(hotkeySetting.TaskSettings.Job));
+        HotkeyType job = hotkeySetting.TaskSettings.Job;
+        bool wantMark = job is not (HotkeyType.PrintScreen or HotkeyType.ActiveWindow or HotkeyType.ActiveMonitor or HotkeyType.CustomRegion or HotkeyType.CustomWindow);
+        ShareX.ScreenCaptureLib.Presentation.RegionCapture.RegionCaptureIntegration.NoteHotkey(wantMark);
+        IdleMemoryCoordinator.Wake(forCapture: IdleMemoryCoordinator.IsCaptureJob(job));
         DebugHelper.WriteLine("Hotkey triggered. " + hotkeySetting);
-        await TaskHelpers.ExecuteJob(hotkeySetting.TaskSettings);
+        Task task = TaskHelpers.ExecuteJob(hotkeySetting.TaskSettings);
+        if (!task.IsCompletedSuccessfully)
+        {
+            ObserveHotkeyTask(task);
+        }
     }
+
+    private static async void ObserveHotkeyTask(Task task) => await task;
 
     internal void ExitApplication() => _hotkeyHost.Close();
 

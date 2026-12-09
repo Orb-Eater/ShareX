@@ -246,8 +246,7 @@ namespace ShareX
                 }
                 else
                 {
-                    safeTaskSettings = taskSettings.CloneSafe();
-                    safeTaskSettings.SetDefaultSettings(useFastClone: true);
+                    safeTaskSettings = taskSettings.CloneSafeEffective(ApplicationState.DefaultTaskSettings);
                 }
             }
             else if (taskSettings.IsUsingDefaultSettings && ApplicationState.DefaultTaskSettings != null)
@@ -276,6 +275,56 @@ namespace ShareX
             clone.ToolsSettings = ToolsSettings?.CloneSafe();
             clone.AdvancedSettings = AdvancedSettings?.CloneSafe();
             if (ExternalPrograms != null) clone.ExternalPrograms = CloneExternalProgramsList(ExternalPrograms);
+            if (WatchFolderList != null) clone.WatchFolderList = new List<WatchFolderSettings>(WatchFolderList);
+            return clone;
+        }
+
+        internal TaskSettings CloneSafeEffective(TaskSettings def)
+        {
+            TaskSettings clone = (TaskSettings)MemberwiseClone();
+
+            if (def != null)
+            {
+                if (UseDefaultAfterCaptureJob)
+                {
+                    clone.AfterCaptureJob = def.AfterCaptureJob;
+                }
+
+                if (UseDefaultAfterUploadJob)
+                {
+                    clone.AfterUploadJob = def.AfterUploadJob;
+                }
+
+                if (UseDefaultDestinations)
+                {
+                    clone.ImageDestination = def.ImageDestination;
+                    clone.ImageFileDestination = def.ImageFileDestination;
+                    clone.TextDestination = def.TextDestination;
+                    clone.TextFileDestination = def.TextFileDestination;
+                    clone.FileDestination = def.FileDestination;
+                    clone.URLShortenerDestination = def.URLShortenerDestination;
+                    clone.URLSharingServiceDestination = def.URLSharingServiceDestination;
+                }
+
+                clone.GeneralSettings = (UseDefaultGeneralSettings ? def.GeneralSettings : GeneralSettings)?.CloneSafe();
+                clone.ImageSettings = (UseDefaultImageSettings ? def.ImageSettings : ImageSettings)?.CloneSafe();
+                clone.CaptureSettings = (UseDefaultCaptureSettings ? def.CaptureSettings : CaptureSettings)?.CloneSafe();
+                clone.UploadSettings = (UseDefaultUploadSettings ? def.UploadSettings : UploadSettings)?.CloneSafe();
+                clone.ExternalPrograms = CloneExternalProgramsList(UseDefaultActions ? def.ExternalPrograms : ExternalPrograms);
+                clone.ToolsSettings = (UseDefaultToolsSettings ? def.ToolsSettings : ToolsSettings)?.CloneSafe();
+                clone.AdvancedSettings = (UseDefaultAdvancedSettings ? def.AdvancedSettings : AdvancedSettings)?.CloneSafe();
+            }
+            else
+            {
+                clone.GeneralSettings = GeneralSettings?.CloneSafe();
+                clone.ImageSettings = ImageSettings?.CloneSafe();
+                clone.CaptureSettings = CaptureSettings?.CloneSafe();
+                clone.UploadSettings = UploadSettings?.CloneSafe();
+                clone.ExternalPrograms = CloneExternalProgramsList(ExternalPrograms);
+                clone.ToolsSettings = ToolsSettings?.CloneSafe();
+                clone.AdvancedSettings = AdvancedSettings?.CloneSafe();
+            }
+
             if (WatchFolderList != null) clone.WatchFolderList = new List<WatchFolderSettings>(WatchFolderList);
             return clone;
         }
