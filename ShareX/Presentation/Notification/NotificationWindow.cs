@@ -306,6 +306,15 @@ public partial class NotificationWindow : Window
         PreviewImage.IsVisible = true;
         PreviewImage.Clip = new RectangleGeometry(
             new Rect(0, 0, PreviewImage.Width, PreviewImage.Height), 3, 3);
+
+        // Once the scaled toast preview is built and a saved file backs click actions (UsesImageInMemory checks
+        // string.IsNullOrWhiteSpace(config.FilePath)), release the full-resolution source bitmap immediately
+        // instead of pinning ~51 MB alive for the entire toast duration.
+        if (!string.IsNullOrWhiteSpace(config.FilePath) && config.Image != null)
+        {
+            config.Image.Dispose();
+            config.Image = null;
+        }
     }
 
     private void ApplyContent(NotificationWindowConfig config)

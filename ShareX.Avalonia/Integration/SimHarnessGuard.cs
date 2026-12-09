@@ -236,25 +236,30 @@ public static class SimHarnessGuard
     public static bool TryCommitVirtualClipboardImageHGlobal(uint expectedSequence, ref IntPtr pngHGlobal, int pngByteLength, string formats, long totalBytes)
     {
         if (pngHGlobal == IntPtr.Zero || pngByteLength <= 0) return false;
+        IntPtr oldPngToFree = IntPtr.Zero;
         lock (ClipboardLock)
         {
             if (unchecked((uint)Volatile.Read(ref _clipboardVirtualSequence)) != expectedSequence)
             {
                 return false;
             }
-            FreeVirtualPngHGlobalLocked();
-            _virtualClipboardText = null;
-            _virtualClipboardPng = null;
+            oldPngToFree = _virtualClipboardPngHGlobal;
             _virtualClipboardPngHGlobal = pngHGlobal;
             _virtualClipboardPngHGlobalLength = pngByteLength;
             pngHGlobal = IntPtr.Zero;
+            _virtualClipboardText = null;
+            _virtualClipboardPng = null;
             _virtualClipboardFiles = null;
             _lastVirtualClipboardFormats = formats ?? "";
             _lastVirtualClipboardBytes = totalBytes;
             Interlocked.Increment(ref _clipboardVirtualWriteCount);
             Interlocked.Increment(ref _clipboardVirtualSequence);
-            return true;
         }
+        if (oldPngToFree != IntPtr.Zero)
+        {
+            GlobalFree(oldPngToFree);
+        }
+        return true;
     }
 
     public static byte[]? VirtualClipboardGetImage()

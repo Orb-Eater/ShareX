@@ -735,7 +735,7 @@ public static unsafe class FastPngWriter
 
         public void Return(byte* ptr, int capacity)
         {
-            if (ptr == null) return;
+            if (ptr == null || capacity <= 0) return;
             int shift = BitOperations.Log2((uint)Math.Max(1, capacity));
             if ((1 << shift) != capacity || shift < MinBucketShift || shift > MaxBucketShift)
             {
@@ -771,6 +771,7 @@ public static unsafe class FastPngWriter
                     byte* ptr = results[i].Data;
                     if (ptr == null) continue;
                     int capacity = results[i].DataCapacity;
+                    if (capacity <= 0) continue;
                     int shift = BitOperations.Log2((uint)Math.Max(1, capacity));
                     if (!_retired && (1 << shift) == capacity && shift >= MinBucketShift && shift <= MaxBucketShift &&
                         _pooledBytes + capacity <= MaxPooledBytes)
@@ -1248,6 +1249,7 @@ public static unsafe class FastPngWriter
             int localGateWaiters = 0;
             Exception localFailure = null;
             object gate = liveSession != null ? liveSession.Gate : new object();
+            CompactArena compactArena = allocClipboardHGlobal ? new CompactArena(buffers) : null;
             IntPtr dibPixelsPtrInt = (IntPtr)liveDibPixelsBase;
             int dibRowStride = dibStride;
 
@@ -1302,6 +1304,7 @@ public static unsafe class FastPngWriter
             void BandWorker()
             {
                 WorkerBandContext workerCtx = null;
+                CompactCursor workerCursor = default;
                 try
                 {
                     int index;
@@ -1318,7 +1321,7 @@ public static unsafe class FastPngWriter
                             int first = checked((int)((long)height * index / bandCount));
                             int end = checked((int)((long)height * (index + 1) / bandCount));
                             results[index] = EncodeBand(buffers, workerCtx, pixels, rowBytes, width, height, bpp, first, end, blueFirst, filter, level, strategy,
-                                first: index == 0, last: index == bandCount - 1, zlibFlags, (byte*)dibPixelsPtrInt, dibRowStride);
+                                first: index == 0, last: index == bandCount - 1, zlibFlags, (byte*)dibPixelsPtrInt, dibRowStride, compactArena, &workerCursor);
                             Interlocked.Exchange(ref bandReady[index], 1);
                             if (index <= ReadWaitingBand() && ReadGateWaiters() > 0)
                             {
@@ -1352,6 +1355,8 @@ public static unsafe class FastPngWriter
             }
 
             WorkerBandContext callerCtx = null;
+            CompactCursor* callerCursor = stackalloc CompactCursor[1];
+            callerCursor[0] = default;
             void WaitBandReady(int i)
             {
                 SetWaitingBand(i);
@@ -1374,7 +1379,7 @@ public static unsafe class FastPngWriter
                             int first = checked((int)((long)height * steal / bandCount));
                             int end = checked((int)((long)height * (steal + 1) / bandCount));
                             results[steal] = EncodeBand(buffers, callerCtx, pixels, rowBytes, width, height, bpp, first, end, blueFirst, filter, level, strategy,
-                                first: steal == 0, last: steal == bandCount - 1, zlibFlags, (byte*)dibPixelsPtrInt, dibRowStride);
+                                first: steal == 0, last: steal == bandCount - 1, zlibFlags, (byte*)dibPixelsPtrInt, dibRowStride, compactArena, callerCursor);
                             Interlocked.Exchange(ref bandReady[steal], 1);
                             continue;
                         }
@@ -1401,7 +1406,7 @@ public static unsafe class FastPngWriter
                             int first = checked((int)((long)height * steal / bandCount));
                             int end = checked((int)((long)height * (steal + 1) / bandCount));
                             results[steal] = EncodeBand(buffers, callerCtx, pixels, rowBytes, width, height, bpp, first, end, blueFirst, filter, level, strategy,
-                                first: steal == 0, last: steal == bandCount - 1, zlibFlags, (byte*)dibPixelsPtrInt, dibRowStride);
+                                first: steal == 0, last: steal == bandCount - 1, zlibFlags, (byte*)dibPixelsPtrInt, dibRowStride, compactArena, callerCursor);
                             Interlocked.Exchange(ref bandReady[steal], 1);
                             continue;
                         }
@@ -1412,7 +1417,7 @@ public static unsafe class FastPngWriter
                             int first = checked((int)((long)height * i / bandCount));
                             int end = checked((int)((long)height * (i + 1) / bandCount));
                             results[i] = EncodeBand(buffers, callerCtx, pixels, rowBytes, width, height, bpp, first, end, blueFirst, filter, level, strategy,
-                                first: i == 0, last: i == bandCount - 1, zlibFlags, (byte*)dibPixelsPtrInt, dibRowStride);
+                                first: i == 0, last: i == bandCount - 1, zlibFlags, (byte*)dibPixelsPtrInt, dibRowStride, compactArena, callerCursor);
                             Interlocked.Exchange(ref bandReady[i], 1);
                             return;
                         }
@@ -1717,6 +1722,7 @@ public static unsafe class FastPngWriter
                 }
                 liveSession?.ClearAfterWorkersExited();
                 liveWorkersCleared = true;
+                compactArena?.Dispose();
 
                 // Unlock CF_DIB only AFTER every worker has exited.
                 if (liveDibLocked && liveDibHandle != IntPtr.Zero)
@@ -2167,11 +2173,103 @@ public static unsafe class FastPngWriter
         }
     }
 
-    // Per-worker reusable native scratch buffers + FastDeflateEncoder state so each thread keeps its
-    // working set L2-hot across stolen bands without per-band pool lock traffic or cold page-fault storms.
+    // Session-owned bump-allocator for compressed Band payloads on save+clipboard captures.
+    // Replaces up to 164 per-band NativeBufferPool locks and power-of-2 bucket rounding waste with ~16 256 KB
+    // chunk rents, freed strictly after all workers exit and clipboard PNG assembly finishes (zero UAF risk).
+    internal struct CompactCursor
+    {
+        public byte* Ptr;
+        public int Remaining;
+    }
+
+    internal sealed class CompactArena(NativeBufferPool pool) : IDisposable
+    {
+        private const int ChunkBytes = 256 * 1024;
+        private readonly object _sync = new();
+        private readonly List<(IntPtr Ptr, int Cap)> _chunks = new(16);
+        private bool _disposed;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public byte* Alloc(ref CompactCursor cursor, int minBytes, out int ownedCapacity)
+        {
+            int size = Math.Max(1, minBytes);
+            if (size > (ChunkBytes >> 1))
+            {
+                return pool.Rent(size, out ownedCapacity);
+            }
+            int aligned = (size + 7) & ~7;
+            if (cursor.Remaining < aligned)
+            {
+                Refill(ref cursor, aligned);
+            }
+            byte* p = cursor.Ptr;
+            cursor.Ptr += aligned;
+            cursor.Remaining -= aligned;
+            ownedCapacity = 0; // owned by this CompactArena, not NativeBufferPool directly
+            return p;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void Refill(ref CompactCursor cursor, int minAligned)
+        {
+            byte* chunk = pool.Rent(Math.Max(ChunkBytes, minAligned), out int cap);
+            lock (_sync)
+            {
+                if (_disposed)
+                {
+                    pool.Return(chunk, cap);
+                    throw new ObjectDisposedException(nameof(CompactArena));
+                }
+                _chunks.Add(((IntPtr)chunk, cap));
+            }
+            cursor.Ptr = chunk;
+            cursor.Remaining = cap;
+        }
+
+        public void Dispose()
+        {
+            List<(IntPtr Ptr, int Cap)> toReturn = null;
+            lock (_sync)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                if (_chunks.Count > 0)
+                {
+                    toReturn = new List<(IntPtr, int)>(_chunks);
+                    _chunks.Clear();
+                }
+            }
+            if (toReturn != null)
+            {
+                for (int i = 0; i < toReturn.Count; i++)
+                {
+                    pool.Return((byte*)toReturn[i].Ptr, toReturn[i].Cap);
+                }
+            }
+        }
+    }
+
+    // Per-worker reusable native scratch buffers + FastDeflateEncoder state backed by a single contiguous
+    // 64-byte-aligned AllocZeroed virtual slab (768.25 KB > 512 KB -> direct VirtualAlloc, lazy OS demand-zero
+    // pages, skips Win32 NT heap lock and redundant 64 KB Hash2 clear on band 0).
     internal sealed class WorkerBandContext : IDisposable
     {
+        private const int SlabHash2Offset = 0;
+        private const int SlabHash2Size = FastDeflateEncoder.Hash2ByteLength;            // 65,536 B (64 KB)
+        private const int SlabSeqsOffset = SlabHash2Offset + SlabHash2Size;
+        private const int SlabSeqsSize = FastDeflateEncoder.InitialSeqByteLength;        // 131,072 B (128 KB)
+        private const int SlabRowsOffset = SlabSeqsOffset + SlabSeqsSize;
+        private const int SlabRowsSize = 65536;                                          // 65,536 B (64 KB, covers up to 8K RGBA)
+        private const int SlabFilteredOffset = SlabRowsOffset + SlabRowsSize;
+        private const int SlabFilteredSize = 262144;                                     // 262,144 B (256 KB)
+        private const int SlabTempOutOffset = SlabFilteredOffset + SlabFilteredSize;
+        // GetMaxCompressedLength(262,140) = 262,299 B (155 B over 256 KB); round up to 64 B alignment.
+        private const int SlabTempOutSize = 262336;
+        private const int SlabTotalBytes = SlabTempOutOffset + SlabTempOutSize;          // 786,624 B
+
         private readonly NativeBufferPool _pool;
+        private void* _slabRaw;
+        private byte* _slabBase;
         private byte* _rows;
         private int _rowsCap;
         private byte* _filtered;
@@ -2179,9 +2277,30 @@ public static unsafe class FastPngWriter
         private byte* _tempOut;
         private int _tempOutCap;
         private FastDeflateEncoder.WorkerScratch _deflateScratch;
-        private object _deflatePoolToken;
+        private int _disposed;
 
-        public WorkerBandContext(NativeBufferPool pool) => _pool = pool;
+        public WorkerBandContext(NativeBufferPool pool)
+        {
+            _pool = pool;
+            // NativeMemory.AllocZeroed guarantees 16-byte alignment on Windows x64; pad +64 B and align to 64 B.
+            void* raw = NativeMemory.AllocZeroed((nuint)(SlabTotalBytes + 64));
+            byte* aligned = (byte*)(((nuint)raw + 63u) & ~(nuint)63u);
+            _slabRaw = raw;
+            _slabBase = aligned;
+            _rows = aligned + SlabRowsOffset;
+            _rowsCap = SlabRowsSize;
+            _filtered = aligned + SlabFilteredOffset;
+            _filteredCap = SlabFilteredSize;
+            _tempOut = aligned + SlabTempOutOffset;
+            _tempOutCap = SlabTempOutSize;
+            _deflateScratch = new FastDeflateEncoder.WorkerScratch(
+                aligned + SlabHash2Offset,
+                aligned + SlabSeqsOffset,
+                SlabSeqsSize / sizeof(FastDeflateEncoder.Seq));
+        }
+
+        private bool IsSlabPointer(byte* ptr) =>
+            _slabBase != null && ptr >= _slabBase && ptr < _slabBase + SlabTotalBytes;
 
         public byte* EnsureRows(int minLength) => EnsureBuffer(ref _rows, ref _rowsCap, minLength);
         public byte* EnsureFiltered(int minLength) => EnsureBuffer(ref _filtered, ref _filteredCap, minLength);
@@ -2192,10 +2311,7 @@ public static unsafe class FastPngWriter
             return p;
         }
 
-        public FastDeflateEncoder.WorkerScratch EnsureDeflateScratch()
-        {
-            return _deflateScratch ??= FastDeflateEncoder.RentScratch(out _deflatePoolToken);
-        }
+        public FastDeflateEncoder.WorkerScratch EnsureDeflateScratch() => _deflateScratch;
 
         private byte* EnsureBuffer(ref byte* ptr, ref int cap, int minLength)
         {
@@ -2205,33 +2321,72 @@ public static unsafe class FastPngWriter
             byte* next = _pool.Rent(minLength, out int nextCap);
             ptr = next;
             cap = nextCap;
-            if (old != null) _pool.Return(old, oldCap);
+            if (old != null && !IsSlabPointer(old)) _pool.Return(old, oldCap);
             return next;
         }
 
         public void TrimOversized(int maxRetainedBytes = 2 * 1024 * 1024)
         {
-            if (_rows != null && _rowsCap > maxRetainedBytes) { _pool.Return(_rows, _rowsCap); _rows = null; _rowsCap = 0; }
-            if (_filtered != null && _filteredCap > maxRetainedBytes) { _pool.Return(_filtered, _filteredCap); _filtered = null; _filteredCap = 0; }
-            if (_tempOut != null && _tempOutCap > maxRetainedBytes) { _pool.Return(_tempOut, _tempOutCap); _tempOut = null; _tempOutCap = 0; }
+            if (_slabBase == null) return;
+            if (_rows != null && !IsSlabPointer(_rows) && _rowsCap > maxRetainedBytes)
+            {
+                _pool.Return(_rows, _rowsCap);
+                _rows = _slabBase + SlabRowsOffset;
+                _rowsCap = SlabRowsSize;
+            }
+            if (_filtered != null && !IsSlabPointer(_filtered) && _filteredCap > maxRetainedBytes)
+            {
+                _pool.Return(_filtered, _filteredCap);
+                _filtered = _slabBase + SlabFilteredOffset;
+                _filteredCap = SlabFilteredSize;
+            }
+            if (_tempOut != null && !IsSlabPointer(_tempOut) && _tempOutCap > maxRetainedBytes)
+            {
+                _pool.Return(_tempOut, _tempOutCap);
+                _tempOut = _slabBase + SlabTempOutOffset;
+                _tempOutCap = SlabTempOutSize;
+            }
+        }
+
+        private void DisposeCore()
+        {
+            if (_deflateScratch != null)
+            {
+                _deflateScratch.Dispose(); // frees only Hash3 / grown Seqs, never slab memory
+                _deflateScratch = null;
+            }
+            if (_rows != null && !IsSlabPointer(_rows)) _pool.Return(_rows, _rowsCap);
+            _rows = null; _rowsCap = 0;
+            if (_filtered != null && !IsSlabPointer(_filtered)) _pool.Return(_filtered, _filteredCap);
+            _filtered = null; _filteredCap = 0;
+            if (_tempOut != null && !IsSlabPointer(_tempOut)) _pool.Return(_tempOut, _tempOutCap);
+            _tempOut = null; _tempOutCap = 0;
+            if (_slabRaw != null)
+            {
+                NativeMemory.Free(_slabRaw);
+                _slabRaw = null;
+                _slabBase = null;
+            }
+        }
+
+        ~WorkerBandContext()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0) DisposeCore();
         }
 
         public void Dispose()
         {
-            if (_rows != null) { _pool.Return(_rows, _rowsCap); _rows = null; _rowsCap = 0; }
-            if (_filtered != null) { _pool.Return(_filtered, _filteredCap); _filtered = null; _filteredCap = 0; }
-            if (_tempOut != null) { _pool.Return(_tempOut, _tempOutCap); _tempOut = null; _tempOutCap = 0; }
-            if (_deflateScratch != null)
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
             {
-                FastDeflateEncoder.ReturnScratch(_deflatePoolToken, _deflateScratch);
-                _deflateScratch = null;
-                _deflatePoolToken = null;
+                DisposeCore();
+                GC.SuppressFinalize(this);
             }
         }
     }
 
     private static Band EncodeBand(NativeBufferPool buffers, WorkerBandContext ctx, byte* pixels, int rowBytes, int width, int totalHeight, int bpp, int firstRow, int endRow, bool blueFirst,
-        FastPngFilter filter, int level, ZLibCompressionStrategy strategy, bool first, bool last, byte zlibFlags, byte* dibPixelsBase, int dibStride)
+        FastPngFilter filter, int level, ZLibCompressionStrategy strategy, bool first, bool last, byte zlibFlags, byte* dibPixelsBase, int dibStride,
+        CompactArena compactArena = null, CompactCursor* arenaCursor = null)
     {
         int rowCount = checked(endRow - firstRow);
         int stride = checked(width * bpp);
@@ -2263,6 +2418,10 @@ public static unsafe class FastPngWriter
             byte* filteredBuf = ctx.EnsureFiltered(rawLength);
             uint adlerA = 1, adlerB = 0;
             int outOffset = 0;
+            long upFastLimit = stride >= 6144 ? stride + (stride >> 1) : (stride >> 2);
+            int prevFilter = 2;
+            long prevUpSum = 0;
+            bool bandAllZeroUp = true;
             for (int y = firstRow; y < endRow; y++)
             {
                 byte* srcRow = pixels + checked((long)y * rowBytes);
@@ -2288,12 +2447,14 @@ public static unsafe class FastPngWriter
                 }
 
                 byte* target = filteredBuf + outOffset;
-                long upFastLimit = stride >= 6144 ? stride + (stride >> 1) : (stride >> 2);
-                int chosenFilter = FilterRow(current, previous, stride, bpp, filter, target + 1, upFastLimit, out bool allZeroPayload);
+                bool predictNonUp = prevFilter != 2 && prevUpSum > (upFastLimit << 1);
+                int chosenFilter = FilterRow(current, previous, stride, bpp, filter, target + 1, upFastLimit, predictNonUp, out bool allZeroPayload, out long rowUpSum);
+                prevFilter = chosenFilter;
+                prevUpSum = rowUpSum;
                 target[0] = (byte)chosenFilter;
-                // Hash each scanline while hot in L1d; O(1) exact update when Up residual is identically zero.
                 if (allZeroPayload)
                 {
+                    if (chosenFilter != 2) bandAllZeroUp = false;
                     uint a = adlerA + (uint)chosenFilter;
                     if (a >= 65521u) a -= 65521u;
                     uint b = adlerB + a;
@@ -2303,6 +2464,7 @@ public static unsafe class FastPngWriter
                 }
                 else
                 {
+                    bandAllZeroUp = false;
                     Adler(new ReadOnlySpan<byte>(target, line), ref adlerA, ref adlerB);
                 }
                 outOffset += line;
@@ -2318,13 +2480,17 @@ public static unsafe class FastPngWriter
             byte* tempOut = ctx.EnsureTempOut(maxOut, out int tempCap);
             FastDeflateEncoder.WorkerScratch deflateScratch = ctx.EnsureDeflateScratch();
             bool useTightMode = (long)line * totalHeight < 4L * 1024 * 1024;
-            int deflateLen = FastDeflateEncoder.CompressBand(filteredBuf, rawLength, tempOut, tempCap, deflateScratch, isFinal: last, tightMode: useTightMode);
+            int deflateLen = FastDeflateEncoder.CompressBand(filteredBuf, rawLength, tempOut, tempCap, deflateScratch,
+                isFinal: last, tightMode: useTightMode, allZeroUpLine: bandAllZeroUp ? line : 0);
 
             uint checksum = (adlerB << 16) | adlerA;
             int prefixLen = first ? 2 : 0;
             int suffixLen = (first && last) ? 4 : 0;
             int totalLen = checked(prefixLen + deflateLen + suffixLen);
-            byte* compact = buffers.Rent(Math.Max(1, totalLen), out int compactCap);
+            int compactCap;
+            byte* compact = (compactArena != null && arenaCursor != null)
+                ? compactArena.Alloc(ref *arenaCursor, Math.Max(1, totalLen), out compactCap)
+                : buffers.Rent(Math.Max(1, totalLen), out compactCap);
             try
             {
                 if (first)
@@ -2334,7 +2500,7 @@ public static unsafe class FastPngWriter
                 }
                 if (deflateLen > 0)
                 {
-                    Buffer.MemoryCopy(tempOut, compact + prefixLen, compactCap - prefixLen, deflateLen);
+                    Buffer.MemoryCopy(tempOut, compact + prefixLen, deflateLen, deflateLen);
                 }
                 if (suffixLen == 4)
                 {
@@ -2354,7 +2520,7 @@ public static unsafe class FastPngWriter
             }
             catch
             {
-                buffers.Return(compact, compactCap);
+                if (compactCap > 0) buffers.Return(compact, compactCap);
                 throw;
             }
         }
@@ -2696,19 +2862,46 @@ public static unsafe class FastPngWriter
     }
 
     // Writes the filtered row directly to target and returns the filter used (zero scratch buffer, zero extra copy).
-    private static int FilterRow(byte* current, byte* previous, int stride, int bpp, FastPngFilter filter, byte* target, long upFastLimit, out bool allZeroPayload)
+    // When predictNonUp is true on AVX2, scores all 5 filters in one store-free pass first and writes target once,
+    // preserving bit-exact filter selection (including Up <= upFastLimit priority and lowest-ID tie-breaking).
+    private static int FilterRow(byte* current, byte* previous, int stride, int bpp, FastPngFilter filter, byte* target, long upFastLimit, out bool allZeroPayload) =>
+        FilterRow(current, previous, stride, bpp, filter, target, upFastLimit, predictNonUp: false, out allZeroPayload, out _);
+
+    private static int FilterRow(byte* current, byte* previous, int stride, int bpp, FastPngFilter filter, byte* target, long upFastLimit,
+        bool predictNonUp, out bool allZeroPayload, out long upSum)
     {
         allZeroPayload = false;
+        upSum = 0;
         if (filter != FastPngFilter.Adaptive)
         {
             Apply((int)filter, current, previous, stride, bpp, target, false, long.MaxValue);
             return (int)filter;
         }
 
+        if (stride == 0)
+        {
+            allZeroPayload = true;
+            return (int)FastPngFilter.Up;
+        }
+
+        if (predictNonUp && Avx2.IsSupported)
+        {
+            int predicted = ChooseBestAll5FilterFusedAvx2(current, previous, stride, bpp, upFastLimit, out upSum);
+            if (predicted == 2 && upSum == 0)
+            {
+                NativeMemory.Clear(target, (nuint)stride);
+                allZeroPayload = true;
+                return (int)FastPngFilter.Up;
+            }
+            Apply(predicted, current, previous, stride, bpp, target, false, long.MaxValue);
+            return predicted;
+        }
+
         // Write Up (filter 2) directly into target first: on desktop UI scanlines Up wins the majority of rows, and an
         // identical scanline (including all-zero dead corners) yields bestSum == 0 in a single pass with consistent filter byte.
         int best = 2;
         long bestSum = Apply(2, current, previous, stride, bpp, target, true, long.MaxValue);
+        upSum = bestSum;
         if (bestSum <= upFastLimit)
         {
             allZeroPayload = bestSum == 0;
@@ -2744,12 +2937,92 @@ public static unsafe class FastPngWriter
         return best;
     }
 
+    // Store-free 5-filter fused AVX2 scorer used on dense scanlines when the previous row strongly rejected Up.
+    // Checks s2 <= upFastLimit first to stay 100% bit-exact with FilterRow's Up-first fast path.
+    private static int ChooseBestAll5FilterFusedAvx2(byte* current, byte* previous, int stride, int bpp, long upFastLimit, out long upSum)
+    {
+        Vector256<byte> zero = Vector256<byte>.Zero;
+        Vector256<byte> one = Vector256.Create((byte)1);
+        Vector256<ulong> t0 = Vector256<ulong>.Zero;
+        Vector256<ulong> t1 = Vector256<ulong>.Zero;
+        Vector256<ulong> t2 = Vector256<ulong>.Zero;
+        Vector256<ulong> t3 = Vector256<ulong>.Zero;
+        Vector256<ulong> t4 = Vector256<ulong>.Zero;
+        int i = 0;
+        for (; i <= stride - 32; i += 32)
+        {
+            Vector256<byte> x = Avx.LoadVector256(current + i);
+            Vector256<byte> a = Avx.LoadVector256(current + i - bpp);
+            Vector256<byte> b = Avx.LoadVector256(previous + i);
+            Vector256<byte> c = Avx.LoadVector256(previous + i - bpp);
+
+            t0 = Avx2.Add(t0, Avx2.SumAbsoluteDifferences(Avx2.Abs(x.AsSByte()), zero).AsUInt64());
+
+            Vector256<byte> r1 = Avx2.Subtract(x, a);
+            t1 = Avx2.Add(t1, Avx2.SumAbsoluteDifferences(Avx2.Abs(r1.AsSByte()), zero).AsUInt64());
+
+            Vector256<byte> r2 = Avx2.Subtract(x, b);
+            t2 = Avx2.Add(t2, Avx2.SumAbsoluteDifferences(Avx2.Abs(r2.AsSByte()), zero).AsUInt64());
+
+            Vector256<byte> r3 = Avx2.Add(Avx2.Subtract(x, Avx2.Average(a, b)), Avx2.And(Avx2.Xor(a, b), one));
+            t3 = Avx2.Add(t3, Avx2.SumAbsoluteDifferences(Avx2.Abs(r3.AsSByte()), zero).AsUInt64());
+
+            Vector256<byte> maxbc = Avx2.Max(b, c);
+            Vector256<byte> minbc = Avx2.Min(b, c);
+            Vector256<byte> maxac = Avx2.Max(a, c);
+            Vector256<byte> minac = Avx2.Min(a, c);
+            Vector256<byte> pa = Avx2.Subtract(maxbc, minbc);
+            Vector256<byte> pb = Avx2.Subtract(maxac, minac);
+            Vector256<byte> minPaPb = Avx2.Min(pa, pb);
+            Vector256<byte> sameSign = Avx2.CompareEqual(Avx2.CompareEqual(maxbc, b), Avx2.CompareEqual(maxac, a));
+            Vector256<byte> pc = Avx2.BlendVariable(Avx2.Subtract(Avx2.Max(pa, pb), minPaPb), Avx2.AddSaturate(pa, pb), sameSign);
+            Vector256<byte> useA = Avx2.And(Avx2.CompareEqual(minPaPb, pa), Avx2.CompareEqual(Avx2.Min(pa, pc), pa));
+            Vector256<byte> useB = Avx2.CompareEqual(Avx2.Min(pb, pc), pb);
+            Vector256<byte> pred = Avx2.BlendVariable(Avx2.BlendVariable(c, b, useB), a, useA);
+            Vector256<byte> r4 = Avx2.Subtract(x, pred);
+            t4 = Avx2.Add(t4, Avx2.SumAbsoluteDifferences(Avx2.Abs(r4.AsSByte()), zero).AsUInt64());
+        }
+
+        long s0 = (long)(t0.GetElement(0) + t0.GetElement(1) + t0.GetElement(2) + t0.GetElement(3));
+        long s1 = (long)(t1.GetElement(0) + t1.GetElement(1) + t1.GetElement(2) + t1.GetElement(3));
+        long s2 = (long)(t2.GetElement(0) + t2.GetElement(1) + t2.GetElement(2) + t2.GetElement(3));
+        long s3 = (long)(t3.GetElement(0) + t3.GetElement(1) + t3.GetElement(2) + t3.GetElement(3));
+        long s4 = (long)(t4.GetElement(0) + t4.GetElement(1) + t4.GetElement(2) + t4.GetElement(3));
+
+        for (; i < stride; i++)
+        {
+            int x = current[i], a = current[i - bpp], b = previous[i], c = previous[i - bpp];
+            byte v0 = (byte)x;
+            byte v1 = (byte)(x - a);
+            byte v2 = (byte)(x - b);
+            byte v3 = (byte)(x - ((a + b) >> 1));
+            int p = a + b - c, pa = Math.Abs(p - a), pb = Math.Abs(p - b), pc = Math.Abs(p - c);
+            byte v4 = (byte)(x - (pa <= pb && pa <= pc ? a : pb <= pc ? b : c));
+            s0 += v0 < 128 ? v0 : 256 - v0;
+            s1 += v1 < 128 ? v1 : 256 - v1;
+            s2 += v2 < 128 ? v2 : 256 - v2;
+            s3 += v3 < 128 ? v3 : 256 - v3;
+            s4 += v4 < 128 ? v4 : 256 - v4;
+        }
+
+        upSum = s2;
+        if (s2 <= upFastLimit) return 2;
+
+        int best = 0;
+        long bestSum = s0;
+        if (s1 < bestSum) { bestSum = s1; best = 1; }
+        if (s2 < bestSum) { bestSum = s2; best = 2; }
+        if (s3 < bestSum) { bestSum = s3; best = 3; }
+        if (s4 < bestSum) { best = 4; }
+        return best;
+    }
+
     // Scores None (0), Sub (1), Average (3), and Paeth (4) in a single fused AVX2 pass over (x, a, b, c) with zero stores
     // and exact libpng tie-breaking (lowest filter ID wins ties).
     private static int ChooseBestOtherFilterFusedAvx2(byte* current, byte* previous, int stride, int bpp, long upSum)
     {
         Vector256<byte> zero = Vector256<byte>.Zero;
-        Vector256<byte> mask7F = Vector256.Create((byte)0x7F);
+        Vector256<byte> one = Vector256.Create((byte)1);
         Vector256<ulong> t0 = Vector256<ulong>.Zero;
         Vector256<ulong> t1 = Vector256<ulong>.Zero;
         Vector256<ulong> t3 = Vector256<ulong>.Zero;
@@ -2767,8 +3040,7 @@ public static unsafe class FastPngWriter
             Vector256<byte> r1 = Avx2.Subtract(x, a);
             t1 = Avx2.Add(t1, Avx2.SumAbsoluteDifferences(Avx2.Abs(r1.AsSByte()), zero).AsUInt64());
 
-            Vector256<byte> half = Avx2.And(Avx2.ShiftRightLogical(Avx2.Xor(a, b).AsUInt16(), 1).AsByte(), mask7F);
-            Vector256<byte> r3 = Avx2.Subtract(x, Avx2.Add(Avx2.And(a, b), half));
+            Vector256<byte> r3 = Avx2.Add(Avx2.Subtract(x, Avx2.Average(a, b)), Avx2.And(Avx2.Xor(a, b), one));
             t3 = Avx2.Add(t3, Avx2.SumAbsoluteDifferences(Avx2.Abs(r3.AsSByte()), zero).AsUInt64());
 
             Vector256<byte> maxbc = Avx2.Max(b, c);
@@ -2777,9 +3049,10 @@ public static unsafe class FastPngWriter
             Vector256<byte> minac = Avx2.Min(a, c);
             Vector256<byte> pa = Avx2.Subtract(maxbc, minbc);
             Vector256<byte> pb = Avx2.Subtract(maxac, minac);
+            Vector256<byte> minPaPb = Avx2.Min(pa, pb);
             Vector256<byte> sameSign = Avx2.CompareEqual(Avx2.CompareEqual(maxbc, b), Avx2.CompareEqual(maxac, a));
-            Vector256<byte> pc = Avx2.BlendVariable(Avx2.Subtract(Avx2.Max(pa, pb), Avx2.Min(pa, pb)), Avx2.AddSaturate(pa, pb), sameSign);
-            Vector256<byte> useA = Avx2.And(Avx2.CompareEqual(Avx2.Min(pa, pb), pa), Avx2.CompareEqual(Avx2.Min(pa, pc), pa));
+            Vector256<byte> pc = Avx2.BlendVariable(Avx2.Subtract(Avx2.Max(pa, pb), minPaPb), Avx2.AddSaturate(pa, pb), sameSign);
+            Vector256<byte> useA = Avx2.And(Avx2.CompareEqual(minPaPb, pa), Avx2.CompareEqual(Avx2.Min(pa, pc), pa));
             Vector256<byte> useB = Avx2.CompareEqual(Avx2.Min(pb, pc), pb);
             Vector256<byte> pred = Avx2.BlendVariable(Avx2.BlendVariable(c, b, useB), a, useA);
             Vector256<byte> r4 = Avx2.Subtract(x, pred);
@@ -2857,13 +3130,12 @@ public static unsafe class FastPngWriter
 
                 case 3:
                 {
-                    Vector256<byte> mask7F = Vector256.Create((byte)0x7F);
+                    Vector256<byte> one = Vector256.Create((byte)1);
                     for (; i <= stride - 32; i += 32)
                     {
                         Vector256<byte> x = Avx.LoadVector256(current + i);
                         Vector256<byte> a = Avx.LoadVector256(current + i - bpp), b = Avx.LoadVector256(previous + i);
-                        Vector256<byte> half = Avx2.And(Avx2.ShiftRightLogical(Avx2.Xor(a, b).AsUInt16(), 1).AsByte(), mask7F);
-                        Vector256<byte> result = Avx2.Subtract(x, Avx2.Add(Avx2.And(a, b), half));
+                        Vector256<byte> result = Avx2.Add(Avx2.Subtract(x, Avx2.Average(a, b)), Avx2.And(Avx2.Xor(a, b), one));
                         totals = Avx2.Add(totals, Avx2.SumAbsoluteDifferences(Avx2.Abs(result.AsSByte()), zero).AsUInt64());
                         if (i >= nextCheck)
                         {
@@ -3020,15 +3292,14 @@ public static unsafe class FastPngWriter
 
                 case 3:
                 {
-                    Vector256<byte> mask7F = Vector256.Create((byte)0x7F);
+                    Vector256<byte> one = Vector256.Create((byte)1);
                     if (!sum)
                     {
                         for (; i <= stride - 32; i += 32)
                         {
                             Vector256<byte> x = Avx.LoadVector256(current + i);
                             Vector256<byte> a = Avx.LoadVector256(current + i - bpp), b = Avx.LoadVector256(previous + i);
-                            Vector256<byte> half = Avx2.And(Avx2.ShiftRightLogical(Avx2.Xor(a, b).AsUInt16(), 1).AsByte(), mask7F);
-                            Avx.Store(target + i, Avx2.Subtract(x, Avx2.Add(Avx2.And(a, b), half)));
+                            Avx.Store(target + i, Avx2.Add(Avx2.Subtract(x, Avx2.Average(a, b)), Avx2.And(Avx2.Xor(a, b), one)));
                         }
                     }
                     else
@@ -3037,8 +3308,7 @@ public static unsafe class FastPngWriter
                         {
                             Vector256<byte> x = Avx.LoadVector256(current + i);
                             Vector256<byte> a = Avx.LoadVector256(current + i - bpp), b = Avx.LoadVector256(previous + i);
-                            Vector256<byte> half = Avx2.And(Avx2.ShiftRightLogical(Avx2.Xor(a, b).AsUInt16(), 1).AsByte(), mask7F);
-                            Vector256<byte> result = Avx2.Subtract(x, Avx2.Add(Avx2.And(a, b), half));
+                            Vector256<byte> result = Avx2.Add(Avx2.Subtract(x, Avx2.Average(a, b)), Avx2.And(Avx2.Xor(a, b), one));
                             Avx.Store(target + i, result);
                             totals = Avx2.Add(totals, Avx2.SumAbsoluteDifferences(Avx2.Abs(result.AsSByte()), zero).AsUInt64());
                             if (checkCutoff && i >= nextCheck)
@@ -3059,12 +3329,14 @@ public static unsafe class FastPngWriter
                         {
                             Vector256<byte> x = Avx.LoadVector256(current + i);
                             Vector256<byte> a = Avx.LoadVector256(current + i - bpp), b = Avx.LoadVector256(previous + i), c = Avx.LoadVector256(previous + i - bpp);
-                            Vector256<byte> pa = Avx2.Subtract(Avx2.Max(b, c), Avx2.Min(b, c));
-                            Vector256<byte> pb = Avx2.Subtract(Avx2.Max(a, c), Avx2.Min(a, c));
-                            Vector256<byte> bNotBelow = Avx2.CompareEqual(Avx2.Max(b, c), b), aNotBelow = Avx2.CompareEqual(Avx2.Max(a, c), a);
-                            Vector256<byte> sameSign = Avx2.CompareEqual(bNotBelow, aNotBelow);
-                            Vector256<byte> pc = Avx2.BlendVariable(Avx2.Subtract(Avx2.Max(pa, pb), Avx2.Min(pa, pb)), Avx2.AddSaturate(pa, pb), sameSign);
-                            Vector256<byte> useA = Avx2.And(Avx2.CompareEqual(Avx2.Min(pa, pb), pa), Avx2.CompareEqual(Avx2.Min(pa, pc), pa));
+                            Vector256<byte> maxbc = Avx2.Max(b, c), minbc = Avx2.Min(b, c);
+                            Vector256<byte> maxac = Avx2.Max(a, c), minac = Avx2.Min(a, c);
+                            Vector256<byte> pa = Avx2.Subtract(maxbc, minbc);
+                            Vector256<byte> pb = Avx2.Subtract(maxac, minac);
+                            Vector256<byte> minPaPb = Avx2.Min(pa, pb);
+                            Vector256<byte> sameSign = Avx2.CompareEqual(Avx2.CompareEqual(maxbc, b), Avx2.CompareEqual(maxac, a));
+                            Vector256<byte> pc = Avx2.BlendVariable(Avx2.Subtract(Avx2.Max(pa, pb), minPaPb), Avx2.AddSaturate(pa, pb), sameSign);
+                            Vector256<byte> useA = Avx2.And(Avx2.CompareEqual(minPaPb, pa), Avx2.CompareEqual(Avx2.Min(pa, pc), pa));
                             Vector256<byte> useB = Avx2.CompareEqual(Avx2.Min(pb, pc), pb);
                             Vector256<byte> predictor = Avx2.BlendVariable(Avx2.BlendVariable(c, b, useB), a, useA);
                             Avx.Store(target + i, Avx2.Subtract(x, predictor));
@@ -3076,12 +3348,14 @@ public static unsafe class FastPngWriter
                         {
                             Vector256<byte> x = Avx.LoadVector256(current + i);
                             Vector256<byte> a = Avx.LoadVector256(current + i - bpp), b = Avx.LoadVector256(previous + i), c = Avx.LoadVector256(previous + i - bpp);
-                            Vector256<byte> pa = Avx2.Subtract(Avx2.Max(b, c), Avx2.Min(b, c));
-                            Vector256<byte> pb = Avx2.Subtract(Avx2.Max(a, c), Avx2.Min(a, c));
-                            Vector256<byte> bNotBelow = Avx2.CompareEqual(Avx2.Max(b, c), b), aNotBelow = Avx2.CompareEqual(Avx2.Max(a, c), a);
-                            Vector256<byte> sameSign = Avx2.CompareEqual(bNotBelow, aNotBelow);
-                            Vector256<byte> pc = Avx2.BlendVariable(Avx2.Subtract(Avx2.Max(pa, pb), Avx2.Min(pa, pb)), Avx2.AddSaturate(pa, pb), sameSign);
-                            Vector256<byte> useA = Avx2.And(Avx2.CompareEqual(Avx2.Min(pa, pb), pa), Avx2.CompareEqual(Avx2.Min(pa, pc), pa));
+                            Vector256<byte> maxbc = Avx2.Max(b, c), minbc = Avx2.Min(b, c);
+                            Vector256<byte> maxac = Avx2.Max(a, c), minac = Avx2.Min(a, c);
+                            Vector256<byte> pa = Avx2.Subtract(maxbc, minbc);
+                            Vector256<byte> pb = Avx2.Subtract(maxac, minac);
+                            Vector256<byte> minPaPb = Avx2.Min(pa, pb);
+                            Vector256<byte> sameSign = Avx2.CompareEqual(Avx2.CompareEqual(maxbc, b), Avx2.CompareEqual(maxac, a));
+                            Vector256<byte> pc = Avx2.BlendVariable(Avx2.Subtract(Avx2.Max(pa, pb), minPaPb), Avx2.AddSaturate(pa, pb), sameSign);
+                            Vector256<byte> useA = Avx2.And(Avx2.CompareEqual(minPaPb, pa), Avx2.CompareEqual(Avx2.Min(pa, pc), pa));
                             Vector256<byte> useB = Avx2.CompareEqual(Avx2.Min(pb, pc), pb);
                             Vector256<byte> predictor = Avx2.BlendVariable(Avx2.BlendVariable(c, b, useB), a, useA);
                             Vector256<byte> result = Avx2.Subtract(x, predictor);
@@ -3148,23 +3422,39 @@ public static unsafe class FastPngWriter
 
             fixed (byte* ptr = data)
             {
-                // Cap chunks at 120 * 32 = 3840 bytes so 32-bit lane accumulators never overflow.
+                // Cap chunks at 1024 * 32 = 32,768 bytes (vps max lane = 1,068,503,040 < 2^31; exact uint32 ceiling is 2052)
+                // so 5120px RGB/RGBA and 8K RGB scanlines complete in a single modulo reduction per row.
                 while (offset <= data.Length - 32)
                 {
-                    int blocks = Math.Min(120, (data.Length - offset) >> 5);
+                    int blocks = Math.Min(1024, (data.Length - offset) >> 5);
                     Vector256<uint> vs1 = Vector256<uint>.Zero;
                     Vector256<uint> vps = Vector256<uint>.Zero;
                     Vector256<uint> vs2 = Vector256<uint>.Zero;
 
                     if (AvxVnni.IsSupported)
                     {
-                        for (int k = 0; k < blocks; k++, offset += 32)
+                        Vector256<uint> vs2a = Vector256<uint>.Zero;
+                        Vector256<uint> vs2b = Vector256<uint>.Zero;
+                        int k = 0;
+                        for (; k <= blocks - 2; k += 2, offset += 64)
+                        {
+                            Vector256<byte> v0 = Avx.LoadVector256(ptr + offset);
+                            Vector256<byte> v1 = Avx.LoadVector256(ptr + offset + 32);
+                            vps = Avx2.Add(vps, vs1);
+                            vs1 = Avx2.Add(vs1, Avx2.SumAbsoluteDifferences(v0, zero).AsUInt32());
+                            vs2a = AvxVnni.MultiplyWideningAndAdd(vs2a.AsInt32(), v0, weights).AsUInt32();
+                            vps = Avx2.Add(vps, vs1);
+                            vs1 = Avx2.Add(vs1, Avx2.SumAbsoluteDifferences(v1, zero).AsUInt32());
+                            vs2b = AvxVnni.MultiplyWideningAndAdd(vs2b.AsInt32(), v1, weights).AsUInt32();
+                        }
+                        for (; k < blocks; k++, offset += 32)
                         {
                             Vector256<byte> v = Avx.LoadVector256(ptr + offset);
                             vps = Avx2.Add(vps, vs1);
                             vs1 = Avx2.Add(vs1, Avx2.SumAbsoluteDifferences(v, zero).AsUInt32());
-                            vs2 = AvxVnni.MultiplyWideningAndAdd(vs2.AsInt32(), v, weights).AsUInt32();
+                            vs2a = AvxVnni.MultiplyWideningAndAdd(vs2a.AsInt32(), v, weights).AsUInt32();
                         }
+                        vs2 = Avx2.Add(vs2a, vs2b);
                     }
                     else
                     {
