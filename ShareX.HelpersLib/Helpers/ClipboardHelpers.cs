@@ -96,11 +96,23 @@ namespace ShareX.HelpersLib
                 AvaloniaBootstrapper.EnsureInitialized();
                 if (Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
                 {
-                    var owner = DesktopServices.GetServiceWindow();
-                    IntPtr window = owner.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
-                    WindowsClipboard.Intent intent = WindowsClipboard.Register(window);
+                    IntPtr window = WindowsClipboardOwner.EnsureOnCurrentUiThread();
+                    if (window == IntPtr.Zero) { png = default; return false; }
+                    WindowsClipboard.Intent intent;
+                    try
+                    {
+                        intent = WindowsClipboard.Register(window);
+                    }
+                    catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == WindowsClipboard.ErrorInvalidWindowHandle)
+                    {
+                        WindowsClipboardOwner.InvalidateHandle(window);
+                        if (WindowsClipboardOwner.IsExiting) { png = default; return false; }
+                        window = WindowsClipboardOwner.EnsureOnCurrentUiThread();
+                        if (window == IntPtr.Zero) { png = default; return false; }
+                        intent = WindowsClipboard.Register(window);
+                    }
                     using PreparedClipboardImage image = PrepareImageHandles(img, fileName);
-                    bool copied = owner.TryGetPlatformHandle()?.Handle == window && WindowsClipboard.Commit(window, intent, image);
+                    bool copied = CommitOnUiThreadWithRetry(intent, image);
                     LogImageCopy(image, copied);
                     png = copied && image.ReusableForDefaultSave ? image.Png : default;
                     return copied;
@@ -131,32 +143,22 @@ namespace ShareX.HelpersLib
             }
             try
             {
-                bool copied;
-                if (Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
+                IntPtr window = WindowsClipboardOwner.GetOrCreateHandle();
+                bool copied = false;
+                if (window != IntPtr.Zero)
                 {
-                    copied = CommitOnUiThread(intent, image, deferPrewarm);
-                }
-                else
-                {
-                    // Commit directly via the cached persistent service HWND when available to avoid a UI-dispatcher
-                    // round-trip on the screenshot critical path (Win32 OpenClipboard accepts any live process HWND).
-                    // Fall back to the UI thread if the cached HWND was destroyed so the copy is never dropped silently.
-                    IntPtr cachedWindow = DesktopServices.TryGetCachedServiceWindowHandle();
-                    if (cachedWindow != IntPtr.Zero)
+                    copied = WindowsClipboard.CommitWithHandleCheck(window, intent, image, out bool invalidWindow, deferPrewarm);
+                    if (!copied && invalidWindow)
                     {
-                        copied = WindowsClipboard.CommitWithHandleCheck(cachedWindow, intent, image, out bool invalidWindow, deferPrewarm);
-                        if (!copied && invalidWindow)
+                        WindowsClipboardOwner.InvalidateHandle(window);
+                        if (!WindowsClipboardOwner.IsExiting)
                         {
-                            DesktopServices.InvalidateCachedServiceWindowHandle(cachedWindow);
-                            if (!DesktopServices.IsExiting)
+                            IntPtr recreated = WindowsClipboardOwner.GetOrCreateHandle();
+                            if (recreated != IntPtr.Zero)
                             {
-                                copied = Avalonia.Threading.Dispatcher.UIThread.Invoke(() => CommitOnUiThread(intent, image, deferPrewarm: false), Avalonia.Threading.DispatcherPriority.Send);
+                                copied = WindowsClipboard.CommitWithHandleCheck(recreated, intent, image, out _, deferPrewarm);
                             }
                         }
-                    }
-                    else
-                    {
-                        copied = Avalonia.Threading.Dispatcher.UIThread.Invoke(() => CommitOnUiThread(intent, image, deferPrewarm: false), Avalonia.Threading.DispatcherPriority.Send);
                     }
                 }
                 LogImageCopy(image, copied);
@@ -169,11 +171,25 @@ namespace ShareX.HelpersLib
             }
         }
 
-        private static bool CommitOnUiThread(WindowsClipboard.Intent intent, PreparedClipboardImage image, bool deferPrewarm = false)
+        private static bool CommitOnUiThreadWithRetry(WindowsClipboard.Intent intent, PreparedClipboardImage image)
         {
-            var serviceWindow = DesktopServices.GetServiceWindow();
-            IntPtr window = serviceWindow.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
-            return window != IntPtr.Zero && WindowsClipboard.Commit(window, intent, image, deferPrewarm);
+            if (WindowsClipboardOwner.IsExiting) return false;
+            IntPtr window = WindowsClipboardOwner.EnsureOnCurrentUiThread();
+            if (window == IntPtr.Zero) return false;
+            bool copied = WindowsClipboard.CommitWithHandleCheck(window, intent, image, out bool invalidWindow, deferPrewarm: false);
+            if (!copied && invalidWindow)
+            {
+                WindowsClipboardOwner.InvalidateHandle(window);
+                if (!WindowsClipboardOwner.IsExiting)
+                {
+                    IntPtr recreated = WindowsClipboardOwner.EnsureOnCurrentUiThread();
+                    if (recreated != IntPtr.Zero)
+                    {
+                        copied = WindowsClipboard.CommitWithHandleCheck(recreated, intent, image, out _, deferPrewarm: false);
+                    }
+                }
+            }
+            return copied;
         }
 
         public static async Task<ArraySegment<byte>> CopyImageAsync(Image img, string fileName = null)
@@ -193,12 +209,12 @@ namespace ShareX.HelpersLib
                 }
 
                 Avalonia.Threading.Dispatcher.UIThread.VerifyAccess();
-                var owner = DesktopServices.GetServiceWindow();
-                IntPtr window = owner.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+                IntPtr window = WindowsClipboardOwner.EnsureOnCurrentUiThread();
+                if (window == IntPtr.Zero) return default;
                 WindowsClipboard.Intent intent = WindowsClipboard.RegisterFast();
                 using PreparedClipboardImage image = await Task.Run(() => PrepareImageHandles(img, fileName));
                 bool copied = await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() =>
-                    owner.TryGetPlatformHandle()?.Handle == window && WindowsClipboard.Commit(window, intent, image));
+                    CommitOnUiThreadWithRetry(intent, image));
                 LogImageCopy(image, copied);
                 return copied ? image.Png : default;
             }
@@ -222,8 +238,8 @@ namespace ShareX.HelpersLib
                 }
 
                 Avalonia.Threading.Dispatcher.UIThread.VerifyAccess();
-                var owner = DesktopServices.GetServiceWindow();
-                IntPtr window = owner.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+                IntPtr window = WindowsClipboardOwner.EnsureOnCurrentUiThread();
+                if (window == IntPtr.Zero) return false;
                 WindowsClipboard.Intent intent = WindowsClipboard.RegisterFast();
                 using PreparedClipboardImage image = await Task.Run(() =>
                 {
@@ -233,7 +249,7 @@ namespace ShareX.HelpersLib
                 });
                 if (image == null) return false;
                 bool copied = await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() =>
-                    owner.TryGetPlatformHandle()?.Handle == window && WindowsClipboard.Commit(window, intent, image));
+                    CommitOnUiThreadWithRetry(intent, image));
                 LogImageCopy(image, copied);
                 return copied;
             }
@@ -479,9 +495,26 @@ namespace ShareX.HelpersLib
                 }
 
                 AvaloniaBootstrapper.EnsureInitialized();
-                (bool copied, int writtenCount, string firstPath) = Avalonia.Threading.Dispatcher.UIThread.CheckAccess()
-                    ? CommitFilesOnUiThread(paths)
-                    : Avalonia.Threading.Dispatcher.UIThread.Invoke(() => CommitFilesOnUiThread(paths), Avalonia.Threading.DispatcherPriority.Send);
+                IntPtr window = WindowsClipboardOwner.GetOrCreateHandle();
+                bool copied = false;
+                int writtenCount = 0;
+                string firstPath = null;
+                if (window != IntPtr.Zero)
+                {
+                    copied = WindowsClipboard.SetFilesWithHandleCheck(window, paths, out writtenCount, out firstPath, out bool invalidWindow);
+                    if (!copied && invalidWindow)
+                    {
+                        WindowsClipboardOwner.InvalidateHandle(window);
+                        if (!WindowsClipboardOwner.IsExiting)
+                        {
+                            IntPtr recreated = WindowsClipboardOwner.GetOrCreateHandle();
+                            if (recreated != IntPtr.Zero)
+                            {
+                                copied = WindowsClipboard.SetFilesWithHandleCheck(recreated, paths, out writtenCount, out firstPath, out _);
+                            }
+                        }
+                    }
+                }
                 if (copied)
                 {
                     DebugHelper.WriteLine($"Clipboard: {writtenCount} file(s) written as CF_HDROP ({(firstPath != null ? Path.GetFileName(firstPath) : "")}).");
@@ -489,15 +522,6 @@ namespace ShareX.HelpersLib
                 return copied;
             }
             catch (Exception e) { DebugHelper.WriteException(e, "Clipboard copy file failed."); return false; }
-        }
-
-        private static (bool Copied, int WrittenCount, string FirstPath) CommitFilesOnUiThread(string[] paths)
-        {
-            var serviceWindow = DesktopServices.GetServiceWindow();
-            IntPtr window = serviceWindow.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
-            if (window == IntPtr.Zero) return (false, 0, null);
-            bool copied = WindowsClipboard.SetFiles(window, paths, out int writtenCount, out string firstPath);
-            return (copied, writtenCount, firstPath);
         }
 
         public static bool CopyImageFromFile(string path)

@@ -67,6 +67,8 @@ internal static class WindowsClipboard
     private const int MinCachedDibBytes = 1024 * 1024;
     [ThreadStatic] private static IntPtr lastTakenDibHandle;
     [ThreadStatic] private static int lastTakenDibEpoch;
+    // Sync-thread invariant: WorkerTask.ThreadDoWork must flush on the same thread that called
+    // CommitPreparedImageCore(..., deferPrewarm: true); switch to out int if ThreadDoWork ever becomes async across threads.
     [ThreadStatic] private static int deferredPrewarmDibBytes;
 
     private sealed class PrewarmRequest(int targetBytes, int expectedEpoch)
@@ -472,7 +474,7 @@ internal static class WindowsClipboard
         return new(version, NativeMethods.GetClipboardSequenceNumber());
     }
 
-    private const int ErrorInvalidWindowHandle = 1400;
+    internal const int ErrorInvalidWindowHandle = 1400;
 
     internal static void FlushDeferredPrewarmDib()
     {
@@ -491,6 +493,11 @@ internal static class WindowsClipboard
     {
         invalidWindow = false;
         if (image.DibHandle == IntPtr.Zero || image.PngHandle == IntPtr.Zero) return false;
+        if (window == IntPtr.Zero)
+        {
+            invalidWindow = true;
+            return false;
+        }
         int committedDibBytes = image.DibByteLength > 0
             ? image.DibByteLength
             : (int)Math.Min((ulong)int.MaxValue, (ulong)NativeMethods.GlobalSize(image.DibHandle));
@@ -534,11 +541,6 @@ internal static class WindowsClipboard
             }
             return virtualCommitted;
         }
-        if (window == IntPtr.Zero)
-        {
-            invalidWindow = true;
-            return false;
-        }
         uint png = GetCachedFormat(ref cachedPngFormat, ClipboardHelpers.FORMAT_PNG);
         uint html = image.HtmlHandle == IntPtr.Zero ? 0 : GetCachedFormat(ref cachedHtmlFormat, ClipboardDataFormats.Html);
         bool committed = false;
@@ -579,13 +581,23 @@ internal static class WindowsClipboard
 
     // Places existing file/folder paths on the Win32 clipboard strictly as CF_HDROP (+ Preferred DropEffect = COPY)
     // with no image/DIB formats, so Ctrl+V in web apps pastes the actual file rather than a raw bitmap.
-    internal static bool SetFiles(IntPtr window, string[] paths) => SetFiles(window, paths, out _, out _);
+    internal static bool SetFiles(IntPtr window, string[] paths) =>
+        SetFilesWithHandleCheck(window, paths, out _, out _, out _);
 
-    internal static bool SetFiles(IntPtr window, string[] paths, out int writtenCount, out string firstPath)
+    internal static bool SetFiles(IntPtr window, string[] paths, out int writtenCount, out string firstPath) =>
+        SetFilesWithHandleCheck(window, paths, out writtenCount, out firstPath, out _);
+
+    internal static bool SetFilesWithHandleCheck(IntPtr window, string[] paths, out int writtenCount, out string firstPath, out bool invalidWindow)
     {
         writtenCount = 0;
         firstPath = null;
-        if (window == IntPtr.Zero || paths == null || paths.Length == 0) return false;
+        invalidWindow = false;
+        if (paths == null || paths.Length == 0) return false;
+        if (window == IntPtr.Zero)
+        {
+            invalidWindow = true;
+            return false;
+        }
 
         List<string> fullPaths = new(paths.Length);
         foreach (string path in paths)
@@ -610,30 +622,48 @@ internal static class WindowsClipboard
 
             if (ShareX.AvaloniaUI.Integration.SimHarnessGuard.IsActive)
             {
-                Interlocked.Increment(ref requestVersion);
-                long totalBytes = (long)NativeMethods.GlobalSize(dropHandle) + (long)NativeMethods.GlobalSize(dropEffectHandle);
-                ShareX.AvaloniaUI.Integration.SimHarnessGuard.VirtualClipboardSetFiles(fullPaths.ToArray(), totalBytes);
-                writtenCount = fullPaths.Count;
-                firstPath = fullPaths[0];
-                return true;
+                bool virtualCommitted;
+                lock (commitSync)
+                {
+                    Interlocked.Increment(ref requestVersion);
+                    long totalBytes = (long)NativeMethods.GlobalSize(dropHandle) + (long)NativeMethods.GlobalSize(dropEffectHandle);
+                    virtualCommitted = ShareX.AvaloniaUI.Integration.SimHarnessGuard.VirtualClipboardSetFiles(fullPaths.ToArray(), totalBytes);
+                }
+                if (virtualCommitted)
+                {
+                    writtenCount = fullPaths.Count;
+                    firstPath = fullPaths[0];
+                }
+                return virtualCommitted;
             }
 
             uint dropEffectFormat = GetCachedFormat(ref cachedDropEffectFormat, PreferredDropEffectFormat);
 
-            Open(window);
-            try
+            lock (commitSync)
             {
-                // Advance requestVersion under the clipboard lock so any concurrent overlapped bitmap copy sees
-                // the newer clipboard write and does not overwrite CF_HDROP.
-                Interlocked.Increment(ref requestVersion);
-                if (!NativeMethods.EmptyClipboard()) throw new Win32Exception();
-                SetHandle(CF_HDROP, ref dropHandle);
-                SetHandle(dropEffectFormat, ref dropEffectHandle);
-                writtenCount = fullPaths.Count;
-                firstPath = fullPaths[0];
-                return true;
+                try
+                {
+                    Open(window);
+                }
+                catch (Win32Exception ex) when (ex.NativeErrorCode == ErrorInvalidWindowHandle)
+                {
+                    invalidWindow = true;
+                    return false;
+                }
+                try
+                {
+                    // Advance requestVersion under the clipboard lock so any concurrent overlapped bitmap copy sees
+                    // the newer clipboard write and does not overwrite CF_HDROP.
+                    Interlocked.Increment(ref requestVersion);
+                    if (!NativeMethods.EmptyClipboard()) throw new Win32Exception();
+                    SetHandle(CF_HDROP, ref dropHandle);
+                    SetHandle(dropEffectFormat, ref dropEffectHandle);
+                    writtenCount = fullPaths.Count;
+                    firstPath = fullPaths[0];
+                    return true;
+                }
+                finally { NativeMethods.CloseClipboard(); }
             }
-            finally { NativeMethods.CloseClipboard(); }
         }
         finally
         {
