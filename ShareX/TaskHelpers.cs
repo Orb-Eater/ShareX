@@ -101,6 +101,17 @@ namespace ShareX
 
             try
             {
+                if (OperatingSystem.IsWindows() && IdleMemoryCoordinator.IsCaptureJob(job) && DxgiDesktopCapturer.CanKickColdPrestart)
+                {
+                    TaskSettingsCapture captureSettings = (taskSettings != null && !taskSettings.UseDefaultCaptureSettings)
+                        ? (taskSettings.TaskSettingsReference ?? taskSettings).CaptureSettings
+                        : ApplicationState.DefaultTaskSettings?.CaptureSettings;
+                    if (captureSettings != null && !captureSettings.HDRScreenshotColorCorrection && captureSettings.ScreenshotDelay <= 0)
+                    {
+                        DxgiColdPrestart.Kick();
+                    }
+                }
+
                 HotkeyType capturedJob = job;
                 CultureInfo uiCulture = CultureInfo.CurrentUICulture;
                 DebugHelper.WriteLineDeferred(() => "Executing: " + capturedJob.GetLocalizedDescription(uiCulture));
