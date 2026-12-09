@@ -74,10 +74,6 @@ namespace ShareX
             try
             {
                 metadata.Image = screenshot.CaptureFullscreenProgressive(progressive, allowDxgi: !dxgiAcquireFailed);
-                if (metadata.Image == null)
-                {
-                    RollbackAutoIncrement(metadata, autoIncRollback);
-                }
                 metadata.ImageIsKnownOpaque = metadata.Image != null;
                 if (metadata.Image != null && progressive != null && progressive.IsBound)
                 {
@@ -88,6 +84,10 @@ namespace ShareX
             }
             finally
             {
+                if (metadata.Image == null)
+                {
+                    RollbackAutoIncrement(metadata, autoIncRollback);
+                }
                 progressive?.Dispose();
             }
         }

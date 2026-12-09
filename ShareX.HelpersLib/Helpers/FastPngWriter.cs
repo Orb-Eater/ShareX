@@ -2141,6 +2141,8 @@ public static unsafe class FastPngWriter
                 {
                     // Caller requested a different path than pre-opened: abort & clean up pre-opened file before sync write.
                     SignalAndWaitStreamThread(1);
+                    IntPtr discardedPng = Interlocked.Exchange(ref _streamClipPngHandle, IntPtr.Zero);
+                    if (discardedPng != IntPtr.Zero) WindowsClipboard.FreeHGlobal(discardedPng);
                     if (_streamFileCompleted && !string.IsNullOrEmpty(_streamFilePath))
                     {
                         try { if (File.Exists(_streamFilePath)) File.Delete(_streamFilePath); } catch { }
@@ -2289,8 +2291,6 @@ public static unsafe class FastPngWriter
                         BinaryPrimitives.WriteUInt32BigEndian(trailerAndCrc.Slice(0, 4), band.IdatCrc ^ 0xFFFFFFFFu);
                         WriteToDiskStage(trailerAndCrc.Slice(0, 4));
                     }
-
-                    // On disk-only saves, wait for clipDone safety: only recycle in StreamWriterLoop (above).
                 }
 
                 long tsBeforeClose = System.Diagnostics.Stopwatch.GetTimestamp();

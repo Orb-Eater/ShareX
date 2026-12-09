@@ -130,36 +130,46 @@ public partial class NotificationWindow : Window
         {
             Interlocked.Increment(ref _pendingShows);
             NotificationToastState.IncrementPending();
-            if (!ThreadPool.UnsafeQueueUserWorkItem(static state =>
+            bool queued = false;
+            try
             {
-                var (cfg, gen) = ((NotificationWindowConfig, int))state!;
-                try
+                queued = ThreadPool.UnsafeQueueUserWorkItem(static state =>
                 {
-                    if (gen != Volatile.Read(ref _closeGeneration))
+                    var (cfg, gen) = ((NotificationWindowConfig, int))state!;
+                    try
                     {
+                        if (gen != Volatile.Read(ref _closeGeneration))
+                        {
+                            cfg.Dispose();
+                            Interlocked.Decrement(ref _pendingShows);
+                            NotificationToastState.DecrementPending();
+                            return;
+                        }
+                        cfg.Image = SkiaImageHelpers.LoadImage(cfg.FilePath);
+                        if (gen != Volatile.Read(ref _closeGeneration) || (cfg.Image == null && string.IsNullOrEmpty(cfg.Text)))
+                        {
+                            cfg.Dispose();
+                            Interlocked.Decrement(ref _pendingShows);
+                            NotificationToastState.DecrementPending();
+                            return;
+                        }
+                        PostShowAlreadyCounted(cfg, gen);
+                    }
+                    catch (Exception ex)
+                    {
+                        DebugHelper.WriteException(ex, "Toast preview image decode failed.");
                         cfg.Dispose();
                         Interlocked.Decrement(ref _pendingShows);
                         NotificationToastState.DecrementPending();
-                        return;
                     }
-                    cfg.Image = SkiaImageHelpers.LoadImage(cfg.FilePath);
-                    if (gen != Volatile.Read(ref _closeGeneration) || (cfg.Image == null && string.IsNullOrEmpty(cfg.Text)))
-                    {
-                        cfg.Dispose();
-                        Interlocked.Decrement(ref _pendingShows);
-                        NotificationToastState.DecrementPending();
-                        return;
-                    }
-                    PostShowAlreadyCounted(cfg, gen);
-                }
-                catch (Exception ex)
-                {
-                    DebugHelper.WriteException(ex, "Toast preview image decode failed.");
-                    cfg.Dispose();
-                    Interlocked.Decrement(ref _pendingShows);
-                    NotificationToastState.DecrementPending();
-                }
-            }, (config, showGen), preferLocal: false))
+                }, (config, showGen), preferLocal: false);
+            }
+            catch (Exception ex)
+            {
+                DebugHelper.WriteException(ex, "Toast preview image decode queue failed.");
+                queued = false;
+            }
+            if (!queued)
             {
                 Interlocked.Decrement(ref _pendingShows);
                 NotificationToastState.DecrementPending();

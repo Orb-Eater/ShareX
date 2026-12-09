@@ -41,10 +41,16 @@ namespace ShareX
             {
                 return metadata;
             }
-            metadata.Image = dxgiAcquireFailed ? screenshot.CaptureRectangleNoDxgi(bounds) : screenshot.CaptureRectangle(bounds);
-            if (metadata.Image == null)
+            try
             {
-                CaptureFullscreen.RollbackAutoIncrement(metadata, autoIncRollback);
+                metadata.Image = dxgiAcquireFailed ? screenshot.CaptureRectangleNoDxgi(bounds) : screenshot.CaptureRectangle(bounds);
+            }
+            finally
+            {
+                if (metadata.Image == null)
+                {
+                    CaptureFullscreen.RollbackAutoIncrement(metadata, autoIncRollback);
+                }
             }
             metadata.ImageIsKnownOpaque = metadata.Image != null;
             return metadata;

@@ -136,6 +136,8 @@ internal static class WindowsClipboard
         int epochSnapshot;
         if (exactByteLength >= MinCachedDibBytes)
         {
+            // Never block waiting on an in-flight background prewarm: on rapid burst captures (<5 ms apart)
+            // allocating a fresh DIB avoids stalling the capture thread at the cost of a transient second buffer.
             IntPtr stale = IntPtr.Zero;
             lock (dibCacheLock)
             {
@@ -284,36 +286,59 @@ internal static class WindowsClipboard
                                 wp[(long)pg << 12] = 0;
                             }
                         }
-                        for (int i = 1; i < faultWorkers; i++)
+                        try
                         {
-                            Interlocked.Increment(ref batch.Pending);
-                            if (!ThreadPool.UnsafeQueueUserWorkItem(static b =>
+                            for (int i = 1; i < faultWorkers; i++)
                             {
-                                try { TouchSlice(b); }
-                                finally
+                                Interlocked.Increment(ref batch.Pending);
+                                bool queued = false;
+                                try
                                 {
-                                    if (Interlocked.Decrement(ref b.Pending) == 0)
+                                    queued = ThreadPool.UnsafeQueueUserWorkItem(static b =>
                                     {
-                                        lock (b.DoneGate) Monitor.Pulse(b.DoneGate);
-                                    }
+                                        try { TouchSlice(b); }
+                                        finally
+                                        {
+                                            if (Interlocked.Decrement(ref b.Pending) == 0)
+                                            {
+                                                lock (b.DoneGate) Monitor.Pulse(b.DoneGate);
+                                            }
+                                        }
+                                    }, batch, preferLocal: false);
                                 }
-                            }, batch, preferLocal: false))
+                                catch
+                                {
+                                    if (Interlocked.Decrement(ref batch.Pending) == 0)
+                                    {
+                                        lock (batch.DoneGate) Monitor.Pulse(batch.DoneGate);
+                                    }
+                                    throw;
+                                }
+                                if (!queued)
+                                {
+                                    if (Interlocked.Decrement(ref batch.Pending) == 0)
+                                    {
+                                        lock (batch.DoneGate) Monitor.Pulse(batch.DoneGate);
+                                    }
+                                    TouchSlice(batch);
+                                }
+                            }
+                            while (Volatile.Read(ref batch.NextWorker) < faultWorkers - 1)
                             {
-                                Interlocked.Decrement(ref batch.Pending);
                                 TouchSlice(batch);
                             }
                         }
-                        while (Volatile.Read(ref batch.NextWorker) < faultWorkers - 1)
+                        finally
                         {
-                            TouchSlice(batch);
-                        }
-                        if (Interlocked.Decrement(ref batch.Pending) > 0)
-                        {
-                            lock (batch.DoneGate)
+                            // Always drain every queued TouchSlice worker before GlobalUnlock/GlobalFree can run.
+                            if (Interlocked.Decrement(ref batch.Pending) > 0)
                             {
-                                while (Volatile.Read(ref batch.Pending) > 0)
+                                lock (batch.DoneGate)
                                 {
-                                    Monitor.Wait(batch.DoneGate);
+                                    while (Volatile.Read(ref batch.Pending) > 0)
+                                    {
+                                        Monitor.Wait(batch.DoneGate);
+                                    }
                                 }
                             }
                         }
