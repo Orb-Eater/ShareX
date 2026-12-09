@@ -646,6 +646,44 @@ internal static class WindowsClipboard
         return handle;
     }
 
+    public static unsafe IntPtr TryAllocLockedHGlobal(int byteLength, out byte* lockedPointer)
+    {
+        lockedPointer = null;
+        if (byteLength <= 0) return IntPtr.Zero;
+        IntPtr handle = NativeMethods.GlobalAlloc(GMEM_MOVEABLE, (UIntPtr)byteLength);
+        if (handle == IntPtr.Zero) return IntPtr.Zero;
+        IntPtr pointer = NativeMethods.GlobalLock(handle);
+        if (pointer == IntPtr.Zero)
+        {
+            NativeMethods.GlobalFree(handle);
+            return IntPtr.Zero;
+        }
+        lockedPointer = (byte*)pointer;
+        return handle;
+    }
+
+    public static unsafe bool TryReAllocLockedHGlobal(ref IntPtr handle, int newByteLength, out byte* lockedPointer)
+    {
+        lockedPointer = null;
+        if (handle == IntPtr.Zero || newByteLength <= 0) return false;
+        IntPtr resized = NativeMethods.GlobalReAlloc(handle, (UIntPtr)newByteLength, GMEM_MOVEABLE);
+        if (resized == IntPtr.Zero) return false;
+        handle = resized;
+        IntPtr pointer = NativeMethods.GlobalLock(handle);
+        if (pointer == IntPtr.Zero) return false;
+        lockedPointer = (byte*)pointer;
+        return true;
+    }
+
+    public static bool TryShrinkUnlockedHGlobal(ref IntPtr handle, int exactByteLength)
+    {
+        if (handle == IntPtr.Zero || exactByteLength <= 0) return false;
+        IntPtr resized = NativeMethods.GlobalReAlloc(handle, (UIntPtr)exactByteLength, GMEM_MOVEABLE);
+        if (resized == IntPtr.Zero) return false;
+        handle = resized;
+        return true;
+    }
+
     public static void UnlockHGlobal(IntPtr handle)
     {
         if (handle != IntPtr.Zero)
