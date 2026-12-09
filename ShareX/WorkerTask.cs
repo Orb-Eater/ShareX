@@ -646,6 +646,12 @@ namespace ShareX
 
         private bool DoAfterCaptureJobs()
         {
+            using FastPngWriter.DirectRingSession directRing = Info.Metadata?.TakeDirectRingPng();
+            if (directRing != null && directRing.IsCompleted && Image == null)
+            {
+                return CompleteDirectRingAfterCaptureJobs(directRing);
+            }
+
             if (Image == null)
             {
                 return true;
@@ -1827,6 +1833,164 @@ namespace ShareX
             Dispose();
         }
 
+        private bool CompleteDirectRingAfterCaptureJobs(FastPngWriter.DirectRingSession directRing)
+        {
+            AfterCaptureTasks afterJob = Info.TaskSettings.AfterCaptureJob;
+            bool forceTiff = Info.Metadata?.ForceTiffAndCopyFile == true;
+            bool wantsClipboard = !forceTiff && (afterJob & AfterCaptureTasks.CopyImageToClipboard) != 0;
+
+            WindowsClipboard.Intent? overlappedClipboardIntent = null;
+            if (OperatingSystem.IsWindows() && wantsClipboard)
+            {
+                try
+                {
+                    overlappedClipboardIntent = ClipboardHelpers.RegisterFastIntent();
+                }
+                catch
+                {
+                    overlappedClipboardIntent = null;
+                }
+            }
+
+            Info.FileName = Path.ChangeExtension(Info.FileName, "png");
+            string screenshotsFolder = TaskHelpers.GetScreenshotsFolder(Info.TaskSettings, Info.Metadata);
+            string directFilePath = TaskHelpers.HandleExistsFile(screenshotsFolder, Info.FileName, Info.TaskSettings);
+
+            void CommitClipboardHandles(WindowsClipboard.Intent intent, ref IntPtr dibH, int dibBytes, ref IntPtr pngH, int pngBytes)
+            {
+                long tsClipCommit0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                try
+                {
+                    IntPtr takeDib = dibH;
+                    IntPtr takePng = pngH;
+                    dibH = IntPtr.Zero;
+                    pngH = IntPtr.Zero;
+                    using ClipboardHelpers.PreparedClipboardImage prepared =
+                        ClipboardHelpers.CreateFromDirectDibAndPngHGlobals(
+                            directRing.Width, directRing.Height, Info.FileName,
+                            takeDib, dibBytes, takePng, pngBytes);
+                    if (ClipboardHelpers.CommitPreparedImage(intent, prepared))
+                    {
+                        lastClipboardCopied = true;
+                        DebugHelper.WriteLine("Image copied to clipboard.");
+                    }
+                }
+                catch (Exception clipEx)
+                {
+                    DebugHelper.WriteException(clipEx, "Overlapped clipboard copy failed.");
+                }
+                finally
+                {
+                    if (Info.Metadata != null)
+                    {
+                        Info.Metadata.ClipboardCommitMs = System.Diagnostics.Stopwatch
+                            .GetElapsedTime(tsClipCommit0, System.Diagnostics.Stopwatch.GetTimestamp()).TotalMilliseconds;
+                    }
+                }
+            }
+
+            if (string.IsNullOrEmpty(directFilePath))
+            {
+                if (overlappedClipboardIntent.HasValue &&
+                    directRing.TryBuildClipboardHandlesOnSaveSkip(out IntPtr skipPng, out int skipPngBytes, out IntPtr skipDib, out int skipDibBytes))
+                {
+                    try
+                    {
+                        CommitClipboardHandles(overlappedClipboardIntent.Value, ref skipDib, skipDibBytes, ref skipPng, skipPngBytes);
+                    }
+                    finally
+                    {
+                        if (skipPng != IntPtr.Zero) WindowsClipboard.FreeHGlobal(skipPng);
+                        if (skipDib != IntPtr.Zero) WindowsClipboard.FreeHGlobal(skipDib);
+                    }
+                }
+                return true;
+            }
+
+            bool wantOverlappedClip = overlappedClipboardIntent.HasValue;
+            IntPtr pngHGlobal = IntPtr.Zero;
+            IntPtr dibHGlobal = IntPtr.Zero;
+            int pngByteCount = 0;
+            int dibByteCount = 0;
+            bool directSaved = false;
+            try
+            {
+                directSaved = directRing.WriteToFileAndTakeClipboard(
+                    directFilePath,
+                    allocClipboardHGlobal: wantOverlappedClip,
+                    out pngHGlobal,
+                    out pngByteCount,
+                    out dibHGlobal,
+                    out dibByteCount);
+
+                if (directSaved)
+                {
+                    Info.FilePath = directFilePath;
+                    directLosslessFileSaved = true;
+                    if (Info.Metadata != null)
+                    {
+                        var prof = FastPngWriter.LastDirectWriteProfile;
+                        Info.Metadata.PngEncodeAndDibMs = prof.EncodeAndStreamMs;
+                        Info.Metadata.DiskFlushCloseMs = prof.DiskFlushCloseMs;
+                        Info.Metadata.ClipboardBufferMs = prof.ClipboardBufferMs;
+                    }
+                    DebugHelper.WriteLine("Image saved to file: " + Info.FilePath);
+                }
+            }
+            catch (Exception ex)
+            {
+                if (pngHGlobal != IntPtr.Zero)
+                {
+                    WindowsClipboard.FreeHGlobal(pngHGlobal);
+                    pngHGlobal = IntPtr.Zero;
+                }
+                if (dibHGlobal != IntPtr.Zero)
+                {
+                    WindowsClipboard.FreeHGlobal(dibHGlobal);
+                    dibHGlobal = IntPtr.Zero;
+                }
+
+                DebugHelper.WriteException(ex);
+                string message = $"{ShareX.Localization.Strings.ImageData_Write_Error_Message}\r\n\"{directFilePath}\"";
+                if (FileHelpers.IsAccessBlocked(ex))
+                {
+                    message += "\r\n\r\n" + ShareX.Localization.Strings.YourAntiVirusSoftwareOrTheControlledFolderAccessFeatureInWindowsCouldBeBlockingShareX;
+                }
+                ShareX.AvaloniaUI.MessageBox.Show(message, "ShareX - " + ShareX.Localization.Strings.Error,
+                    ShareX.AvaloniaUI.MessageBoxButtons.OK, ShareX.AvaloniaUI.MessageBoxIcon.Error);
+
+                if (wantOverlappedClip &&
+                    directRing.TryBuildClipboardHandlesOnSaveSkip(out IntPtr fbPng, out int fbPngBytes, out IntPtr fbDib, out int fbDibBytes))
+                {
+                    try
+                    {
+                        CommitClipboardHandles(overlappedClipboardIntent.Value, ref fbDib, fbDibBytes, ref fbPng, fbPngBytes);
+                    }
+                    finally
+                    {
+                        if (fbPng != IntPtr.Zero) WindowsClipboard.FreeHGlobal(fbPng);
+                        if (fbDib != IntPtr.Zero) WindowsClipboard.FreeHGlobal(fbDib);
+                    }
+                }
+                return true;
+            }
+
+            try
+            {
+                if (directSaved && wantOverlappedClip && dibHGlobal != IntPtr.Zero && pngHGlobal != IntPtr.Zero)
+                {
+                    CommitClipboardHandles(overlappedClipboardIntent.Value, ref dibHGlobal, dibByteCount, ref pngHGlobal, pngByteCount);
+                }
+            }
+            finally
+            {
+                if (pngHGlobal != IntPtr.Zero) WindowsClipboard.FreeHGlobal(pngHGlobal);
+                if (dibHGlobal != IntPtr.Zero) WindowsClipboard.FreeHGlobal(dibHGlobal);
+            }
+
+            return true;
+        }
+
         private void OnUploadersConfigWindowRequested(IUploaderService uploaderService)
         {
             if (UploadersConfigWindowRequested != null)
@@ -1837,6 +2001,7 @@ namespace ShareX
 
         public void Dispose()
         {
+            Info?.Metadata?.DisposeDirectRingPng();
             Info?.Metadata?.DisposeProgressivePng();
 
             if (Data != null)

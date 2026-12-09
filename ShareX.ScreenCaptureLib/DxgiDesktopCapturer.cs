@@ -620,6 +620,227 @@ public static unsafe partial class DxgiDesktopCapturer
         }
     }
 
+    internal static bool TryCaptureToDirectRingPng(Rectangle rect, out bool cancelRequest, IDirectRingPngSink sink,
+        Func<Rectangle, Func<Rectangle, uint[], bool>, bool>? prepareCursor = null)
+    {
+        long lockStart = Stopwatch.GetTimestamp();
+        lock (SyncLock)
+        {
+            LinkWork work = _work = new LinkWork(MsSince(lockStart));
+            try
+            {
+                return TryCaptureToDirectRingPngCore(rect, out cancelRequest, sink, prepareCursor);
+            }
+            finally
+            {
+                LastReadDetail = work.Describe();
+                _work = null;
+            }
+        }
+    }
+
+    private static bool TryCaptureToDirectRingPngCore(Rectangle rect, out bool cancelRequest, IDirectRingPngSink sink,
+        Func<Rectangle, Func<Rectangle, uint[], bool>, bool>? prepareCursor)
+    {
+        cancelRequest = false;
+        if (!OperatingSystem.IsWindows() || sink == null ||
+            rect.Width <= 0 || rect.Height <= 0 || rect.Width > 16384 ||
+            (long)rect.X + rect.Width > int.MaxValue || (long)rect.Y + rect.Height > int.MaxValue)
+        {
+            return false;
+        }
+
+        LastRefusal = "";
+        ResetCursorExtentLocked();
+        if (_shutdown || DeviceBeingMadeLocked()) return false;
+        int generation = Volatile.Read(ref _generation);
+        List<OutputSlot>? layoutOnFailure = null;
+        bool anyTileCopied = false;
+        try
+        {
+            if (!EnsureTopologyLocked(out bool freshlyEnumerated) || _outputs.Count == 0)
+            {
+                LastRefusal = "no screens to duplicate";
+                return false;
+            }
+
+            List<OutputSlot> intersecting = FindIntersectingOutputsLocked(rect);
+            if (intersecting.Count == 0) return false;
+            if (freshlyEnumerated
+                ? !GdiMonitorInventoryMatches(rect, intersecting)
+                : !LiveLayoutMatchesLocked(rect, intersecting))
+            {
+                LastRefusal = "screen layout changed";
+                DisposeAllLocked();
+                return false;
+            }
+            if (!AreDisjoint(rect, intersecting))
+            {
+                LastRefusal = "screens overlap";
+                return false;
+            }
+
+            AdapterSession sharedAdapter = intersecting[0].Adapter;
+            for (int i = 0; i < intersecting.Count; i++)
+            {
+                OutputSlot slot = intersecting[i];
+                if (slot.IsHdr)
+                {
+                    LastRefusal = $"{slot.DeviceName} is in HDR";
+                    return false;
+                }
+                if (!ReferenceEquals(slot.Adapter, sharedAdapter) ||
+                    slot.Rotation is not (ModeRotation.Identity or ModeRotation.Unspecified))
+                {
+                    return false;
+                }
+            }
+
+            layoutOnFailure = intersecting;
+            if (!AcquireOutputsLocked(intersecting, ref anyTileCopied))
+            {
+                if (anyTileCopied && !FrozenLayoutMatchesLocked(rect, intersecting, generation, allowStaleFactoryGdiFallback: true))
+                {
+                    cancelRequest = true;
+                    DisposeAllLocked();
+                    return false;
+                }
+
+                foreach (OutputSlot slot in _outputs) slot.ReleaseTransient();
+                return false;
+            }
+
+            _linkWanted = true;
+
+            if (generation != Volatile.Read(ref _generation) || _factory == null || !_factory.IsCurrent || HasRemovedAdapterDeviceLocked())
+            {
+                LastRefusal = "screens changed during the capture";
+                cancelRequest = !FrozenLayoutMatchesLocked(rect, intersecting, generation, allowStaleFactoryGdiFallback: true);
+                DisposeAllLocked();
+                return false;
+            }
+
+            if (sharedAdapter.Device == null || sharedAdapter.Context == null ||
+                sharedAdapter.Device.DeviceRemovedReason.Failure)
+            {
+                return false;
+            }
+
+            if (!sink.TryBegin(rect.Width, rect.Height, out int bandCount, out int groupSizeBands, out int slotHeight) ||
+                bandCount <= 1 || groupSizeBands <= 0 || slotHeight <= 0 || slotHeight > 16384)
+            {
+                return false;
+            }
+
+            bool ReadPatchLocked(Rectangle patchWorld, uint[] destBgra)
+            {
+                if (patchWorld.Width <= 0 || patchWorld.Height <= 0 ||
+                    destBgra == null || destBgra.Length < (long)patchWorld.Width * patchWorld.Height)
+                {
+                    return false;
+                }
+
+                int totalPx = checked(patchWorld.Width * patchWorld.Height);
+                Array.Fill(destBgra, 0xFF000000u, 0, totalPx);
+
+                if (sharedAdapter.Device == null || sharedAdapter.Context == null ||
+                    sharedAdapter.Device.DeviceRemovedReason.Failure)
+                {
+                    return false;
+                }
+
+                ID3D11DeviceContext pCtx = sharedAdapter.Context;
+                for (int i = 0; i < intersecting.Count; i++)
+                {
+                    OutputSlot slot = intersecting[i];
+                    Rectangle inter = Rectangle.Intersect(patchWorld, slot.Bounds);
+                    if (inter.Width <= 0 || inter.Height <= 0) continue;
+                    if (slot.LastFrameTexture == null) return false;
+
+                    int localX = inter.X - slot.Bounds.X;
+                    int localY = inter.Y - slot.Bounds.Y;
+                    Box srcBox = new(localX, localY, 0, localX + inter.Width, localY + inter.Height, 1);
+                    ValidateBox(srcBox, slot.LastFrameTexture.Description);
+
+                    bool transient = inter.Width > 512 || inter.Height > 512;
+                    ID3D11Texture2D staging = transient
+                        ? sharedAdapter.CreateTransientStagingTexture(inter.Width, inter.Height)
+                        : sharedAdapter.EnsurePatchStagingTexture(inter.Width, inter.Height);
+                    try
+                    {
+                        Box mappedBox = new(0, 0, 0, inter.Width, inter.Height, 1);
+                        ValidateBox(mappedBox, staging.Description);
+                        pCtx.CopySubresourceRegion(staging, 0, 0, 0, 0, slot.LastFrameTexture, 0, srcBox);
+                        if (pCtx.Map(staging, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None, out MappedSubresource mapped).Failure)
+                        {
+                            return false;
+                        }
+                        try
+                        {
+                            int pitch = checked((int)mapped.RowPitch);
+                            if (mapped.DataPointer == IntPtr.Zero || pitch <= 0 || inter.Width * 4 > pitch ||
+                                ((long)inter.Height - 1) * pitch + inter.Width * 4 > (long)staging.Description.Height * pitch)
+                            {
+                                return false;
+                            }
+                            int dstX = inter.X - patchWorld.X;
+                            int dstY = inter.Y - patchWorld.Y;
+                            byte* srcBase = (byte*)mapped.DataPointer;
+                            for (int y = 0; y < inter.Height; y++)
+                            {
+                                uint* sRow = (uint*)(srcBase + (long)y * pitch);
+                                int dOff = (dstY + y) * patchWorld.Width + dstX;
+                                for (int x = 0; x < inter.Width; x++)
+                                {
+                                    destBgra[dOff + x] = sRow[x] | 0xFF000000u;
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            pCtx.Unmap(staging, 0);
+                        }
+                    }
+                    finally
+                    {
+                        if (transient) staging.Dispose();
+                    }
+                }
+                return true;
+            }
+
+            if (!ReadbackOutputsToDirectRingLocked(rect, sharedAdapter, intersecting, sink, bandCount, groupSizeBands, slotHeight,
+                    prepareCursor != null ? () => prepareCursor(rect, ReadPatchLocked) : null))
+            {
+                sink.Cancel();
+                return false;
+            }
+
+            if (!FrozenLayoutMatchesLocked(rect, intersecting, generation))
+            {
+                sink.Cancel();
+                cancelRequest = true;
+                DisposeAllLocked();
+                return false;
+            }
+
+            sink.MarkCompleted();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            sink.Cancel();
+            if (anyTileCopied && layoutOnFailure != null && !cancelRequest)
+            {
+                cancelRequest = !FrozenLayoutMatchesLocked(rect, layoutOnFailure, generation, allowStaleFactoryGdiFallback: true);
+            }
+            LastRefusal = "error: " + ex.GetType().Name;
+            DebugHelper.WriteException(ex, "DXGI direct ring capture failed.");
+            DisposeAllLocked();
+            return false;
+        }
+    }
+
     private static SKBitmap? TryCaptureToBitmapCore(Rectangle rect, out bool cancelRequest, IProgressivePngSink? progressivePng)
     {
         cancelRequest = false;
@@ -2515,6 +2736,7 @@ public static unsafe partial class DxgiDesktopCapturer
             slot.StagingTexture?.Dispose();
             slot.StagingTexture = null;
             slot.ReleaseStagingStrips();
+            slot.Adapter.ReleaseDirectRingStagings();
             slot.TexWidth = w;
             slot.TexHeight = h;
 
@@ -2800,6 +3022,417 @@ public static unsafe partial class DxgiDesktopCapturer
         public readonly int SliceCount = sliceCount;
     }
 
+    private readonly struct RingOutputCopy(ID3D11Texture2D texture, int srcBaseX, int srcBaseY, int localX, int localY, int width, int height)
+    {
+        public readonly ID3D11Texture2D Texture = texture;
+        public readonly int SrcBaseX = srcBaseX;
+        public readonly int SrcBaseY = srcBaseY;
+        public readonly int LocalX = localX;
+        public readonly int LocalY = localY;
+        public readonly int Width = width;
+        public readonly int Height = height;
+    }
+
+    private static int GetEffectiveProcessorCount()
+    {
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool GetProcessAffinityMask(IntPtr hProcess, out nuint lpProcessAffinityMask, out nuint lpSystemAffinityMask);
+
+        int effProcs = Environment.ProcessorCount;
+        if (OperatingSystem.IsWindows() && GetProcessAffinityMask((IntPtr)(-1), out nuint procMask, out _))
+        {
+            int maskCount = BitOperations.PopCount(procMask);
+            if (maskCount > 0 && maskCount < effProcs) effProcs = maskCount;
+        }
+        return Math.Max(1, effProcs);
+    }
+
+    private static bool ReadbackOutputsToDirectRingLocked(Rectangle captureRect, AdapterSession adapter, List<OutputSlot> intersecting,
+        IDirectRingPngSink sink, int bandCount, int groupSizeBands, int slotHeight, Func<bool>? prepareCursorAfterPrime)
+    {
+        int width = captureRect.Width;
+        int height = captureRect.Height;
+        ID3D11DeviceContext ctx = adapter.Context!;
+
+        int outCount = 0;
+        RingOutputCopy[] copies = new RingOutputCopy[intersecting.Count];
+        Rectangle[] sortedLocalMonitors = new Rectangle[intersecting.Count];
+        for (int i = 0; i < intersecting.Count; i++)
+        {
+            OutputSlot slot = intersecting[i];
+            Rectangle inter = Rectangle.Intersect(captureRect, slot.Bounds);
+            if (inter.Width <= 0 || inter.Height <= 0) continue;
+            if (slot.LastFrameTexture == null)
+            {
+                throw new InvalidOperationException("Output texture unavailable for direct ring capture.");
+            }
+            int localX = inter.X - captureRect.X;
+            int localY = inter.Y - captureRect.Y;
+            int srcX = inter.X - slot.Bounds.X;
+            int srcY = inter.Y - slot.Bounds.Y;
+            ValidateBox(new Box(srcX, srcY, 0, srcX + inter.Width, srcY + inter.Height, 1), slot.LastFrameTexture.Description);
+            copies[outCount] = new RingOutputCopy(slot.LastFrameTexture, srcX, srcY, localX, localY, inter.Width, inter.Height);
+            sortedLocalMonitors[outCount] = new Rectangle(localX, localY, inter.Width, inter.Height);
+            outCount++;
+        }
+        if (outCount == 0) return false;
+        if (outCount < sortedLocalMonitors.Length)
+        {
+            Array.Resize(ref sortedLocalMonitors, outCount);
+        }
+
+        // Inline insertion sort ascending by X so DirectRingSession walks disjoint monitor spans left-to-right.
+        for (int i = 1; i < outCount; i++)
+        {
+            Rectangle key = sortedLocalMonitors[i];
+            int j = i - 1;
+            while (j >= 0 && sortedLocalMonitors[j].X > key.X)
+            {
+                sortedLocalMonitors[j + 1] = sortedLocalMonitors[j];
+                j--;
+            }
+            sortedLocalMonitors[j + 1] = key;
+        }
+
+        int numGroups = (bandCount + groupSizeBands - 1) / groupSizeBands;
+        int[] groupB0 = new int[numGroups];
+        int[] groupB1 = new int[numGroups];
+        int[] groupCopyFirst = new int[numGroups];
+        int[] groupCopyCount = new int[numGroups];
+        int[] groupNextBand = new int[numGroups];
+        for (int g = 0; g < numGroups; g++)
+        {
+            int b0 = g * groupSizeBands;
+            int b1 = Math.Min(bandCount, b0 + groupSizeBands);
+            int firstY = (int)((long)height * b0 / bandCount);
+            int endY = (int)((long)height * b1 / bandCount);
+            int copyFirstY = firstY == 0 ? 0 : firstY - 1;
+            int copyRowCount = endY - copyFirstY;
+            if (copyRowCount <= 0 || copyRowCount > slotHeight)
+            {
+                return false;
+            }
+            groupB0[g] = b0;
+            groupB1[g] = b1;
+            groupCopyFirst[g] = copyFirstY;
+            groupCopyCount[g] = copyRowCount;
+            groupNextBand[g] = b0;
+        }
+
+        ID3D11Texture2D[] ring = adapter.EnsureDirectRingStagings(width, slotHeight);
+
+        void QueueCopyGroup(int g, ID3D11Texture2D dstSlot)
+        {
+            int copyFirstY = groupCopyFirst[g];
+            int copyEndY = copyFirstY + groupCopyCount[g];
+            for (int i = 0; i < outCount; i++)
+            {
+                ref readonly RingOutputCopy c = ref copies[i];
+                int ovY0 = Math.Max(copyFirstY, c.LocalY);
+                int ovY1 = Math.Min(copyEndY, c.LocalY + c.Height);
+                if (ovY1 <= ovY0) continue;
+                int srcY0 = c.SrcBaseY + (ovY0 - c.LocalY);
+                int srcY1 = c.SrcBaseY + (ovY1 - c.LocalY);
+                Box srcBox = new(c.SrcBaseX, srcY0, 0, c.SrcBaseX + c.Width, srcY1, 1);
+                ctx.CopySubresourceRegion(dstSlot, 0, (uint)c.LocalX, (uint)(ovY0 - copyFirstY), 0, c.Texture, 0, srcBox);
+            }
+            ctx.Flush();
+        }
+
+        // Prime first two slots immediately so PCIe DMA overlaps cursor bitmap preparation before Map(ring[0]).
+        QueueCopyGroup(0, ring[0]);
+        if (numGroups > 1)
+        {
+            QueueCopyGroup(1, ring[1]);
+        }
+
+        if (prepareCursorAfterPrime != null && !prepareCursorAfterPrime())
+        {
+            return false;
+        }
+
+        int effProcs = GetEffectiveProcessorCount();
+        IntPtr[] slotPtr = new IntPtr[3];
+        int[] slotPitch = new int[3];
+        int[] slotCopyFirst = new int[3];
+        int[] slotCopyCount = new int[3];
+        int[] slotRemaining = new int[3];
+        bool[] isMapped = new bool[3];
+
+        int activeGroupHead = 0;
+        int mappedGroupCount = 0;
+        int mappingFinished = 0;
+        int activeWorkers = 0;
+        int waitingWorkers = 0;
+        int callerWaitingSlot = -1;
+        Exception? failure = null;
+        object gate = new();
+        object? callerWorkerState = null;
+
+        void RunBand(int g, int s, int bandIndex, ref object? workerState)
+        {
+            try
+            {
+                if (Volatile.Read(ref failure) == null)
+                {
+                    sink.EncodeBandFromRingSlot(bandIndex, slotPtr[s], slotPitch[s],
+                        slotCopyFirst[s], slotCopyCount[s], sortedLocalMonitors, ref workerState);
+                }
+            }
+            catch (Exception ex)
+            {
+                sink.RecordFailure(ex);
+                Interlocked.CompareExchange(ref failure, ex, null);
+                lock (gate) Monitor.PulseAll(gate);
+            }
+            finally
+            {
+                if (Interlocked.Decrement(ref slotRemaining[s]) == 0)
+                {
+                    if (Volatile.Read(ref activeGroupHead) == g)
+                    {
+                        Interlocked.CompareExchange(ref activeGroupHead, g + 1, g);
+                    }
+                    Interlocked.MemoryBarrier();
+                    if (Volatile.Read(ref callerWaitingSlot) == s)
+                    {
+                        lock (gate) Monitor.PulseAll(gate);
+                    }
+                }
+            }
+        }
+
+        bool TryClaimAndRunAnyMapped(ref object? workerState)
+        {
+            int limit = Volatile.Read(ref mappedGroupCount);
+            int head = Volatile.Read(ref activeGroupHead);
+            for (int g = head; g < limit; g++)
+            {
+                int b1 = groupB1[g];
+                if (Volatile.Read(ref groupNextBand[g]) >= b1) continue;
+                int b = Interlocked.Increment(ref groupNextBand[g]) - 1;
+                if (b < b1)
+                {
+                    RunBand(g, g % 3, b, ref workerState);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        void HelperLoop()
+        {
+            object? workerState = null;
+            try
+            {
+                while (Volatile.Read(ref failure) == null)
+                {
+                    if (TryClaimAndRunAnyMapped(ref workerState))
+                    {
+                        continue;
+                    }
+                    if (Volatile.Read(ref mappingFinished) != 0)
+                    {
+                        if (!TryClaimAndRunAnyMapped(ref workerState)) break;
+                        continue;
+                    }
+
+                    lock (gate)
+                    {
+                        Interlocked.Increment(ref waitingWorkers);
+                        try
+                        {
+                            if (Volatile.Read(ref failure) == null && Volatile.Read(ref mappingFinished) == 0)
+                            {
+                                int limit = Volatile.Read(ref mappedGroupCount);
+                                bool hasUnclaimed = false;
+                                for (int g = Volatile.Read(ref activeGroupHead); g < limit; g++)
+                                {
+                                    if (Volatile.Read(ref groupNextBand[g]) < groupB1[g])
+                                    {
+                                        hasUnclaimed = true;
+                                        break;
+                                    }
+                                }
+                                if (!hasUnclaimed)
+                                {
+                                    Monitor.Wait(gate);
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            Interlocked.Decrement(ref waitingWorkers);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                if (workerState != null)
+                {
+                    try { sink.ReturnWorkerState(workerState); } catch { }
+                }
+                if (Interlocked.Decrement(ref activeWorkers) == 0)
+                {
+                    lock (gate) Monitor.PulseAll(gate);
+                }
+            }
+        }
+
+        try
+        {
+            int helperCount = Math.Min(bandCount, effProcs) - 1;
+            Action helperAction = HelperLoop;
+
+            for (int g = 0; g < numGroups; g++)
+            {
+                if (Volatile.Read(ref failure) != null) break;
+
+                int s = g % 3;
+                if (ctx.Map(ring[s], 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None, out MappedSubresource mj).Failure)
+                {
+                    throw new InvalidOperationException("Failed to map D3D11 direct ring staging texture.");
+                }
+                isMapped[s] = true;
+
+                int pitch = checked((int)mj.RowPitch);
+                int copyRows = groupCopyCount[g];
+                Texture2DDescription sDesc = ring[s].Description;
+                if (mj.DataPointer == IntPtr.Zero || pitch <= 0 || checked((long)width * 4) > pitch ||
+                    copyRows > sDesc.Height || ((long)copyRows - 1) * pitch + (long)width * 4 > (long)sDesc.Height * pitch)
+                {
+                    throw new InvalidOperationException("Invalid D3D11 direct ring staging mapping.");
+                }
+
+                slotPtr[s] = mj.DataPointer;
+                slotPitch[s] = pitch;
+                slotCopyFirst[s] = groupCopyFirst[g];
+                slotCopyCount[s] = copyRows;
+                Volatile.Write(ref slotRemaining[s], groupB1[g] - groupB0[g]);
+                Volatile.Write(ref mappedGroupCount, g + 1);
+
+                if (g == 0)
+                {
+                    for (int w = 0; w < helperCount; w++)
+                    {
+                        Interlocked.Increment(ref activeWorkers);
+                        if (!ThreadPool.UnsafeQueueUserWorkItem(static state => state(), helperAction, preferLocal: false))
+                        {
+                            Interlocked.Decrement(ref activeWorkers);
+                            break;
+                        }
+                    }
+                }
+                else
+                {
+                    Interlocked.MemoryBarrier();
+                    if (Volatile.Read(ref waitingWorkers) > 0)
+                    {
+                        lock (gate) Monitor.PulseAll(gate);
+                    }
+                }
+
+                if (g + 2 < numGroups)
+                {
+                    int rs = (g + 2) % 3;
+                    if (isMapped[rs])
+                    {
+                        int oldG = g - 1;
+                        int oldB1 = groupB1[oldG];
+                        // Caller steals any unclaimed bands of the oldest mapped slot first so progress holds even with 0 helpers.
+                        while (Volatile.Read(ref failure) == null && Volatile.Read(ref groupNextBand[oldG]) < oldB1)
+                        {
+                            int b = Interlocked.Increment(ref groupNextBand[oldG]) - 1;
+                            if (b < oldB1)
+                            {
+                                RunBand(oldG, rs, b, ref callerWorkerState);
+                            }
+                            else
+                            {
+                                break;
+                            }
+                        }
+
+                        if (Volatile.Read(ref slotRemaining[rs]) > 0 && Volatile.Read(ref failure) == null)
+                        {
+                            lock (gate)
+                            {
+                                Volatile.Write(ref callerWaitingSlot, rs);
+                                try
+                                {
+                                    while (Volatile.Read(ref slotRemaining[rs]) > 0 && Volatile.Read(ref failure) == null)
+                                    {
+                                        Monitor.Wait(gate);
+                                    }
+                                }
+                                finally
+                                {
+                                    Volatile.Write(ref callerWaitingSlot, -1);
+                                }
+                            }
+                        }
+
+                        if (Volatile.Read(ref failure) != null) break;
+
+                        ctx.Unmap(ring[rs], 0);
+                        isMapped[rs] = false;
+                    }
+
+                    QueueCopyGroup(g + 2, ring[rs]);
+                }
+            }
+
+            lock (gate)
+            {
+                Volatile.Write(ref mappingFinished, 1);
+                Monitor.PulseAll(gate);
+            }
+
+            while (Volatile.Read(ref failure) == null && TryClaimAndRunAnyMapped(ref callerWorkerState))
+            {
+            }
+        }
+        catch (Exception ex)
+        {
+            sink.RecordFailure(ex);
+            Interlocked.CompareExchange(ref failure, ex, null);
+            lock (gate)
+            {
+                Volatile.Write(ref mappingFinished, 1);
+                Monitor.PulseAll(gate);
+            }
+        }
+        finally
+        {
+            lock (gate)
+            {
+                while (Volatile.Read(ref activeWorkers) != 0)
+                {
+                    Monitor.Wait(gate);
+                }
+            }
+
+            if (callerWorkerState != null)
+            {
+                try { sink.ReturnWorkerState(callerWorkerState); } catch { }
+            }
+
+            for (int s = 0; s < 3; s++)
+            {
+                if (isMapped[s])
+                {
+                    ctx.Unmap(ring[s], 0);
+                    isMapped[s] = false;
+                }
+            }
+        }
+
+        if (failure != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
+        return true;
+    }
+
     /// <summary>
     /// Maps staging textures in queue order on the single immediate-context calling thread while a single work-stealing
     /// worker pool fills uncovered dead-corner rectangles and copies already-mapped strips concurrently. Never calls
@@ -2833,17 +3466,7 @@ public static unsafe partial class DxgiDesktopCapturer
             return;
         }
 
-        [DllImport("kernel32.dll", SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        static extern bool GetProcessAffinityMask(IntPtr hProcess, out nuint lpProcessAffinityMask, out nuint lpSystemAffinityMask);
-
-        int effProcs = Environment.ProcessorCount;
-        if (OperatingSystem.IsWindows() && GetProcessAffinityMask((IntPtr)(-1), out nuint procMask, out _))
-        {
-            int maskCount = BitOperations.PopCount(procMask);
-            if (maskCount > 0 && maskCount < effProcs) effProcs = maskCount;
-        }
-        effProcs = Math.Max(1, effProcs);
+        int effProcs = GetEffectiveProcessorCount();
 
         int jobCount = jobs.Count;
         List<ReadbackSlice> sliceList = new(Math.Max(jobCount * 16 + 16, 128));
@@ -3658,6 +4281,9 @@ public static unsafe partial class DxgiDesktopCapturer
         private ID3D11Texture2D? _patchStaging;
         private int _patchW;
         private int _patchH;
+        private ID3D11Texture2D?[]? _ringStagings;
+        private int _ringW;
+        private int _ringH;
         private ID3D11Query? _eventQuery;
 
         public IDXGIAdapter1 Adapter { get; } = adapter;
@@ -3771,6 +4397,7 @@ public static unsafe partial class DxgiDesktopCapturer
             _patchStaging = null;
             _patchW = 0;
             _patchH = 0;
+            ReleaseDirectRingStagings();
             _eventQuery?.Dispose();
             _eventQuery = null;
             ID3D11DeviceContext? context = Context;
@@ -3794,6 +4421,7 @@ public static unsafe partial class DxgiDesktopCapturer
             _patchStaging = null;
             _patchW = 0;
             _patchH = 0;
+            ReleaseDirectRingStagings();
             _eventQuery?.Dispose();
             _eventQuery = null;
 
@@ -3948,6 +4576,75 @@ public static unsafe partial class DxgiDesktopCapturer
             });
             _subrectStagings[slotIndex] = (tex, newW, newH);
             return tex;
+        }
+
+        public ID3D11Texture2D[] EnsureDirectRingStagings(int width, int height)
+        {
+            if (width <= 0 || height <= 0)
+            {
+                throw new ArgumentOutOfRangeException(width <= 0 ? nameof(width) : nameof(height),
+                    "Ring staging texture dimensions must be positive.");
+            }
+
+            const int slotCount = 3;
+            if (_ringStagings != null && _ringStagings.Length == slotCount &&
+                _ringW == width && _ringH == height &&
+                _ringStagings[0] != null && _ringStagings[1] != null && _ringStagings[2] != null)
+            {
+                return _ringStagings!;
+            }
+
+            ReleaseDirectRingStagings();
+
+            ID3D11Texture2D[] created = new ID3D11Texture2D[slotCount];
+            Texture2DDescription desc = new()
+            {
+                Width = checked((uint)width),
+                Height = checked((uint)height),
+                MipLevels = 1,
+                ArraySize = 1,
+                Format = Format.B8G8R8A8_UNorm,
+                SampleDescription = new SampleDescription(1, 0),
+                Usage = ResourceUsage.Staging,
+                BindFlags = BindFlags.None,
+                CPUAccessFlags = CpuAccessFlags.Read,
+                MiscFlags = ResourceOptionFlags.None
+            };
+            int made = 0;
+            try
+            {
+                for (; made < slotCount; made++)
+                {
+                    created[made] = Device!.CreateTexture2D(desc);
+                }
+            }
+            catch
+            {
+                for (int i = 0; i < made; i++)
+                {
+                    created[i].Dispose();
+                }
+                throw;
+            }
+
+            _ringStagings = created;
+            _ringW = width;
+            _ringH = height;
+            return created;
+        }
+
+        public void ReleaseDirectRingStagings()
+        {
+            ID3D11Texture2D?[]? ring = _ringStagings;
+            _ringStagings = null;
+            _ringW = 0;
+            _ringH = 0;
+            if (ring == null) return;
+            for (int i = 0; i < ring.Length; i++)
+            {
+                ring[i]?.Dispose();
+                ring[i] = null;
+            }
         }
 
         public ID3D11Texture2D EnsurePatchStagingTexture(int width, int height)
@@ -4438,4 +5135,15 @@ internal interface IProgressivePngSink : IDisposable
     void WaitAllWorkersExited();
     void CancelAndWait();
     void InvalidateRows(int top, int bottom);
+}
+
+internal interface IDirectRingPngSink : IDisposable
+{
+    bool TryBegin(int width, int height, out int bandCount, out int groupSizeBands, out int slotHeight);
+    void EncodeBandFromRingSlot(int bandIndex, IntPtr slotPtr, int slotRowPitch, int slotCopyFirstY, int slotCopyRowCount,
+        Rectangle[] sortedLocalMonitors, ref object? workerState);
+    void ReturnWorkerState(object workerState);
+    void RecordFailure(Exception ex);
+    void MarkCompleted();
+    void Cancel();
 }

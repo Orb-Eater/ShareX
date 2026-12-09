@@ -44,6 +44,7 @@ namespace ShareX.HelpersLib
         public Point DrawPosition => new Point(Position.X - Hotspot.X, Position.Y - Hotspot.Y);
         public bool IsVisible { get; private set; }
         private Size _nativeSize;
+        internal Size EffectiveSize => Size.IsEmpty ? _nativeSize : Size;
 
         public CursorData()
         {

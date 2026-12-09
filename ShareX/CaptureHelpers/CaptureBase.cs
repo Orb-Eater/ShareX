@@ -179,7 +179,7 @@ namespace ShareX
 
         private bool AfterCapture(TaskMetadata metadata, TaskSettings taskSettings)
         {
-            if (metadata != null && metadata.Image != null)
+            if (metadata != null && metadata.HasImagePayload)
             {
                 if ((taskSettings.AfterCaptureJob & AfterCaptureTasks.AnnotateImage) != 0 && !AllowAnnotation)
                 {
@@ -198,6 +198,7 @@ namespace ShareX
                 return TaskManager.IsBusy;
             }
 
+            metadata?.DisposeDirectRingPng();
             return false;
         }
 

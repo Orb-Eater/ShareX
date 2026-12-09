@@ -1153,6 +1153,24 @@ public static partial class SkiaImageHelpers
             allocDibHGlobal: allocDibHGlobal, allowContinueAfterReadback: allowContinueAfterReadback);
     }
 
+    public static FastPngWriter.DirectRingSession TryCreateDirectRingOpaquePngSession(
+        PNGBitDepth depth, SKPngEncoderOptions options, bool allocDibHGlobal)
+    {
+        if (depth is not (PNGBitDepth.Default or PNGBitDepth.Automatic or PNGBitDepth.Bit24) ||
+            !TryGetFastFilter(options.FilterFlags, out FastPngFilter filter))
+        {
+            return null;
+        }
+
+        int fastLevel = ToFastPngLevel(options.ZLibLevel);
+        if (!FastPngWriter.CanUseFastDeflate(fastLevel))
+        {
+            return null;
+        }
+
+        return new FastPngWriter.DirectRingSession(filter, fastLevel, allocDibHGlobal);
+    }
+
     public static unsafe bool TrySaveOpaquePngDirect(SKBitmap bitmap, string filePath, PNGBitDepth depth,
         SKPngEncoderOptions options, bool allocClipboardHGlobal, bool allocDibHGlobal,
         out IntPtr pngHGlobal, out int pngByteCount, out IntPtr dibHGlobal, out int dibByteCount,

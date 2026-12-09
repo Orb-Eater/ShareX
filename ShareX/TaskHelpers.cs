@@ -698,10 +698,10 @@ namespace ShareX
 
             if (metadata != null)
             {
-                if (metadata.Image != null)
+                if (metadata.ImageWidth > 0 && metadata.ImageHeight > 0)
                 {
-                    nameParser.ImageWidth = metadata.Image.Width;
-                    nameParser.ImageHeight = metadata.Image.Height;
+                    nameParser.ImageWidth = metadata.ImageWidth;
+                    nameParser.ImageHeight = metadata.ImageHeight;
                 }
 
                 nameParser.WindowText = metadata.WindowTitle;
@@ -741,10 +741,10 @@ namespace ShareX
 
             if (metadata != null)
             {
-                if (metadata.Image != null)
+                if (metadata.ImageWidth > 0 && metadata.ImageHeight > 0)
                 {
-                    nameParser.ImageWidth = metadata.Image.Width;
-                    nameParser.ImageHeight = metadata.Image.Height;
+                    nameParser.ImageWidth = metadata.ImageWidth;
+                    nameParser.ImageHeight = metadata.ImageHeight;
                 }
 
                 nameParser.WindowText = metadata.WindowTitle;

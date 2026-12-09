@@ -74,7 +74,40 @@ namespace ShareX
         internal double ClipboardBufferMs { get; set; }
         internal double ClipboardCommitMs { get; set; }
 
+        private int imageWidth;
+        private int imageHeight;
+        internal int ImageWidth => Image != null ? Image.Width : imageWidth;
+        internal int ImageHeight => Image != null ? Image.Height : imageHeight;
+        internal bool HasDirectRingPng => Volatile.Read(ref directRingPng) != null;
+        internal bool HasImagePayload => Image != null || HasDirectRingPng;
+
+        internal void SetImageDimensions(int width, int height)
+        {
+            imageWidth = width;
+            imageHeight = height;
+        }
+
         private FastPngWriter.ProgressiveSession progressivePng;
+        private FastPngWriter.DirectRingSession directRingPng;
+
+        internal void SetDirectRingPng(FastPngWriter.DirectRingSession session)
+        {
+            FastPngWriter.DirectRingSession prev = Interlocked.Exchange(ref directRingPng, session);
+            if (!ReferenceEquals(prev, session))
+            {
+                prev?.Dispose();
+            }
+        }
+
+        internal FastPngWriter.DirectRingSession TakeDirectRingPng()
+        {
+            return Interlocked.Exchange(ref directRingPng, null);
+        }
+
+        internal void DisposeDirectRingPng()
+        {
+            Interlocked.Exchange(ref directRingPng, null)?.Dispose();
+        }
 
         internal void SetProgressivePng(FastPngWriter.ProgressiveSession session)
         {
@@ -127,6 +160,7 @@ namespace ShareX
 
         public void Dispose()
         {
+            DisposeDirectRingPng();
             DisposeProgressivePng();
             Image?.Dispose();
         }

@@ -45,17 +45,50 @@ namespace ShareX
             AfterCaptureTasks.PinToScreen |
             AfterCaptureTasks.SendImageToPrinter;
 
+        private const AfterCaptureTasks DisallowedDirectRingTasks =
+            DisallowedProgressiveTasks |
+            AfterCaptureTasks.SaveThumbnailImageToFile |
+            AfterCaptureTasks.DeleteFile |
+            AfterCaptureTasks.AnalyzeImage;
+
         protected override TaskMetadata Execute(TaskSettings taskSettings)
         {
             bool wantsClipboard = taskSettings != null && (taskSettings.AfterCaptureJob & AfterCaptureTasks.CopyImageToClipboard) != 0;
             bool canFuseDib = wantsClipboard && (!HelpersOptions.UseAlternativeClipboardCopyImage || HelpersOptions.DefaultCopyImageFillBackground);
 
+            Rectangle rect = CaptureHelpers.GetScreenWorkingArea();
+            TaskMetadata metadata = CreateMetadata(rect);
+            var screenshot = TaskHelpers.GetScreenshot(taskSettings);
+
+            FastPngWriter.DirectRingSession directRing = TryCreateDirectRingSession(taskSettings, wantsClipboard, canFuseDib);
+            if (directRing != null)
+            {
+                try
+                {
+                    bool captured = screenshot.TryCaptureFullscreenDirectRing(directRing, out bool cancelRequest);
+                    if (cancelRequest)
+                    {
+                        return metadata;
+                    }
+                    if (captured && directRing.IsCompleted)
+                    {
+                        metadata.ImageIsKnownOpaque = true;
+                        metadata.SetImageDimensions(directRing.Width, directRing.Height);
+                        metadata.SetDirectRingPng(directRing);
+                        directRing = null;
+                        return metadata;
+                    }
+                }
+                finally
+                {
+                    directRing?.Dispose();
+                }
+            }
+
             FastPngWriter.ProgressiveSession progressive = TryCreateProgressiveSession(taskSettings, canFuseDib);
             try
             {
-                Rectangle rect = CaptureHelpers.GetScreenWorkingArea();
-                TaskMetadata metadata = CreateMetadata(rect);
-                metadata.Image = TaskHelpers.GetScreenshot(taskSettings).CaptureFullscreenProgressive(progressive);
+                metadata.Image = screenshot.CaptureFullscreenProgressive(progressive);
                 metadata.ImageIsKnownOpaque = metadata.Image != null;
                 if (metadata.Image != null && progressive != null && progressive.IsBound)
                 {
@@ -68,6 +101,46 @@ namespace ShareX
             {
                 progressive?.Dispose();
             }
+        }
+
+        private static FastPngWriter.DirectRingSession TryCreateDirectRingSession(TaskSettings taskSettings, bool wantsClipboard, bool canFuseDib)
+        {
+            if (!OperatingSystem.IsWindows() || taskSettings == null || taskSettings.ImageSettings == null)
+            {
+                return null;
+            }
+            if (wantsClipboard && !canFuseDib)
+            {
+                return null;
+            }
+            if (taskSettings.CaptureSettings?.HDRScreenshotColorCorrection == true)
+            {
+                return null;
+            }
+            if (ApplicationState.SettingsOrNull is { HistorySaveTasks: true, HistorySaveOCRText: true })
+            {
+                return null;
+            }
+            AfterCaptureTasks job = taskSettings.AfterCaptureJob;
+            if ((job & AfterCaptureTasks.SaveImageToFile) == 0 ||
+                (job & DisallowedDirectRingTasks) != 0)
+            {
+                return null;
+            }
+
+            EImageFormat rawFormat = taskSettings.ImageSettings.ImageFormat;
+            EImageFormat targetFormat = (uint)rawFormat <= (uint)EImageFormat.BMP
+                ? rawFormat
+                : EImageFormat.PNG;
+            if (targetFormat != EImageFormat.PNG ||
+                taskSettings.ImageSettings.ImageAutoUseJPEG ||
+                ApplicationState.SettingsOrNull?.PNGStripColorSpaceInformation == true)
+            {
+                return null;
+            }
+
+            SkiaSharp.SKPngEncoderOptions opts = TaskHelpers.GetPNGEncoderOptions(taskSettings.ImageSettings);
+            return SkiaImageHelpers.TryCreateDirectRingOpaquePngSession(taskSettings.ImageSettings.ImagePNGBitDepth, opts, canFuseDib);
         }
 
         private static FastPngWriter.ProgressiveSession TryCreateProgressiveSession(TaskSettings taskSettings, bool allocDibHGlobal)
