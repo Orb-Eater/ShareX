@@ -91,15 +91,15 @@ namespace ShareX
             bool showDesktopIcons = false;
             bool showMainForm = false;
 
+            bool toastClosedAndFlushed = false;
             if (taskSettings.GeneralSettings.ToastWindowAutoHide &&
                 await NotificationWindow.CloseActiveWindowForCaptureAsync() && OperatingSystem.IsWindows())
             {
-                // Only for a toast captures can see (normally it is kept out of them, see NotificationWindow): it is gone
-                // from the next frame Windows composes, but a screen duplication kept warm from the last capture can still
-                // hand back the frame before it. Wait for that next composition: one refresh, and never more than 50 ms
-                // (DWM may not compose at all while the screens are off). One flush at a time, so a flush that waits for
-                // the screens to come back holds one pool thread, not one per capture. Not exact with screens of
-                // different refresh rates; the capture exclusion is the real fix.
+                // A live toast was closed (including one excluded via WDA_EXCLUDEFROMCAPTURE, which still causes DWM
+                // to flag DXGI_OUTDUPL_FRAME_INFO.ProtectedContentMaskedOut on that output until a post-close frame is
+                // composed). NotificationWindow drained any pre-close warm DXGI frame before calling Close(); wait for
+                // the next compositor tick (capped at 50 ms in case screens are off), one flush at a time.
+                // Normal single captures never enter this branch (0 ms overhead).
                 Task flush;
                 lock (FlushSync)
                 {
@@ -111,7 +111,8 @@ namespace ShareX
                     flush = _pendingFlush;
                 }
 
-                await Task.WhenAny(flush, Task.Delay(50));
+                Task completed = await Task.WhenAny(flush, Task.Delay(50));
+                toastClosedAndFlushed = completed == flush;
             }
 
             if (taskSettings.CaptureSettings.CaptureAutoHideDesktopIcons && !CaptureHelpers.IsActiveWindowFullscreen() && DesktopIconManager.AreDesktopIconsVisible())
@@ -131,6 +132,11 @@ namespace ShareX
             if (wait)
             {
                 await Task.Delay(250);
+            }
+
+            if (toastClosedAndFlushed)
+            {
+                ShareX.ScreenCaptureLib.DxgiDesktopCapturer.NotifyExcludedWindowClosed();
             }
 
             TaskMetadata metadata = null;
