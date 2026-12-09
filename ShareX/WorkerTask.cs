@@ -2037,7 +2037,39 @@ namespace ShareX
                         else if (!string.IsNullOrEmpty(Info.FilePath))
                         {
                             DebugHelper.WriteLine("Overlapped clipboard PNG/DIB handle unavailable after direct ring save; falling back to saved file.");
-                            ClipboardHelpers.CopyImageFromFile(Info.FilePath);
+                            long tsFallbackClip0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                            bool fallbackCopied = false;
+                            try
+                            {
+                                byte[] savedBytes = File.ReadAllBytes(Info.FilePath);
+                                using SkiaSharp.SKBitmap decoded = SkiaSharp.SKBitmap.Decode(savedBytes);
+                                if (decoded != null)
+                                {
+                                    using ClipboardHelpers.PreparedClipboardImage prepared = ClipboardHelpers.PrepareImageHandlesWithSharedPng(
+                                        decoded, savedBytes, Path.GetFileName(Info.FilePath), knownOpaque: true);
+                                    fallbackCopied = ClipboardHelpers.CommitPreparedImageCore(overlappedClipboardIntent.Value, prepared, deferPrewarm: true);
+                                    if (fallbackCopied)
+                                    {
+                                        lastClipboardCopied = true;
+                                    }
+                                }
+                            }
+                            catch (Exception fbEx)
+                            {
+                                DebugHelper.WriteException(fbEx, "Direct ring saved-file clipboard fallback failed.");
+                            }
+                            finally
+                            {
+                                if (Info.Metadata != null)
+                                {
+                                    Info.Metadata.ClipboardCommitMs = System.Diagnostics.Stopwatch
+                                        .GetElapsedTime(tsFallbackClip0, System.Diagnostics.Stopwatch.GetTimestamp()).TotalMilliseconds;
+                                }
+                                if (fallbackCopied)
+                                {
+                                    DebugHelper.WriteLine("Image copied to clipboard.");
+                                }
+                            }
                         }
                     }
                     else

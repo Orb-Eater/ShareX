@@ -867,6 +867,27 @@ public static class RegionCaptureIntegration
         return handles.ToArray();
     }
 
+    private static void EnsureStockCursorListBuilt()
+    {
+        if (!OperatingSystem.IsWindows() || Volatile.Read(ref _shutdown) != 0) return;
+        long epoch;
+        lock (CursorCacheLock)
+        {
+            if (_cacheableStaticStockCursors != null) return;
+            epoch = _cursorCacheEpoch;
+        }
+        IntPtr[] built = BuildCacheableStaticStockCursors();
+        lock (CursorCacheLock)
+        {
+            if (Volatile.Read(ref _shutdown) != 0 || _cursorCacheEpoch != epoch) return;
+            _cacheableStaticStockCursors ??= built;
+            if (_cursorPreferenceHooked)
+            {
+                Volatile.Write(ref _stockCursorCacheReady, 1);
+            }
+        }
+    }
+
     private static IntPtr[] GetOrBuildCacheableStaticStockCursorsLocked()
     {
         if (_cacheableStaticStockCursors != null) return _cacheableStaticStockCursors;
@@ -885,26 +906,8 @@ public static class RegionCaptureIntegration
         try
         {
             if (!EnsureDisplayAndCursorEventsHooked()) return;
+            EnsureStockCursorListBuilt();
             long epoch;
-            bool needBuild;
-            lock (CursorCacheLock)
-            {
-                epoch = _cursorCacheEpoch;
-                needBuild = _cacheableStaticStockCursors == null;
-            }
-            if (needBuild)
-            {
-                IntPtr[] built = BuildCacheableStaticStockCursors();
-                lock (CursorCacheLock)
-                {
-                    if (Volatile.Read(ref _shutdown) != 0 || !_cursorPreferenceHooked || _cursorCacheEpoch != epoch)
-                    {
-                        return;
-                    }
-                    _cacheableStaticStockCursors ??= built;
-                    Volatile.Write(ref _stockCursorCacheReady, 1);
-                }
-            }
             // Populate the 1-slot template for the current static stock cursor off the capture critical path.
             CursorData cd = new();
             if (!cd.IsVisible || cd.Handle == IntPtr.Zero) return;
@@ -1089,6 +1092,7 @@ public static class RegionCaptureIntegration
 
         bool knownXor = false;
         bool canCacheCursor = EnsureDisplayAndCursorEventsHooked();
+        if (canCacheCursor) EnsureStockCursorListBuilt();
         long capturedEpoch;
         lock (CursorCacheLock)
         {
@@ -1482,6 +1486,7 @@ public static class RegionCaptureIntegration
         if (!data.EffectiveSize.IsEmpty) return data.EffectiveSize;
         if (data.Handle == IntPtr.Zero) return Size.Empty;
 
+        EnsureStockCursorListBuilt();
         lock (CursorCacheLock)
         {
             if (data.Handle == _cachedCursorHandle && !_cachedCursorSize.IsEmpty &&
