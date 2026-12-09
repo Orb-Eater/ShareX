@@ -269,6 +269,19 @@ namespace ShareX
                 threadWorker = new ThreadWorker();
                 threadWorker.DoWork += ThreadDoWork;
                 threadWorker.Completed += ThreadCompleted;
+
+                if (OperatingSystem.IsWindows() &&
+                    Info.TaskSettings != null &&
+                    ((Info.Job == TaskJob.Job &&
+                      ((Info.TaskSettings.AfterCaptureJob & (AfterCaptureTasks.CopyImageToClipboard | AfterCaptureTasks.CopyFileToClipboard)) != 0 ||
+                       Info.Metadata?.ForceTiffAndCopyFile == true)) ||
+                     (Info.Job == TaskJob.FileUpload &&
+                      Info.TaskSettings.AdvancedSettings?.UseAfterCaptureTasksDuringFileUpload == true &&
+                      (Info.TaskSettings.AfterCaptureJob & AfterCaptureTasks.CopyFileToClipboard) != 0)))
+                {
+                    WindowsClipboardOwner.TryEnsureOnCurrentUiThread();
+                }
+
                 if (CanRunOnThreadPool())
                 {
                     threadWorker.StartOnThreadPool();
@@ -341,6 +354,8 @@ namespace ShareX
             }
         }
 
+        // Sync-thread invariant: CommitPreparedImageCore(..., deferPrewarm: true) writes [ThreadStatic] deferredPrewarmDibBytes
+        // and relies on FlushDeferredPrewarmDib() running on this same thread; switch to out int if ThreadDoWork ever becomes async across threads.
         private void ThreadDoWork()
         {
             bool previewHandedOff = false;

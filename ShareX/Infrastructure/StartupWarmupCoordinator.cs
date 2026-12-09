@@ -253,6 +253,10 @@ internal static class StartupWarmupCoordinator
                 // Pre-create the persistent hidden clipboard owner window on startup so the first live PrintScreen
                 // never stalls 5-15 ms hopping back onto the UI thread to construct a new Avalonia Window.
                 _ = ShareX.AvaloniaUI.Integration.DesktopServices.GetServiceWindow();
+                if (OperatingSystem.IsWindows())
+                {
+                    WindowsClipboardOwner.EnsureOnCurrentUiThread();
+                }
                 await RegionCaptureIntegration.WarmUpParkedAsync(token, GetRehearsalOptions());
                 Interlocked.Increment(ref _warmupCompletedCount);
                 DebugHelper.WriteLine($"Region capture warm-up: {Stopwatch.GetElapsedTime(start).TotalMilliseconds:0} ms");
