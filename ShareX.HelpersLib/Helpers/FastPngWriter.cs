@@ -1646,7 +1646,7 @@ public static unsafe class FastPngWriter
 
             if (b.PrimeBatch != null)
             {
-                DrainPrimeSlabs(b.PrimeBatch);
+                try { DrainPrimeSlabs(b.PrimeBatch); } catch { }
             }
         }
 
@@ -1861,7 +1861,6 @@ public static unsafe class FastPngWriter
             bandRowStarts = null;
             groupBandStarts = null;
             slotHeight = 0;
-            ReleaseColdPrime();
             if (_begun || Volatile.Read(ref _state) != StateActive) return false;
             if (!CanUseFastDeflate(_level) || width is <= 0 or > MaxSide or > 16384 || height is <= 0 or > MaxSide) return false;
 

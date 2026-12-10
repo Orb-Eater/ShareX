@@ -121,6 +121,7 @@ public static class RegionCaptureIntegration
         public bool Failed;
 
         private readonly object _gate = new();
+        private int _started;
         private int _done;
         private int _abandoned;
 
@@ -130,6 +131,16 @@ public static class RegionCaptureIntegration
         }
 
         internal void RunWorker()
+        {
+            if (Interlocked.CompareExchange(ref _started, 1, 0) != 0)
+            {
+                return;
+            }
+
+            RunWorkerCore();
+        }
+
+        private void RunWorkerCore()
         {
             SKBitmap? produced = null;
             float mult = 1f;
@@ -240,12 +251,36 @@ public static class RegionCaptureIntegration
 
             if (Volatile.Read(ref _done) == 0)
             {
-                Interlocked.Increment(ref _cursorPrefetchJoinWaits);
-                lock (_gate)
+                if (Interlocked.CompareExchange(ref _started, 1, 0) == 0)
                 {
-                    while (Volatile.Read(ref _done) == 0)
+                    RunWorkerCore();
+                }
+                else
+                {
+                    Interlocked.Increment(ref _cursorPrefetchJoinWaits);
+                    const int MaxWaitMs = 15;
+                    long deadline = System.Diagnostics.Stopwatch.GetTimestamp() + MaxWaitMs * System.Diagnostics.Stopwatch.Frequency / 1000;
+                    bool timedOut = false;
+                    lock (_gate)
                     {
-                        Monitor.Wait(_gate);
+                        while (Volatile.Read(ref _done) == 0)
+                        {
+                            long remTicks = deadline - System.Diagnostics.Stopwatch.GetTimestamp();
+                            if (remTicks <= 0)
+                            {
+                                timedOut = true;
+                                break;
+                            }
+                            int remMs = (int)Math.Max(1, (remTicks * 1000 + System.Diagnostics.Stopwatch.Frequency - 1) / System.Diagnostics.Stopwatch.Frequency);
+                            Monitor.Wait(_gate, remMs);
+                        }
+                    }
+
+                    if (timedOut)
+                    {
+                        Abandon();
+                        Interlocked.Increment(ref _cursorPrefetchFailed);
+                        return false;
                     }
                 }
             }
