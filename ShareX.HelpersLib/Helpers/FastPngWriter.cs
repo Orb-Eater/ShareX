@@ -2249,7 +2249,7 @@ public static unsafe class FastPngWriter
             NativeMemory.Clear(ptr, (nuint)count);
         }
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+        [MethodImpl(MethodImplOptions.NoInlining)]
         private static void StreamCopySpanToRow(byte* stagingRow, int spanX, int spanW, byte* dstRgb, byte* dstDib)
         {
             uint* srcSpan = (uint*)stagingRow + spanX;
@@ -2281,9 +2281,9 @@ public static unsafe class FastPngWriter
                         Vector256<byte> s0 = Avx2.Shuffle(Avx2.LoadAlignedVector256NonTemporal(src), rgbMask);
                         Vector256<byte> s1 = Avx2.Shuffle(Avx2.LoadAlignedVector256NonTemporal(src + 32), rgbMask);
                         Vector128<byte> a = s0.GetLower(), b = s0.GetUpper(), c = s1.GetLower(), d = s1.GetUpper();
-                        Sse2.Or(a, Sse2.ShiftLeftLogical128BitLane(b, 12)).Store(pDst);
-                        Sse2.Or(Sse2.ShiftRightLogical128BitLane(b, 4), Sse2.ShiftLeftLogical128BitLane(c, 8)).Store(pDst + 16);
-                        Sse2.Or(Sse2.ShiftRightLogical128BitLane(c, 8), Sse2.ShiftLeftLogical128BitLane(d, 4)).Store(pDst + 32);
+                        Sse2.Store(pDst, Sse2.Or(a, Sse2.ShiftLeftLogical128BitLane(b, 12)));
+                        Sse2.Store(pDst + 16, Sse2.Or(Sse2.ShiftRightLogical128BitLane(b, 4), Sse2.ShiftLeftLogical128BitLane(c, 8)));
+                        Sse2.Store(pDst + 32, Sse2.Or(Sse2.ShiftRightLogical128BitLane(c, 8), Sse2.ShiftLeftLogical128BitLane(d, 4)));
                     }
                 }
                 else
@@ -2320,9 +2320,9 @@ public static unsafe class FastPngWriter
                             Vector256<byte> p1 = Avx2.Shuffle(raw1, rgbMask);
                             Vector128<byte> pa = p0.GetLower(), pb = p0.GetUpper(), pc = p1.GetLower(), pd = p1.GetUpper();
                             byte* pDst = dstRgb + dstOff;
-                            Sse2.Or(pa, Sse2.ShiftLeftLogical128BitLane(pb, 12)).Store(pDst);
-                            Sse2.Or(Sse2.ShiftRightLogical128BitLane(pb, 4), Sse2.ShiftLeftLogical128BitLane(pc, 8)).Store(pDst + 16);
-                            Sse2.Or(Sse2.ShiftRightLogical128BitLane(pc, 8), Sse2.ShiftLeftLogical128BitLane(pd, 4)).Store(pDst + 32);
+                            Sse2.Store(pDst, Sse2.Or(pa, Sse2.ShiftLeftLogical128BitLane(pb, 12)));
+                            Sse2.Store(pDst + 16, Sse2.Or(Sse2.ShiftRightLogical128BitLane(pb, 4), Sse2.ShiftLeftLogical128BitLane(pc, 8)));
+                            Sse2.Store(pDst + 32, Sse2.Or(Sse2.ShiftRightLogical128BitLane(pc, 8), Sse2.ShiftLeftLogical128BitLane(pd, 4)));
 
                             Vector256<byte> d0 = Avx2.Shuffle(raw0, bgrMask);
                             Vector256<byte> d1 = Avx2.Shuffle(raw1, bgrMask);
@@ -2352,9 +2352,9 @@ public static unsafe class FastPngWriter
                             Vector256<byte> p1 = Avx2.Shuffle(v1, rgbMask);
                             Vector128<byte> pb = p0.GetLower(), pc = p0.GetUpper(), pd = p1.GetLower();
                             byte* pDst = dstRgb + dstOff;
-                            Sse2.Or(pa, Sse2.ShiftLeftLogical128BitLane(pb, 12)).Store(pDst);
-                            Sse2.Or(Sse2.ShiftRightLogical128BitLane(pb, 4), Sse2.ShiftLeftLogical128BitLane(pc, 8)).Store(pDst + 16);
-                            Sse2.Or(Sse2.ShiftRightLogical128BitLane(pc, 8), Sse2.ShiftLeftLogical128BitLane(pd, 4)).Store(pDst + 32);
+                            Sse2.Store(pDst, Sse2.Or(pa, Sse2.ShiftLeftLogical128BitLane(pb, 12)));
+                            Sse2.Store(pDst + 16, Sse2.Or(Sse2.ShiftRightLogical128BitLane(pb, 4), Sse2.ShiftLeftLogical128BitLane(pc, 8)));
+                            Sse2.Store(pDst + 32, Sse2.Or(Sse2.ShiftRightLogical128BitLane(pc, 8), Sse2.ShiftLeftLogical128BitLane(pd, 4)));
                             pa = p1.GetUpper();
 
                             Vector256<byte> d0 = Avx2.Shuffle(v0, bgrMask);
@@ -2404,7 +2404,6 @@ public static unsafe class FastPngWriter
             }
         }
 
-        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         private void PrepareRowFromSlot(int y, byte* slotBase, int slotRowPitch, int slotCopyFirstY,
             PixelRect[] sortedMonitors, byte* dstRgb, byte* dstDib, out int coveredEndPx)
         {
@@ -3226,7 +3225,8 @@ public static unsafe class FastPngWriter
         private const long MaxPooledBytes = 40L * 1024 * 1024; // Hard 40 MB ceiling across all buckets between idle trims
 
         private readonly object _sync = new();
-        private readonly Stack<IntPtr>[] _buckets = new Stack<IntPtr>[BucketCount];
+        private readonly IntPtr[][] _buckets = new IntPtr[BucketCount][];
+        private readonly int[] _bucketCounts = new int[BucketCount];
         private long _pooledBytes;
         private bool _retired;
 
@@ -3251,11 +3251,16 @@ public static unsafe class FastPngWriter
             {
                 if (!_retired)
                 {
-                    Stack<IntPtr> stack = _buckets[idx];
-                    if (stack != null && stack.Count > 0)
+                    int cnt = _bucketCounts[idx];
+                    if (cnt > 0)
                     {
+                        cnt--;
+                        _bucketCounts[idx] = cnt;
+                        IntPtr[] bucket = _buckets[idx];
+                        IntPtr p = bucket[cnt];
+                        bucket[cnt] = IntPtr.Zero;
                         _pooledBytes -= capacity;
-                        return (byte*)stack.Pop();
+                        return (byte*)p;
                     }
                 }
             }
@@ -3278,10 +3283,12 @@ public static unsafe class FastPngWriter
             {
                 if (!_retired && _pooledBytes + capacity <= MaxPooledBytes)
                 {
-                    Stack<IntPtr> stack = _buckets[idx] ??= new Stack<IntPtr>(8);
-                    if (stack.Count < MaxPerBucket)
+                    int cnt = _bucketCounts[idx];
+                    if (cnt < MaxPerBucket)
                     {
-                        stack.Push((IntPtr)ptr);
+                        IntPtr[] bucket = _buckets[idx] ??= new IntPtr[MaxPerBucket];
+                        bucket[cnt] = (IntPtr)ptr;
+                        _bucketCounts[idx] = cnt + 1;
                         _pooledBytes += capacity;
                         return;
                     }
@@ -3307,10 +3314,12 @@ public static unsafe class FastPngWriter
                         _pooledBytes + capacity <= MaxPooledBytes)
                     {
                         int idx = shift - MinBucketShift;
-                        Stack<IntPtr> stack = _buckets[idx] ??= new Stack<IntPtr>(8);
-                        if (stack.Count < MaxPerBucket)
+                        int cnt = _bucketCounts[idx];
+                        if (cnt < MaxPerBucket)
                         {
-                            stack.Push((IntPtr)ptr);
+                            IntPtr[] bucket = _buckets[idx] ??= new IntPtr[MaxPerBucket];
+                            bucket[cnt] = (IntPtr)ptr;
+                            _bucketCounts[idx] = cnt + 1;
                             _pooledBytes += capacity;
                             continue;
                         }
@@ -3337,14 +3346,16 @@ public static unsafe class FastPngWriter
                 _pooledBytes = 0;
                 for (int i = 0; i < BucketCount; i++)
                 {
-                    Stack<IntPtr> stack = _buckets[i];
-                    if (stack != null && stack.Count > 0)
+                    int cnt = _bucketCounts[i];
+                    if (cnt > 0)
                     {
+                        IntPtr[] bucket = _buckets[i];
                         toFree ??= new List<IntPtr>(32);
-                        while (stack.Count > 0)
+                        for (int j = 0; j < cnt; j++)
                         {
-                            toFree.Add(stack.Pop());
+                            toFree.Add(bucket[j]);
                         }
+                        _bucketCounts[i] = 0;
                     }
                     _buckets[i] = null;
                 }
@@ -4823,6 +4834,7 @@ public static unsafe class FastPngWriter
         private byte* _activeChunk;
         private int _activeChunkCap;
         private int _activeChunkOffset;
+        private bool _refillInFlight;
         private bool _disposed;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -4850,36 +4862,94 @@ public static unsafe class FastPngWriter
         [MethodImpl(MethodImplOptions.NoInlining)]
         private void Refill(ref CompactCursor cursor)
         {
-            byte* slice;
+            byte* slice = null;
+            bool needAlloc = false;
             lock (_sync)
             {
-                if (_disposed)
+                while (true)
                 {
-                    throw new ObjectDisposedException(nameof(CompactArena));
-                }
-                if (_activeChunk == null || _activeChunkOffset + SubSliceBytes > _activeChunkCap)
-                {
-                    if (_count == _ptrs.Length)
+                    if (_disposed)
                     {
-                        int nextLen = _ptrs.Length << 1;
-                        IntPtr[] nextPtrs = new IntPtr[nextLen];
-                        int[] nextCaps = new int[nextLen];
-                        Array.Copy(_ptrs, nextPtrs, _count);
-                        Array.Copy(_caps, nextCaps, _count);
-                        _ptrs = nextPtrs;
-                        _caps = nextCaps;
+                        throw new ObjectDisposedException(nameof(CompactArena));
                     }
-                    byte* chunk = pool.Rent(VirtualChunkBytes, out int cap);
-                    _ptrs[_count] = (IntPtr)chunk;
-                    _caps[_count] = cap;
-                    _count++;
-                    _activeChunk = chunk;
-                    _activeChunkCap = cap;
-                    _activeChunkOffset = 0;
+                    if (_activeChunk != null && _activeChunkOffset + SubSliceBytes <= _activeChunkCap)
+                    {
+                        slice = _activeChunk + _activeChunkOffset;
+                        _activeChunkOffset += SubSliceBytes;
+                        break;
+                    }
+                    if (_refillInFlight)
+                    {
+                        Monitor.Wait(_sync);
+                        continue;
+                    }
+                    _refillInFlight = true;
+                    needAlloc = true;
+                    break;
                 }
-                slice = _activeChunk + _activeChunkOffset;
-                _activeChunkOffset += SubSliceBytes;
             }
+
+            if (needAlloc)
+            {
+                byte* newChunk = null;
+                int newCap = 0;
+                bool committed = false;
+                bool clearedInFlight = false;
+                try
+                {
+                    newChunk = pool.Rent(VirtualChunkBytes, out newCap);
+                    lock (_sync)
+                    {
+                        try
+                        {
+                            if (_disposed)
+                            {
+                                throw new ObjectDisposedException(nameof(CompactArena));
+                            }
+                            if (_count == _ptrs.Length)
+                            {
+                                int nextLen = _ptrs.Length << 1;
+                                IntPtr[] nextPtrs = new IntPtr[nextLen];
+                                int[] nextCaps = new int[nextLen];
+                                Array.Copy(_ptrs, nextPtrs, _count);
+                                Array.Copy(_caps, nextCaps, _count);
+                                _ptrs = nextPtrs;
+                                _caps = nextCaps;
+                            }
+                            _ptrs[_count] = (IntPtr)newChunk;
+                            _caps[_count] = newCap;
+                            _count++;
+                            committed = true;
+                            _activeChunk = newChunk;
+                            _activeChunkCap = newCap;
+                            _activeChunkOffset = SubSliceBytes;
+                            slice = newChunk;
+                        }
+                        finally
+                        {
+                            _refillInFlight = false;
+                            clearedInFlight = true;
+                            Monitor.PulseAll(_sync);
+                        }
+                    }
+                }
+                finally
+                {
+                    if (!clearedInFlight)
+                    {
+                        lock (_sync)
+                        {
+                            _refillInFlight = false;
+                            Monitor.PulseAll(_sync);
+                        }
+                    }
+                    if (!committed && newChunk != null)
+                    {
+                        pool.Return(newChunk, newCap);
+                    }
+                }
+            }
+
             cursor.Ptr = slice;
             cursor.Remaining = SubSliceBytes;
         }
@@ -4902,6 +4972,7 @@ public static unsafe class FastPngWriter
                 _activeChunk = null;
                 _activeChunkCap = 0;
                 _activeChunkOffset = 0;
+                Monitor.PulseAll(_sync);
             }
             for (int i = 0; i < count; i++)
             {
@@ -5442,9 +5513,9 @@ public static unsafe class FastPngWriter
                 Vector256<byte> p1 = Avx2.Shuffle(raw1, rgbMask);
                 Vector128<byte> pa = p0.GetLower(), pb = p0.GetUpper(), pc = p1.GetLower(), pd = p1.GetUpper();
                 byte* pDst = pngTarget + dstOff;
-                Sse2.Or(pa, Sse2.ShiftLeftLogical128BitLane(pb, 12)).Store(pDst);
-                Sse2.Or(Sse2.ShiftRightLogical128BitLane(pb, 4), Sse2.ShiftLeftLogical128BitLane(pc, 8)).Store(pDst + 16);
-                Sse2.Or(Sse2.ShiftRightLogical128BitLane(pc, 8), Sse2.ShiftLeftLogical128BitLane(pd, 4)).Store(pDst + 32);
+                Sse2.Store(pDst, Sse2.Or(pa, Sse2.ShiftLeftLogical128BitLane(pb, 12)));
+                Sse2.Store(pDst + 16, Sse2.Or(Sse2.ShiftRightLogical128BitLane(pb, 4), Sse2.ShiftLeftLogical128BitLane(pc, 8)));
+                Sse2.Store(pDst + 32, Sse2.Or(Sse2.ShiftRightLogical128BitLane(pc, 8), Sse2.ShiftLeftLogical128BitLane(pd, 4)));
 
                 Vector256<byte> d0 = Avx2.Shuffle(raw0, bgrMask);
                 Vector256<byte> d1 = Avx2.Shuffle(raw1, bgrMask);
@@ -5496,7 +5567,7 @@ public static unsafe class FastPngWriter
                 Vector128<byte> swap = Vector128.Create((byte)2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
                 for (; x <= width - 4; x += 4)
                 {
-                    Ssse3.Shuffle(Sse2.LoadVector128(source + (long)x * 4), swap).Store(target + (long)x * 4);
+                    Sse2.Store(target + (long)x * 4, Ssse3.Shuffle(Sse2.LoadVector128(source + (long)x * 4), swap));
                 }
             }
 
@@ -5530,17 +5601,17 @@ public static unsafe class FastPngWriter
                 Vector128<byte> b = s0.GetUpper();
                 Vector128<byte> c = s1.GetLower();
                 Vector128<byte> d = s1.GetUpper();
-                Sse2.Or(a, Sse2.ShiftLeftLogical128BitLane(b, 12)).Store(dst);
-                Sse2.Or(Sse2.ShiftRightLogical128BitLane(b, 4), Sse2.ShiftLeftLogical128BitLane(c, 8)).Store(dst + 16);
-                Sse2.Or(Sse2.ShiftRightLogical128BitLane(c, 8), Sse2.ShiftLeftLogical128BitLane(d, 4)).Store(dst + 32);
+                Sse2.Store(dst, Sse2.Or(a, Sse2.ShiftLeftLogical128BitLane(b, 12)));
+                Sse2.Store(dst + 16, Sse2.Or(Sse2.ShiftRightLogical128BitLane(b, 4), Sse2.ShiftLeftLogical128BitLane(c, 8)));
+                Sse2.Store(dst + 32, Sse2.Or(Sse2.ShiftRightLogical128BitLane(c, 8), Sse2.ShiftLeftLogical128BitLane(d, 4)));
             }
 
             for (; x <= width - 10; x += 8)
             {
                 Vector256<byte> shuf = Avx2.Shuffle(Avx.LoadVector256(source + (long)x * 4), mask256);
                 byte* dst = target + (long)x * 3;
-                shuf.GetLower().Store(dst);
-                shuf.GetUpper().Store(dst + 12);
+                Sse2.Store(dst, shuf.GetLower());
+                Sse2.Store(dst + 12, shuf.GetUpper());
             }
         }
 
@@ -5552,7 +5623,7 @@ public static unsafe class FastPngWriter
                 : Vector128.Create((byte)0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 0x80, 0x80, 0x80, 0x80);
             for (; x <= width - 6; x += 4)
             {
-                Ssse3.Shuffle(Sse2.LoadVector128(source + (long)x * 4), mask).Store(target + (long)x * 3);
+                Sse2.Store(target + (long)x * 3, Ssse3.Shuffle(Sse2.LoadVector128(source + (long)x * 4), mask));
             }
         }
 
@@ -5566,7 +5637,6 @@ public static unsafe class FastPngWriter
 
     // Writes the filtered row directly to target while simultaneously updating (adlerA, adlerB) over
     // [filterByte, target[0..stride-1]] in the same SIMD pass, eliminating separate post-filter Adler reloads.
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static int FilterRowWithAdler(byte* current, byte* previous, int stride, int bpp, FastPngFilter filter,
         byte* target, long upFastLimit, bool predictNonUp, ref uint adlerA, ref uint adlerB, out bool allZeroPayload)
     {
@@ -5683,7 +5753,7 @@ public static unsafe class FastPngWriter
     }
 
     // Single-pass Up filter + residual score + AVX2/AVX-VNNI Adler-32 over target[0..stride-1].
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static long ApplyUpScoreAndAdler(byte* current, byte* previous, int stride, byte* target, ref uint a, ref uint b)
     {
         const uint modulus = 65521;
@@ -5763,7 +5833,7 @@ public static unsafe class FastPngWriter
     }
 
     // Single-pass PNG filter write + AVX2/AVX-VNNI Adler-32 over target[0..stride-1] for any filter ID 0..4.
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static void ApplyWithAdler(int filter, byte* current, byte* previous, int stride, int bpp, byte* target, ref uint adlerA, ref uint adlerB)
     {
         const uint modulus = 65521;
@@ -6068,7 +6138,7 @@ public static unsafe class FastPngWriter
 
     // Store-free 5-filter fused AVX2 scorer used on dense scanlines when the previous row strongly rejected Up.
     // Checks s2 <= upFastLimit first to stay 100% bit-exact with FilterRow's Up-first fast path.
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static int ChooseBestAll5FilterFusedAvx2(byte* current, byte* previous, int stride, int bpp, long upFastLimit, out long upSum)
     {
         Vector256<byte> zero = Vector256<byte>.Zero;
@@ -6150,7 +6220,7 @@ public static unsafe class FastPngWriter
 
     // Scores None (0), Sub (1), Average (3), and Paeth (4) in a single fused AVX2 pass over (x, a, b, c) with zero stores
     // and exact libpng tie-breaking (lowest filter ID wins ties).
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static int ChooseBestOtherFilterFusedAvx2(byte* current, byte* previous, int stride, int bpp, long upSum)
     {
         Vector256<byte> zero = Vector256<byte>.Zero;
