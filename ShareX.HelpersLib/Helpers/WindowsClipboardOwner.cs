@@ -156,7 +156,7 @@ internal static unsafe class WindowsClipboardOwner
         {
             return Dispatcher.UIThread.Invoke(EnsureOnCurrentUiThread, DispatcherPriority.Send);
         }
-        catch (OperationCanceledException) when (Volatile.Read(ref _exiting) || Application.Current == null)
+        catch (OperationCanceledException)
         {
             return IntPtr.Zero;
         }

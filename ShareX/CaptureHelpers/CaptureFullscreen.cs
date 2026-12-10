@@ -338,21 +338,27 @@ namespace ShareX
             autoIncRollback = default;
             needsUiWorkingAreaFallback = false;
 
-            ColdPrep prep = new ColdPrep(
-                fg,
-                captureBounds,
-                taskSettings,
-                metadata,
-                directRing,
-                ApplicationState.SettingsOrNull,
-                CultureInfo.CurrentCulture,
-                CultureInfo.CurrentUICulture);
-            ThreadPool.UnsafeQueueUserWorkItem(prep, preferLocal: false);
-
+            ColdPrep prep = null;
+            bool prepQueued = false;
             bool captured = false;
             bool rolledBack = false;
             try
             {
+                prep = new ColdPrep(
+                    fg,
+                    captureBounds,
+                    taskSettings,
+                    metadata,
+                    directRing,
+                    ApplicationState.SettingsOrNull,
+                    CultureInfo.CurrentCulture,
+                    CultureInfo.CurrentUICulture);
+                prepQueued = ThreadPool.UnsafeQueueUserWorkItem(prep, preferLocal: false);
+                if (!prepQueued)
+                {
+                    prep.Join();
+                }
+
                 try
                 {
                     captured = screenshot.TryCaptureRectangleDirectRing(
@@ -364,7 +370,10 @@ namespace ShareX
                 }
                 finally
                 {
-                    prep.Join();
+                    if (prepQueued)
+                    {
+                        prep.Join();
+                    }
                 }
 
                 if (prep.Error != null)
@@ -389,6 +398,7 @@ namespace ShareX
 
                 if (captured && directRing.IsCompleted)
                 {
+                    metadata.S21LogEndTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
                     metadata.ImageIsKnownOpaque = true;
                     metadata.SetImageDimensions(directRing.Width, directRing.Height);
                     metadata.SetDirectRingPng(directRing);
@@ -403,7 +413,7 @@ namespace ShareX
             }
             catch
             {
-                if (!rolledBack)
+                if (!rolledBack && prep != null)
                 {
                     RollbackAutoIncrement(metadata, prep.AutoIncRollback);
                 }

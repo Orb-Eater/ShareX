@@ -1719,9 +1719,10 @@ public static unsafe class FastPngWriter
                 Volatile.Write(ref _dibFaultPending, 1);
             }
 
-            DibFaultBatch batch = new(this, dibPixels, pixelBytes, g0StartPage, pageCount, workers, isEarly, primeBatch);
+            DibFaultBatch batch = null;
             try
             {
+                batch = new(this, dibPixels, pixelBytes, g0StartPage, pageCount, workers, isEarly, primeBatch);
                 for (int w = 0; w < workers; w++)
                 {
                     Interlocked.Increment(ref _dibGroup0FaultPending);
@@ -1758,7 +1759,8 @@ public static unsafe class FastPngWriter
                 {
                     lock (_dibFaultGate) Monitor.PulseAll(_dibFaultGate);
                 }
-                if (Interlocked.Decrement(ref batch.Remaining) == 0 &&
+                if (batch != null &&
+                    Interlocked.Decrement(ref batch.Remaining) == 0 &&
                     Volatile.Read(ref batch.CancelledOrFailed) == 0 &&
                     !IsDibFaultCancelled(isEarly))
                 {

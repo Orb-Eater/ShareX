@@ -63,21 +63,45 @@ internal static class DxgiFastInterop
     {
         IntPtr ptr = QueryInterfaceChecked(output.NativePointer, in IID_IDXGIOutput1);
         // Marshal.QueryInterface already AddRef'd ptr; ComObject(IntPtr) adopts ownership without another AddRef.
-        return new IDXGIOutput1(ptr);
+        try
+        {
+            return new IDXGIOutput1(ptr);
+        }
+        catch
+        {
+            Marshal.Release(ptr);
+            throw;
+        }
     }
 
     private static IDXGIOutput6 FastQueryOutput6(IDXGIOutput output)
     {
         IntPtr ptr = QueryInterfaceChecked(output.NativePointer, in IID_IDXGIOutput6);
         // Marshal.QueryInterface already AddRef'd ptr; ComObject(IntPtr) adopts ownership without another AddRef.
-        return new IDXGIOutput6(ptr);
+        try
+        {
+            return new IDXGIOutput6(ptr);
+        }
+        catch
+        {
+            Marshal.Release(ptr);
+            throw;
+        }
     }
 
     private static ID3D11Texture2D FastQueryTexture2D(IDXGIResource resource)
     {
         IntPtr ptr = QueryInterfaceChecked(resource.NativePointer, in IID_ID3D11Texture2D);
         // Marshal.QueryInterface already AddRef'd ptr; ComObject(IntPtr) adopts ownership without another AddRef.
-        return new ID3D11Texture2D(ptr);
+        try
+        {
+            return new ID3D11Texture2D(ptr);
+        }
+        catch
+        {
+            Marshal.Release(ptr);
+            throw;
+        }
     }
 
     private static IntPtr QueryInterfaceChecked(IntPtr nativePtr, in Guid iid)

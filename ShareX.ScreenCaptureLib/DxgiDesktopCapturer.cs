@@ -2789,6 +2789,16 @@ public static unsafe partial class DxgiDesktopCapturer
         {
             SubscribeSystemEventsSyncLocked(out s06Ticks);
         }
+        if (_topologyInitialized && Volatile.Read(ref _systemEventsState) != 2)
+        {
+            bool queryOk = QueryUnbiasedInterruptTime(out ulong nowUnbiased100ns);
+            if (HasMissedResumeDrift(
+                _hasTopoTimeStamp, _topoBiasedMs, _topoUnbiased100ns,
+                queryOk, Environment.TickCount64, nowUnbiased100ns))
+            {
+                Interlocked.Increment(ref _generation);
+            }
+        }
         int generation = Volatile.Read(ref _generation);
         if (generation == _topologyGeneration && _topologyInitialized &&
             _factory != null && _factory.IsCurrent && !HasRemovedAdapterDeviceLocked())

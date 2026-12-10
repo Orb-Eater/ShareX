@@ -129,15 +129,22 @@ namespace ShareX.HelpersLib
         [System.Runtime.InteropServices.UnmanagedCallersOnly(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
         private static unsafe int CollectWorkingAreaMonitor(IntPtr hMon, IntPtr hdcMonitor, IntPtr lprcMonitor, IntPtr dwData)
         {
-            if (dwData != IntPtr.Zero)
+            try
             {
-                WIN32_MONITORINFO mi = new() { cbSize = sizeof(WIN32_MONITORINFO) };
-                if (GetMonitorInfoW(hMon, &mi) != 0)
+                if (dwData != IntPtr.Zero)
                 {
-                    AccumulateWorkingAreaRect(ref *(WorkingAreaUnionState*)dwData, mi.rcWork);
+                    WIN32_MONITORINFO mi = new() { cbSize = sizeof(WIN32_MONITORINFO) };
+                    if (GetMonitorInfoW(hMon, &mi) != 0)
+                    {
+                        AccumulateWorkingAreaRect(ref *(WorkingAreaUnionState*)dwData, mi.rcWork);
+                    }
                 }
+                return 1;
             }
-            return 1;
+            catch
+            {
+                return 0;
+            }
         }
 
         internal static unsafe bool TryGetScreenWorkingAreaWin32(out Rectangle rect)
