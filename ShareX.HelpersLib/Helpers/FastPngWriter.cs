@@ -1971,6 +1971,7 @@ public static unsafe class FastPngWriter
         public bool TryBeginWithLayout(int width, int height, PixelRect[] sortedMonitors,
             out int[] bandRowStarts, out int[] groupBandStarts, out int slotHeight)
         {
+            ReleaseColdPrime();
             if (!TryComputeLayoutOnly(width, height, sortedMonitors, out int[] bStarts, out int[] gStarts, out int sHeight))
             {
                 bandRowStarts = null;
