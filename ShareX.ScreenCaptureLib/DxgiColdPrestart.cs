@@ -152,6 +152,12 @@ public static unsafe class DxgiColdPrestart
     {
         DxgiDesktopCapturer.TryTakePrestartedDeviceHook = TryTakePrestartedDevice;
         DxgiDesktopCapturer.ReleaseUnclaimedPrestartHook = ReleaseUnclaimed;
+        DxgiDesktopCapturer.OnWarmDeviceCreatedHook = ResetConsecutiveUnclaimed;
+    }
+
+    private static void ResetConsecutiveUnclaimed()
+    {
+        Volatile.Write(ref _consecutiveUnclaimed, 0);
     }
 
     /// <summary>

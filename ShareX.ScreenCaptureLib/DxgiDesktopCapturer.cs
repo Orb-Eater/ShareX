@@ -258,6 +258,7 @@ public static unsafe partial class DxgiDesktopCapturer
         out ID3D11Device? device, out ID3D11DeviceContext? context, out bool timedOut);
     internal static TryTakePrestartedDeviceDelegate? TryTakePrestartedDeviceHook { get; set; }
     internal static Action? ReleaseUnclaimedPrestartHook { get; set; }
+    internal static Action? OnWarmDeviceCreatedHook { get; set; }
 
     /// <summary>
     /// Why the last TryCaptureGpuSnapshot / TryCaptureToBitmap gave nothing (empty when it did not refuse), for the
@@ -5275,6 +5276,7 @@ public static unsafe partial class DxgiDesktopCapturer
             Device = dev;
             Context = ctx;
             Volatile.Write(ref _hasWarmDevice, true);
+            OnWarmDeviceCreatedHook?.Invoke();
             return true;
         }
 
@@ -5309,6 +5311,7 @@ public static unsafe partial class DxgiDesktopCapturer
             Device = device;
             Context = context;
             Volatile.Write(ref _hasWarmDevice, true);
+            OnWarmDeviceCreatedHook?.Invoke();
             return true;
         }
 
