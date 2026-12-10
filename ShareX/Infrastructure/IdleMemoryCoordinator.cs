@@ -71,6 +71,13 @@ internal static class IdleMemoryCoordinator
     /// an extra full collection lands during those captures).
     /// </summary>
     internal const long DefaultTidyAllocationThresholdBytes = 64L * 1024 * 1024;
+    // Minimum GC committed bytes and excess above estimated live bytes before a post-non-capture idle release runs
+    // an aggressive compacting tidy to decommit unused GC regions; 24 MiB total commit guards light capture-only runs.
+    internal const long DefaultTidyCommitThresholdBytes = 24L * 1024 * 1024;
+    // Calibrated at 6 MiB below the observed 7.18 MiB Gen1-retained Pass-1 excess commit (A11: 0 ColdProbe post-idle tidy firings).
+    internal const long DefaultTidyExcessCommitThresholdBytes = 6L * 1024 * 1024;
+    private const int IdleRetireTrimDelayMs = 300;
+    private const int IdleRetireTrimRetryDelayMs = 50;
     private const int IdleRecheckMilliseconds = 5 * 60 * 1000;
 
     private const int JanitorOffscreenMinCoord = -32000;
@@ -186,6 +193,8 @@ internal static class IdleMemoryCoordinator
     internal static int TidyRetryDelayMilliseconds { get; set; } = DefaultTidyRetryDelayMilliseconds;
     internal static int MaxTidyRetryAttempts { get; set; } = DefaultMaxTidyRetryAttempts;
     internal static long TidyAllocationThresholdBytes { get; set; } = DefaultTidyAllocationThresholdBytes;
+    internal static long TidyCommitThresholdBytes { get; set; } = DefaultTidyCommitThresholdBytes;
+    internal static long TidyExcessCommitThresholdBytes { get; set; } = DefaultTidyExcessCommitThresholdBytes;
     internal static Func<bool>? FullscreenCheckOverride { get; set; }
     internal static int HeapTidyCount => Volatile.Read(ref _heapTidyCount);
     internal static int TidyDeferredCount => Volatile.Read(ref _tidyDeferredCount);
@@ -527,6 +536,8 @@ internal static class IdleMemoryCoordinator
         TidyRetryDelayMilliseconds = DefaultTidyRetryDelayMilliseconds;
         MaxTidyRetryAttempts = DefaultMaxTidyRetryAttempts;
         TidyAllocationThresholdBytes = DefaultTidyAllocationThresholdBytes;
+        TidyCommitThresholdBytes = DefaultTidyCommitThresholdBytes;
+        TidyExcessCommitThresholdBytes = DefaultTidyExcessCommitThresholdBytes;
         FullscreenCheckOverride = null;
         EnableAggressiveGc = false;
     }
@@ -723,8 +734,13 @@ internal static class IdleMemoryCoordinator
                 usedByCapture = IntersectRanges(residentNow, _out);
             }
 
-            // Shrink any parked reusable overlay swapchain from full desktop size down to 1x1 off-screen first.
+            // Release pooled snapshot tiles before the janitor frame so time passes before TrimIdle's driver trim,
+            // then shrink any parked reusable overlay swapchain from full desktop size down to 1x1 off-screen.
             releaseWorked = true;
+            if (OperatingSystem.IsWindows())
+            {
+                DxgiDesktopCapturer.ReleasePooledTilesForIdle();
+            }
             await RegionCaptureIntegration.TrimParkedWindowForIdleAsync();
             if (!CanReleaseOnUi(ticket, token))
             {
@@ -793,13 +809,21 @@ internal static class IdleMemoryCoordinator
                 {
                     StartScreenLinkKeeper();
                 }
+
+                // Wait briefly off the blocking UI path and issue a follow-up Flush + IDXGIDevice3.Trim() so the driver
+                // retires system-memory backing of recently released snapshot tiles; cancels cleanly on wake.
+                if (!await WaitAndRetireIdleTrimOnUiAsync(ticket, token, quietMaintenanceOnly: false))
+                {
+                    Interlocked.Increment(ref _releaseSkippedCount);
+                    return;
+                }
             }
 
             // Captures leave big finished buffers on the large-object heap (a PNG encoded into a growing stream drops
             // several 0.1-16 MB arrays), and the GC frees those only in a full collection. When the runtime stops
             // running those on its own they pile up (a copy running 17 h held 580 MB of them plus 280 MB of gaps).
             // Then one full collection here frees them, closes the gaps and gives the freed memory back to Windows.
-            if (!EnableAggressiveGc && ShouldTidyHeap())
+            if (!EnableAggressiveGc && ShouldTidyHeap(Volatile.Read(ref _otherSinceRelease) != 0))
             {
                 if (TryGetTidyWaitReason(out string? waitReason, out bool byMouseHook))
                 {
@@ -942,6 +966,66 @@ internal static class IdleMemoryCoordinator
                 ReleaseGate.Release();
             }
         }
+    }
+
+    /// <summary>
+    /// Waits <see cref="IdleRetireTrimDelayMs"/> off the blocking UI path and issues a non-blocking deferred
+    /// Flush + <c>IDXGIDevice3.Trim()</c> via <see cref="DxgiDesktopCapturer.TryRetireIdleTrim"/>. If the 1 Hz
+    /// screen-link keeper momentarily holds <see cref="DxgiDesktopCapturer.SyncLock"/>, retries once asynchronously
+    /// after <see cref="IdleRetireTrimRetryDelayMs"/> and logs if still skipped. Returns false only if cancelled or
+    /// invalidated by the UI guard during the wait.
+    /// </summary>
+    private static async Task<bool> WaitAndRetireIdleTrimOnUiAsync(
+        long ticket,
+        CancellationToken token,
+        bool quietMaintenanceOnly)
+    {
+        try
+        {
+            await Task.Delay(IdleRetireTrimDelayMs, token);
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+
+        if (!(quietMaintenanceOnly ? CanRunQuietGpuMaintenanceOnUi(ticket, token) : CanReleaseOnUi(ticket, token)))
+        {
+            return false;
+        }
+
+        DxgiDesktopCapturer.RetireIdleTrimOutcome outcome = DxgiDesktopCapturer.TryRetireIdleTrim();
+        if (outcome == DxgiDesktopCapturer.RetireIdleTrimOutcome.LockBusy)
+        {
+            try
+            {
+                await Task.Delay(IdleRetireTrimRetryDelayMs, token);
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
+            }
+
+            if (!(quietMaintenanceOnly ? CanRunQuietGpuMaintenanceOnUi(ticket, token) : CanReleaseOnUi(ticket, token)))
+            {
+                return false;
+            }
+
+            outcome = DxgiDesktopCapturer.TryRetireIdleTrim();
+            if (outcome is DxgiDesktopCapturer.RetireIdleTrimOutcome.LockBusy
+                or DxgiDesktopCapturer.RetireIdleTrimOutcome.LiveSnapshot
+                or DxgiDesktopCapturer.RetireIdleTrimOutcome.DeviceBeingMade)
+            {
+                DebugHelper.WriteLine($"DXGI deferred idle trim skipped after retry ({outcome}).");
+            }
+        }
+        else if (outcome is DxgiDesktopCapturer.RetireIdleTrimOutcome.LiveSnapshot
+            or DxgiDesktopCapturer.RetireIdleTrimOutcome.DeviceBeingMade)
+        {
+            DebugHelper.WriteLine($"DXGI deferred idle trim skipped ({outcome}).");
+        }
+
+        return true;
     }
 
     private static void ScheduleDeferredTidyRetry(
@@ -1196,7 +1280,7 @@ internal static class IdleMemoryCoordinator
 
             Interlocked.Increment(ref _tidyRetryAttemptCount);
 
-            bool needsHeapTidy = !EnableAggressiveGc && ShouldTidyHeap();
+            bool needsHeapTidy = !EnableAggressiveGc && ShouldTidyHeap(Volatile.Read(ref _otherSinceRelease) != 0);
             bool needsLossSweep = Volatile.Read(ref _pendingContextLossFinalizerSweeps) > 0;
             if (!needsHeapTidy && !needsLossSweep)
             {
@@ -1297,18 +1381,38 @@ internal static class IdleMemoryCoordinator
     }
 
     // Finished large buffers pile up only when the runtime stops running full collections on its own (in a copy
-    // whose big font cache made the GC wait for hours). So: tidy only after the threshold has been allocated with no
-    // full collection since the last one seen; any full collection the runtime ran itself resets the count.
-    private static bool ShouldTidyHeap()
+    // whose big font cache made the GC wait for hours). So: tidy after the allocation threshold has passed with no
+    // full collection since the last one seen (any full collection the runtime ran itself resets the count), or after
+    // non-capture work (editor, scrolling capture, main window) left the GC holding substantial excess committed
+    // memory, which natural non-aggressive collections do not decommit back to Windows.
+    internal static bool ShouldTidyHeap(bool afterOtherWork)
     {
         int fullGcs = GC.CollectionCount(GC.MaxGeneration);
-        if (fullGcs != Volatile.Read(ref _fullGcCountSeen))
+        bool naturalFullGcRan = fullGcs != Volatile.Read(ref _fullGcCountSeen);
+        if (naturalFullGcRan)
         {
             NoteFullCollection(fullGcs);
-            return false;
         }
 
-        return GC.GetTotalAllocatedBytes(precise: false) - Volatile.Read(ref _allocatedAtLastFullGc) >= TidyAllocationThresholdBytes;
+        if (!naturalFullGcRan &&
+            GC.GetTotalAllocatedBytes(precise: false) - Volatile.Read(ref _allocatedAtLastFullGc) >= TidyAllocationThresholdBytes)
+        {
+            return true;
+        }
+
+        if (afterOtherWork)
+        {
+            GCMemoryInfo info = GC.GetGCMemoryInfo();
+            long committed = info.TotalCommittedBytes;
+            long liveEstimate = Math.Max(0L, info.HeapSizeBytes - info.FragmentedBytes);
+            if (committed >= TidyCommitThresholdBytes &&
+                committed - liveEstimate >= TidyExcessCommitThresholdBytes)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static void NoteFullCollection(int fullGcCount)
@@ -1595,6 +1699,11 @@ internal static class IdleMemoryCoordinator
     {
         EnsureCompositorContextLossHooked(null);
 
+        if (OperatingSystem.IsWindows())
+        {
+            DxgiDesktopCapturer.ReleasePooledTilesForIdle();
+        }
+
         bool trimmedOverlay = false;
         if (RegionCaptureIntegration.HasUntrimmedParkedWindow && !IsForegroundFullscreen())
         {
@@ -1668,10 +1777,14 @@ internal static class IdleMemoryCoordinator
                 {
                     StartScreenLinkKeeper();
                 }
+
+                // Cancellation or a non-wake event (such as an upload) during the delay skips the deferred trim
+                // without bypassing StartImageWindowQuietRecheck below.
+                _ = await WaitAndRetireIdleTrimOnUiAsync(ticket, token, quietMaintenanceOnly: true);
             }
         }
 
-        if (!periodicRecheck)
+        if (!periodicRecheck && !token.IsCancellationRequested)
         {
             StartImageWindowQuietRecheck(ticket);
         }

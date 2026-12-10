@@ -2004,6 +2004,8 @@ public static unsafe partial class DxgiDesktopCapturer
 
     private static int _trimIdleCount;
     internal static int TrimIdleCount => Volatile.Read(ref _trimIdleCount);
+    private static int _retireTrimCount;
+    internal static int RetireTrimCount => Volatile.Read(ref _retireTrimCount);
 
     // What the idle keeper did since _keeperCountsSince (see DescribeKeeperActivity). All written under SyncLock. The
     // per-screen counts are kept by screen name, not on the OutputSlot, so re-reading the screens does not drop them.
@@ -2141,6 +2143,91 @@ public static unsafe partial class DxgiDesktopCapturer
         if (shouldHook)
         {
             EnsureSystemEventsHookedAsync();
+        }
+    }
+
+    /// <summary>
+    /// Frees pooled snapshot tiles early in an idle release and flushes each capture context so <see cref="TrimIdle"/>'s
+    /// later trim can retire their driver-side backing. Never blocks if a capture or keeper tick holds <see cref="SyncLock"/>.
+    /// </summary>
+    public static void ReleasePooledTilesForIdle()
+    {
+        if (!OperatingSystem.IsWindows() || !Monitor.TryEnter(SyncLock)) return;
+        try
+        {
+            if (_shutdown || Volatile.Read(ref _liveSnapshotCount) > 0) return;
+            foreach (AdapterSession adapter in _adapters)
+            {
+                adapter.ReleasePooledTilesAndFlush();
+            }
+        }
+        finally
+        {
+            Monitor.Exit(SyncLock);
+        }
+    }
+
+    internal enum RetireIdleTrimOutcome
+    {
+        Trimmed,
+        NoAdapters,
+        Shutdown,
+        LockBusy,
+        LiveSnapshot,
+        DeviceBeingMade,
+    }
+
+    /// <summary>
+    /// Runs a deferred Flush + <c>IDXGIDevice3.Trim()</c> on each capture adapter after <see cref="TrimIdle"/> so the
+    /// graphics driver retires system-memory backing of recently released snapshot tiles. Never blocks if another thread
+    /// holds <see cref="SyncLock"/>, and skips while a snapshot is live or a device is being built.
+    /// </summary>
+    public static void RetireIdleTrim()
+    {
+        RetireIdleTrimOutcome outcome = TryRetireIdleTrim();
+        if (outcome is RetireIdleTrimOutcome.LockBusy
+            or RetireIdleTrimOutcome.LiveSnapshot
+            or RetireIdleTrimOutcome.DeviceBeingMade)
+        {
+            DebugHelper.WriteLine($"DXGI deferred idle trim skipped ({outcome}).");
+        }
+    }
+
+    /// <summary>
+    /// Non-blocking deferred Flush + <c>IDXGIDevice3.Trim()</c> on each capture adapter after <see cref="TrimIdle"/>.
+    /// Returns <see cref="RetireIdleTrimOutcome.LockBusy"/> when <see cref="SyncLock"/> is momentarily held (such as by
+    /// the 1 Hz screen-link keeper) so async callers can retry once off the blocking UI path. Increments
+    /// <see cref="RetireTrimCount"/> only when at least one adapter actually executed <c>FlushAndTrim</c>.
+    /// </summary>
+    internal static RetireIdleTrimOutcome TryRetireIdleTrim()
+    {
+        if (!OperatingSystem.IsWindows()) return RetireIdleTrimOutcome.NoAdapters;
+        if (Volatile.Read(ref _shutdown)) return RetireIdleTrimOutcome.Shutdown;
+        if (!Monitor.TryEnter(SyncLock)) return RetireIdleTrimOutcome.LockBusy;
+
+        try
+        {
+            if (_shutdown) return RetireIdleTrimOutcome.Shutdown;
+            if (Volatile.Read(ref _liveSnapshotCount) > 0) return RetireIdleTrimOutcome.LiveSnapshot;
+            if (_devicesBeingMade > 0) return RetireIdleTrimOutcome.DeviceBeingMade;
+
+            bool anyTrimmed = false;
+            foreach (AdapterSession adapter in _adapters)
+            {
+                anyTrimmed |= adapter.FlushAndTrim();
+            }
+
+            if (anyTrimmed)
+            {
+                Interlocked.Increment(ref _retireTrimCount);
+                return RetireIdleTrimOutcome.Trimmed;
+            }
+
+            return RetireIdleTrimOutcome.NoAdapters;
+        }
+        finally
+        {
+            Monitor.Exit(SyncLock);
         }
     }
 
@@ -5163,6 +5250,46 @@ public static unsafe partial class DxgiDesktopCapturer
             }
 
             _tileTexturePool.Clear();
+        }
+
+        /// <summary>
+        /// Frees any pooled snapshot tiles and flushes the context so a later trim can retire their driver backing.
+        /// Caller holds <see cref="SyncLock"/>.
+        /// </summary>
+        public void ReleasePooledTilesAndFlush()
+        {
+            if (_released || _tileTexturePool.Count == 0) return;
+            ClearTileTexturePool();
+            try
+            {
+                Context?.Flush();
+            }
+            catch (Exception ex)
+            {
+                DebugHelper.WriteException(ex, "Flushing a capture device after releasing pooled tiles failed.");
+            }
+        }
+
+        /// <summary>
+        /// Flushes and trims the capture device without clearing context state (the keeper may own state between ticks).
+        /// Caller holds <see cref="SyncLock"/>. Returns true when <c>IDXGIDevice3.Trim()</c> executed on this adapter.
+        /// </summary>
+        public bool FlushAndTrim()
+        {
+            if (_released || Device == null) return false;
+            try
+            {
+                Context?.Flush();
+                using IDXGIDevice3? dxgi3 = Device.QueryInterfaceOrNull<IDXGIDevice3>();
+                if (dxgi3 == null) return false;
+                dxgi3.Trim();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                DebugHelper.WriteException(ex, "DXGI deferred idle device trim failed.");
+                return false;
+            }
         }
 
         public void Release()
