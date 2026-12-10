@@ -1171,7 +1171,7 @@ public static unsafe class FastPngWriter
         public int Height => _height;
         public int BandCount => _bandCount;
         public int DibCacheEpoch => _dibCacheEpoch;
-        internal const int ColdHelperCap32T = 15;
+        internal const int ColdHelperCap32T = 31;
         internal int EffectiveProcessorCount => _effectiveProcessorCount;
         public bool ColdPrimed => Volatile.Read(ref _coldPoolPrimed) != 0;
         public int ColdHelperCap => ColdHelperCap32T;
