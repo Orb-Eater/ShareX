@@ -51,6 +51,93 @@ namespace ShareX.HelpersLib
             UpdateCursorData();
         }
 
+        internal static unsafe bool TryReadCursorMetrics(
+            IntPtr handle,
+            float sizeMultiplier,
+            out Point hotspot,
+            out Size nativeSize,
+            out Size effectiveSize)
+        {
+            hotspot = Point.Empty;
+            nativeSize = Size.Empty;
+            effectiveSize = Size.Empty;
+
+            if (handle == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            IntPtr copiedIcon = IntPtr.Zero;
+            NativeIconInfo iconInfo = default;
+            bool gotInfo = false;
+            try
+            {
+                gotInfo = NativeMethods.GetIconInfoRaw(handle, &iconInfo) != 0;
+                if (!gotInfo)
+                {
+                    copiedIcon = NativeMethods.CopyIcon(handle);
+                    if (copiedIcon != IntPtr.Zero)
+                    {
+                        gotInfo = NativeMethods.GetIconInfoRaw(copiedIcon, &iconInfo) != 0;
+                    }
+                }
+
+                if (gotInfo)
+                {
+                    float clampedMult = Math.Max(1f, sizeMultiplier);
+                    bool isDefaultSize = clampedMult == 1f;
+                    if (isDefaultSize)
+                    {
+                        hotspot = new Point(iconInfo.xHotspot, iconInfo.yHotspot);
+                    }
+                    else
+                    {
+                        hotspot = new Point(
+                            (int)Math.Round(iconInfo.xHotspot * clampedMult),
+                            (int)Math.Round(iconInfo.yHotspot * clampedMult));
+                    }
+
+                    IntPtr sizeBmp = iconInfo.hbmColor != IntPtr.Zero ? iconInfo.hbmColor : iconInfo.hbmMask;
+                    if (sizeBmp != IntPtr.Zero && WindowsImageInterop.TryGetBitmapSize(sizeBmp, out Size bmpSize))
+                    {
+                        int cursorWidth = bmpSize.Width;
+                        int cursorHeight = iconInfo.hbmColor != IntPtr.Zero ? bmpSize.Height : bmpSize.Height / 2;
+                        if (cursorWidth > 0 && cursorHeight > 0)
+                        {
+                            nativeSize = new Size(cursorWidth, cursorHeight);
+                            effectiveSize = isDefaultSize
+                                ? nativeSize
+                                : new Size(
+                                    (int)Math.Round(cursorWidth * clampedMult),
+                                    (int)Math.Round(cursorHeight * clampedMult));
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                if (gotInfo)
+                {
+                    if (iconInfo.hbmColor != IntPtr.Zero)
+                    {
+                        NativeMethods.DeleteObjectRaw(iconInfo.hbmColor);
+                    }
+
+                    if (iconInfo.hbmMask != IntPtr.Zero)
+                    {
+                        NativeMethods.DeleteObjectRaw(iconInfo.hbmMask);
+                    }
+                }
+
+                if (copiedIcon != IntPtr.Zero)
+                {
+                    NativeMethods.DestroyIconRaw(copiedIcon);
+                }
+            }
+
+            return gotInfo;
+        }
+
         public void UpdateCursorData()
         {
             Handle = IntPtr.Zero;
@@ -58,80 +145,27 @@ namespace ShareX.HelpersLib
             IsVisible = false;
             _nativeSize = Size.Empty;
 
-            CursorInfo cursorInfo = new CursorInfo();
-            cursorInfo.cbSize = Unsafe.SizeOf<CursorInfo>();
-
-            if (NativeMethods.GetCursorInfo(out cursorInfo))
+            unsafe
             {
-                Handle = cursorInfo.hCursor;
-                Position = cursorInfo.ptScreenPos;
-                Size = Size.Empty;
-                SizeMultiplier = GetCursorSizeMultiplier();
-                IsVisible = cursorInfo.flags == NativeConstants.CURSOR_SHOWING;
+                CursorInfo cursorInfo = default;
+                cursorInfo.cbSize = sizeof(CursorInfo);
 
-                if (IsVisible && Handle != IntPtr.Zero)
+                if (NativeMethods.GetCursorInfoRaw(&cursorInfo) != 0)
                 {
-                    IntPtr copiedIcon = IntPtr.Zero;
-                    WindowsImageInterop.Win32IconInfo iconInfo = default;
-                    bool gotInfo = false;
-                    try
+                    Handle = cursorInfo.hCursor;
+                    Position = cursorInfo.ptScreenPos;
+                    Size = Size.Empty;
+                    SizeMultiplier = GetCursorSizeMultiplier();
+                    IsVisible = cursorInfo.flags == NativeConstants.CURSOR_SHOWING;
+
+                    if (IsVisible && Handle != IntPtr.Zero &&
+                        TryReadCursorMetrics(Handle, SizeMultiplier, out Point hotspot, out Size nativeSize, out Size effectiveSize))
                     {
-                        gotInfo = WindowsImageInterop.TryGetIconInfoBlittable(Handle, out iconInfo);
-                        if (!gotInfo)
+                        Hotspot = hotspot;
+                        _nativeSize = nativeSize;
+                        if (!IsDefaultSize && !effectiveSize.IsEmpty)
                         {
-                            copiedIcon = NativeMethods.CopyIcon(Handle);
-                            if (copiedIcon != IntPtr.Zero)
-                            {
-                                gotInfo = WindowsImageInterop.TryGetIconInfoBlittable(copiedIcon, out iconInfo);
-                            }
-                        }
-
-                        if (gotInfo)
-                        {
-                            if (IsDefaultSize)
-                            {
-                                Hotspot = new Point(iconInfo.xHotspot, iconInfo.yHotspot);
-                            }
-                            else
-                            {
-                                Hotspot = new Point((int)Math.Round(iconInfo.xHotspot * SizeMultiplier), (int)Math.Round(iconInfo.yHotspot * SizeMultiplier));
-                            }
-
-                            IntPtr sizeBmp = iconInfo.hbmColor != IntPtr.Zero ? iconInfo.hbmColor : iconInfo.hbmMask;
-                            if (sizeBmp != IntPtr.Zero)
-                            {
-                                Size bmpSize = WindowsImageInterop.GetBitmapSize(sizeBmp);
-                                int cursorWidth = bmpSize.Width;
-                                int cursorHeight = iconInfo.hbmColor != IntPtr.Zero ? bmpSize.Height : bmpSize.Height / 2;
-                                if (cursorWidth > 0 && cursorHeight > 0)
-                                {
-                                    _nativeSize = new Size(cursorWidth, cursorHeight);
-                                    if (!IsDefaultSize)
-                                    {
-                                        Size = new Size((int)Math.Round(cursorWidth * SizeMultiplier), (int)Math.Round(cursorHeight * SizeMultiplier));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    finally
-                    {
-                        if (gotInfo)
-                        {
-                            if (iconInfo.hbmColor != IntPtr.Zero)
-                            {
-                                NativeMethods.DeleteObject(iconInfo.hbmColor);
-                            }
-
-                            if (iconInfo.hbmMask != IntPtr.Zero)
-                            {
-                                NativeMethods.DeleteObject(iconInfo.hbmMask);
-                            }
-                        }
-
-                        if (copiedIcon != IntPtr.Zero)
-                        {
-                            NativeMethods.DestroyIcon(copiedIcon);
+                            Size = effectiveSize;
                         }
                     }
                 }
@@ -202,6 +236,7 @@ namespace ShareX.HelpersLib
                     {
                         Volatile.Write(ref _userPrefHookNeeded, 1);
                         Interlocked.CompareExchange(ref _userPrefHooked, 0, 1);
+                        Volatile.Write(ref _userPrefHookNeeded, 1);
                     }
                 }, (object)null, preferLocal: false);
             }
@@ -213,6 +248,7 @@ namespace ShareX.HelpersLib
             {
                 Volatile.Write(ref _userPrefHookNeeded, 1);
                 Interlocked.CompareExchange(ref _userPrefHooked, 0, 1);
+                Volatile.Write(ref _userPrefHookNeeded, 1);
             }
         }
 

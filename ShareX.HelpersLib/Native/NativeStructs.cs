@@ -382,6 +382,16 @@ namespace ShareX.HelpersLib
         public IntPtr hbmColor;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeIconInfo
+    {
+        public int fIcon;
+        public int xHotspot;
+        public int yHotspot;
+        public IntPtr hbmMask;
+        public IntPtr hbmColor;
+    }
+
     /// <summary>
     /// Structure, which contains information for a single stream .
     /// </summary>

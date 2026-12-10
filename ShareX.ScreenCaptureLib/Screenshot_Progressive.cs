@@ -77,19 +77,24 @@ namespace ShareX.ScreenCaptureLib
             }
 
             Bitmap? cursorBmp = null;
-            System.Runtime.InteropServices.GCHandle pinnedCursorHandle = default;
+            Presentation.RegionCapture.RegionCaptureIntegration.DirectRingCursorPrefetch? cursorPrefetch = null;
             DirectRingPngSinkAdapter adapter = new(directRing, beforeBegin);
             long dxgiStart = System.Diagnostics.Stopwatch.GetTimestamp();
             bool captured = false;
             try
             {
+                long captureId = CaptureCursor ? Presentation.RegionCapture.RegionCaptureIntegration.NextDirectRingCaptureId() : 0;
+                Action? onTopologyReady = CaptureCursor
+                    ? () => cursorPrefetch = Presentation.RegionCapture.RegionCaptureIntegration.BeginDirectRingCursorPrefetch()
+                    : null;
+
                 Func<Rectangle, Func<Rectangle, uint[], bool>, bool>? prepareCursor = CaptureCursor
                     ? (captureBounds, readPatch) =>
                     {
                         try
                         {
                             if (!Presentation.RegionCapture.RegionCaptureIntegration.TryCaptureCursorForDirectRing(
-                                captureBounds, readPatch, out Bitmap? bmp, out var cachedCursor, out Point pos))
+                                captureBounds, readPatch, out Bitmap? bmp, out var cachedCursor, out Point pos, cursorPrefetch, captureId))
                             {
                                 return false;
                             }
@@ -97,13 +102,10 @@ namespace ShareX.ScreenCaptureLib
                             if (cachedCursor != null)
                             {
                                 directRing.ClearCursorOverlay();
-                                if (pinnedCursorHandle.IsAllocated) pinnedCursorHandle.Free();
                                 cursorBmp?.Dispose();
                                 cursorBmp = null;
-                                pinnedCursorHandle = System.Runtime.InteropServices.GCHandle.Alloc(
-                                    cachedCursor.Pixels, System.Runtime.InteropServices.GCHandleType.Pinned);
                                 directRing.SetCursorOverlay(
-                                    pinnedCursorHandle.AddrOfPinnedObject(),
+                                    cachedCursor.PixelsPtr,
                                     cachedCursor.RowBytes, cachedCursor.Width, cachedCursor.Height,
                                     pos.X, pos.Y, cachedCursor);
                                 return true;
@@ -111,7 +113,6 @@ namespace ShareX.ScreenCaptureLib
 
                             if (bmp == null) return true;
                             directRing.ClearCursorOverlay();
-                            if (pinnedCursorHandle.IsAllocated) pinnedCursorHandle.Free();
                             cursorBmp?.Dispose();
                             cursorBmp = bmp;
                             directRing.SetCursorOverlay(bmp.GetPixels(), bmp.RowBytes, bmp.Width, bmp.Height, pos.X, pos.Y, bmp);
@@ -125,7 +126,7 @@ namespace ShareX.ScreenCaptureLib
                     }
                     : null;
 
-                captured = DxgiDesktopCapturer.TryCaptureToDirectRingPng(bounds, out cancelRequest, out dxgiAcquireFailed, adapter, prepareCursor);
+                captured = DxgiDesktopCapturer.TryCaptureToDirectRingPng(bounds, out cancelRequest, out dxgiAcquireFailed, adapter, prepareCursor, onTopologyReady);
                 LastS21LogStartTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
                 if (captured)
                 {
@@ -142,13 +143,17 @@ namespace ShareX.ScreenCaptureLib
                     }
                     LastS21LogEndTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
                 }
+                else if (cancelRequest && CaptureCursor)
+                {
+                    Presentation.RegionCapture.RegionCaptureIntegration.FlushDeferredCursorWarmupOnCancel();
+                }
                 return captured;
             }
             finally
             {
                 directRing.ClearCursorOverlay();
-                if (pinnedCursorHandle.IsAllocated) pinnedCursorHandle.Free();
                 cursorBmp?.Dispose();
+                cursorPrefetch?.Abandon();
                 if (!captured && OperatingSystem.IsWindows())
                 {
                     DxgiDesktopCapturer.EnsureSystemEventsHookedAsync();

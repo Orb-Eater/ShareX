@@ -248,8 +248,6 @@ public static unsafe partial class DxgiDesktopCapturer
     internal static Func<(bool IsVisible, Point Position)?>? CursorInfoOverride { get; set; }
 
     // Optional null-default native fast-interop hooks wired by DxgiFastInterop.cs (excluded from MockDxgi.cs harnesses).
-    internal delegate bool TryGetIconInfoExtentDelegate(IntPtr cursorHandle, out int xHotspot, out int yHotspot, out int width, out int height);
-    internal static TryGetIconInfoExtentDelegate? TryGetIconInfoExtentHook { get; set; }
     internal static Func<IDXGIOutput, IDXGIOutput1>? FastQueryOutput1Hook { get; set; }
     internal static Func<IDXGIOutput, IDXGIOutput6>? FastQueryOutput6Hook { get; set; }
     internal static Func<IDXGIResource, ID3D11Texture2D>? FastQueryTexture2DHook { get; set; }
@@ -491,6 +489,7 @@ public static unsafe partial class DxgiDesktopCapturer
 #endif
     }
 
+#if !SHAREX_REAL_DXGI
     [StructLayout(LayoutKind.Sequential)]
     private struct Win32Point
     {
@@ -509,6 +508,7 @@ public static unsafe partial class DxgiDesktopCapturer
 
     [DllImport("user32.dll")]
     private static extern bool GetCursorInfo(ref Win32CursorInfo pci);
+#endif
 
     private const uint CREATE_WAITABLE_TIMER_HIGH_RESOLUTION = 0x00000002;
     private const uint TIMER_ALL_ACCESS = 0x001F0003;
@@ -596,11 +596,20 @@ public static unsafe partial class DxgiDesktopCapturer
         }
         else
         {
+#if SHAREX_REAL_DXGI
+            CursorInfo info = default;
+            info.cbSize = sizeof(CursorInfo);
+            if (NativeMethods.GetCursorInfoRaw(&info) == 0) return true;
+            isVisible = (unchecked((uint)info.flags) & CURSOR_SHOWING) != 0;
+            pos = new Point(info.ptScreenPos.X, info.ptScreenPos.Y);
+            cursorHandle = info.hCursor;
+#else
             Win32CursorInfo info = new() { cbSize = Unsafe.SizeOf<Win32CursorInfo>() };
             if (!GetCursorInfo(ref info)) return true;
             isVisible = (info.flags & CURSOR_SHOWING) != 0;
             pos = new Point(info.ptScreenPos.X, info.ptScreenPos.Y);
             cursorHandle = info.hCursor;
+#endif
         }
 
         if (!isVisible) return false;
@@ -643,22 +652,35 @@ public static unsafe partial class DxgiDesktopCapturer
         }
 
         Rectangle extent = Rectangle.Empty;
-        if (TryGetIconInfoExtentHook is { } fastGetIconInfoExtent)
+#if SHAREX_REAL_DXGI
+        NativeIconInfo info = default;
+        if (NativeMethods.GetIconInfoRaw(cursorHandle, &info) != 0)
         {
             try
             {
-                if (fastGetIconInfoExtent(cursorHandle, out int xHotspot, out int yHotspot, out int width, out int height) &&
-                    width > 0 && height > 0)
+                IntPtr bitmap = info.hbmColor != IntPtr.Zero ? info.hbmColor : info.hbmMask;
+                if (bitmap != IntPtr.Zero && WindowsImageInterop.TryGetBitmapSize(bitmap, out System.Drawing.Size size))
                 {
-                    extent = new Rectangle(-xHotspot, -yHotspot, width, height);
+                    // A monochrome cursor stores its AND and XOR masks stacked in one bitmap of twice the height.
+                    int height = info.hbmColor != IntPtr.Zero ? size.Height : size.Height / 2;
+                    if (size.Width > 0 && height > 0)
+                    {
+                        extent = new Rectangle(-info.xHotspot, -info.yHotspot, size.Width, height);
+                    }
                 }
             }
             catch
             {
                 extent = Rectangle.Empty;
             }
+            finally
+            {
+                if (info.hbmColor != IntPtr.Zero) NativeMethods.DeleteObjectRaw(info.hbmColor);
+                if (info.hbmMask != IntPtr.Zero) NativeMethods.DeleteObjectRaw(info.hbmMask);
+            }
         }
-        else if (NativeMethods.GetIconInfo(cursorHandle, out IconInfo info))
+#else
+        if (NativeMethods.GetIconInfo(cursorHandle, out IconInfo info))
         {
             try
             {
@@ -684,6 +706,7 @@ public static unsafe partial class DxgiDesktopCapturer
                 if (info.hbmMask != IntPtr.Zero) NativeMethods.DeleteObject(info.hbmMask);
             }
         }
+#endif
 
         _cursorExtentHandle = cursorHandle;
         _cursorExtent = extent;
@@ -766,7 +789,8 @@ public static unsafe partial class DxgiDesktopCapturer
         TryCaptureToDirectRingPng(rect, out cancelRequest, out _, sink, prepareCursor);
 
     internal static bool TryCaptureToDirectRingPng(Rectangle rect, out bool cancelRequest, out bool dxgiAcquireFailed,
-        IDirectRingPngSink sink, Func<Rectangle, Func<Rectangle, uint[], bool>, bool>? prepareCursor = null)
+        IDirectRingPngSink sink, Func<Rectangle, Func<Rectangle, uint[], bool>, bool>? prepareCursor = null,
+        Action? onTopologyReady = null)
     {
         long lockStart = Stopwatch.GetTimestamp();
         bool hookSystemEventsAfterLock = false;
@@ -776,7 +800,7 @@ public static unsafe partial class DxgiDesktopCapturer
             LinkWork work = _work = new LinkWork(MsSince(lockStart));
             try
             {
-                result = TryCaptureToDirectRingPngCore(rect, out cancelRequest, out dxgiAcquireFailed, sink, prepareCursor, out hookSystemEventsAfterLock);
+                result = TryCaptureToDirectRingPngCore(rect, out cancelRequest, out dxgiAcquireFailed, sink, prepareCursor, onTopologyReady, out hookSystemEventsAfterLock);
             }
             finally
             {
@@ -808,7 +832,7 @@ public static unsafe partial class DxgiDesktopCapturer
     }
 
     private static bool TryCaptureToDirectRingPngCore(Rectangle rect, out bool cancelRequest, out bool dxgiAcquireFailed,
-        IDirectRingPngSink sink, Func<Rectangle, Func<Rectangle, uint[], bool>, bool>? prepareCursor, out bool hookSystemEventsAfterLock)
+        IDirectRingPngSink sink, Func<Rectangle, Func<Rectangle, uint[], bool>, bool>? prepareCursor, Action? onTopologyReady, out bool hookSystemEventsAfterLock)
     {
         long tEntry = Stopwatch.GetTimestamp();
         cancelRequest = false;
@@ -912,6 +936,7 @@ public static unsafe partial class DxgiDesktopCapturer
 
             long tPreAcq = Stopwatch.GetTimestamp();
             _rtTopo = tPreAcq - tEntry;
+            onTopologyReady?.Invoke();
             if (!AcquireOutputsLocked(intersecting, ref anyTileCopied, PrepareDirectRingStagingsOnColdWait))
             {
                 dxgiAcquireFailed = true;
@@ -2850,8 +2875,13 @@ public static unsafe partial class DxgiDesktopCapturer
         // metadata once on cold topology enumeration so they overlap with DxgiColdPrestart's D3D11CreateDevice.
         OutduplFrameInfo fi = default;
         Box b = ((Box?)default(Box)).Value;
-        int marker = Unsafe.SizeOf<OutduplFrameInfo>() + Unsafe.SizeOf<Box>() + Marshal.SizeOf<Win32CursorInfo>() +
+#if SHAREX_REAL_DXGI
+        int marker = Unsafe.SizeOf<OutduplFrameInfo>() + Unsafe.SizeOf<Box>() +
             (fi.LastPresentTime == 0 ? 1 : 0) + (b.Left == 0 ? 1 : 0);
+#else
+        int marker = Unsafe.SizeOf<OutduplFrameInfo>() + Unsafe.SizeOf<Box>() + Unsafe.SizeOf<Win32CursorInfo>() +
+            (fi.LastPresentTime == 0 ? 1 : 0) + (b.Left == 0 ? 1 : 0);
+#endif
         Volatile.Write(ref _acquireTypesTouched, marker);
     }
 
