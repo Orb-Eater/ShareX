@@ -132,7 +132,9 @@ public static unsafe class DxgiColdPrestart
     private static int _kickCount;
     private static int _adoptedCount;
     private static int _timedOutCount;
+    private const int MaxConsecutiveUnclaimed = 2;
     private static int _releasedUnclaimedCount;
+    private static int _consecutiveUnclaimed;
     private static long _lastBgCreateTicks;
     private static long _lastJoinWaitTicks;
 
@@ -158,7 +160,9 @@ public static unsafe class DxgiColdPrestart
     /// </summary>
     public static void Kick()
     {
-        if (!OperatingSystem.IsWindows() || !DxgiDesktopCapturer.CanKickColdPrestart)
+        if (!OperatingSystem.IsWindows() ||
+            !DxgiDesktopCapturer.CanKickColdPrestart ||
+            Volatile.Read(ref _consecutiveUnclaimed) >= MaxConsecutiveUnclaimed)
         {
             return;
         }
@@ -166,7 +170,9 @@ public static unsafe class DxgiColdPrestart
         PrestartAttempt attempt;
         lock (Gate)
         {
-            if (_active != null || !DxgiDesktopCapturer.CanKickColdPrestart)
+            if (_active != null ||
+                !DxgiDesktopCapturer.CanKickColdPrestart ||
+                Volatile.Read(ref _consecutiveUnclaimed) >= MaxConsecutiveUnclaimed)
             {
                 return;
             }
@@ -315,6 +321,7 @@ public static unsafe class DxgiColdPrestart
 
             device = wrappedDev;
             context = wrappedCtx;
+            Volatile.Write(ref _consecutiveUnclaimed, 0);
             Interlocked.Increment(ref _adoptedCount);
             return true;
         }
@@ -347,6 +354,7 @@ public static unsafe class DxgiColdPrestart
         private readonly object _sync = new();
         private bool _completed;
         private bool _claimedOrAbandoned;
+        private bool _luidKnown;
         private IntPtr _devicePtr;
         private IntPtr _contextPtr;
         private uint _luidLow;
@@ -379,6 +387,7 @@ public static unsafe class DxgiColdPrestart
             if (ctxToRelease != IntPtr.Zero || devToRelease != IntPtr.Zero)
             {
                 Interlocked.Increment(ref _releasedUnclaimedCount);
+                Interlocked.Increment(ref _consecutiveUnclaimed);
                 ReleaseContextThenDevice(ctxToRelease, devToRelease);
             }
         }
@@ -396,6 +405,11 @@ public static unsafe class DxgiColdPrestart
             {
                 while (!_completed && !_claimedOrAbandoned)
                 {
+                    if (_luidKnown && (_luidLow != targetLuidLow || _luidHigh != targetLuidHigh))
+                    {
+                        return false;
+                    }
+
                     long remTicks = deadline - Stopwatch.GetTimestamp();
                     if (remTicks <= 0)
                     {
@@ -451,6 +465,14 @@ public static unsafe class DxgiColdPrestart
                 if (!DxgiDesktopCapturer.IsShutdown &&
                     TryFindFirstNonHdrHardwareAdapter(out IntPtr facPtr, out IntPtr adapPtr, out luid))
                 {
+                    lock (_sync)
+                    {
+                        _luidLow = luid.LowPart;
+                        _luidHigh = luid.HighPart;
+                        _luidKnown = true;
+                        Monitor.PulseAll(_sync);
+                    }
+
                     try
                     {
                         int* featureLevels = stackalloc int[2] { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
@@ -518,6 +540,7 @@ public static unsafe class DxgiColdPrestart
             if (lateCtxToRelease != IntPtr.Zero || lateDevToRelease != IntPtr.Zero)
             {
                 Interlocked.Increment(ref _releasedUnclaimedCount);
+                Interlocked.Increment(ref _consecutiveUnclaimed);
                 ReleaseContextThenDevice(lateCtxToRelease, lateDevToRelease);
                 ClearActiveIfSame(this);
                 return;
@@ -557,6 +580,7 @@ public static unsafe class DxgiColdPrestart
             {
                 ClearActiveIfSame(this);
                 Interlocked.Increment(ref _releasedUnclaimedCount);
+                Interlocked.Increment(ref _consecutiveUnclaimed);
                 ReleaseContextThenDevice(expiredCtx, expiredDev);
             }
         }

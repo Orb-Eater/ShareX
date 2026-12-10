@@ -361,12 +361,15 @@ namespace ShareX
 
                 try
                 {
-                    captured = screenshot.TryCaptureRectangleDirectRing(
-                        captureBounds,
-                        directRing,
-                        prep.JoinForBegin,
-                        out cancelRequest,
-                        out dxgiAcquireFailed);
+                    if (prepQueued || (prep.Error == null && !prep.NeedsUiWorkingAreaFallback))
+                    {
+                        captured = screenshot.TryCaptureRectangleDirectRing(
+                            captureBounds,
+                            directRing,
+                            prep.JoinForBegin,
+                            out cancelRequest,
+                            out dxgiAcquireFailed);
+                    }
                 }
                 finally
                 {
