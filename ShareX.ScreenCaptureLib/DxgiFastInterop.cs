@@ -25,10 +25,8 @@
 
 #nullable enable
 
-using ShareX.HelpersLib;
 using SharpGen.Runtime;
 using System;
-using System.Drawing;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Vortice.Direct3D11;
@@ -37,9 +35,9 @@ using Vortice.DXGI;
 namespace ShareX.ScreenCaptureLib;
 
 /// <summary>
-/// Fast zero-reflection COM <c>QueryInterface</c> and blittable <c>GetIconInfo</c> hooks wired into
-/// <see cref="DxgiDesktopCapturer"/> via module initialization. Kept in a separate file so standalone
-/// <c>MockDxgi.cs</c> harnesses compile <c>DxgiDesktopCapturer.cs</c> unmodified with null hooks.
+/// Fast zero-reflection COM <c>QueryInterface</c> hooks wired into <see cref="DxgiDesktopCapturer"/> via module
+/// initialization. Kept in a separate file so standalone <c>MockDxgi.cs</c> harnesses compile
+/// <c>DxgiDesktopCapturer.cs</c> unmodified with null hooks.
 /// </summary>
 internal static class DxgiFastInterop
 {
@@ -51,22 +49,6 @@ internal static class DxgiFastInterop
     private static readonly Guid IID_IDXGIOutput6 = new("068346e8-aaec-4b84-add7-137f513f77a1");
     private static readonly Guid IID_ID3D11Texture2D = new("6f15aaf2-d208-4e89-9ab4-489535d34f9c");
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct Win32IconInfo
-    {
-        public int fIcon;
-        public int xHotspot;
-        public int yHotspot;
-        public IntPtr hbmMask;
-        public IntPtr hbmColor;
-    }
-
-    [DllImport("user32.dll", EntryPoint = "GetIconInfo")]
-    private static extern int GetIconInfoRaw(IntPtr hIcon, out Win32IconInfo piconinfo);
-
-    [DllImport("gdi32.dll", EntryPoint = "DeleteObject")]
-    private static extern int DeleteObjectRaw(IntPtr hObject);
-
 #pragma warning disable CA2255
     [ModuleInitializer]
 #pragma warning restore CA2255
@@ -75,7 +57,6 @@ internal static class DxgiFastInterop
         DxgiDesktopCapturer.FastQueryOutput1Hook = FastQueryOutput1;
         DxgiDesktopCapturer.FastQueryOutput6Hook = FastQueryOutput6;
         DxgiDesktopCapturer.FastQueryTexture2DHook = FastQueryTexture2D;
-        DxgiDesktopCapturer.TryGetIconInfoExtentHook = TryGetIconInfoExtent;
     }
 
     private static IDXGIOutput1 FastQueryOutput1(IDXGIOutput output)
@@ -114,46 +95,5 @@ internal static class DxgiFastInterop
         }
 
         return ptr;
-    }
-
-    private static bool TryGetIconInfoExtent(IntPtr cursorHandle, out int xHotspot, out int yHotspot, out int width, out int height)
-    {
-        xHotspot = 0;
-        yHotspot = 0;
-        width = 0;
-        height = 0;
-
-        if (GetIconInfoRaw(cursorHandle, out Win32IconInfo info) == 0)
-        {
-            return false;
-        }
-
-        try
-        {
-            IntPtr bitmap = info.hbmColor != IntPtr.Zero ? info.hbmColor : info.hbmMask;
-            if (bitmap == IntPtr.Zero)
-            {
-                return false;
-            }
-
-            Size size = WindowsImageInterop.GetBitmapSize(bitmap);
-            // A monochrome cursor stores its AND and XOR masks stacked in one bitmap of twice the height.
-            int h = info.hbmColor != IntPtr.Zero ? size.Height : size.Height / 2;
-            if (size.Width <= 0 || h <= 0)
-            {
-                return false;
-            }
-
-            xHotspot = info.xHotspot;
-            yHotspot = info.yHotspot;
-            width = size.Width;
-            height = h;
-            return true;
-        }
-        finally
-        {
-            if (info.hbmColor != IntPtr.Zero) DeleteObjectRaw(info.hbmColor);
-            if (info.hbmMask != IntPtr.Zero) DeleteObjectRaw(info.hbmMask);
-        }
     }
 }

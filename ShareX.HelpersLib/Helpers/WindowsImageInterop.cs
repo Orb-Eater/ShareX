@@ -38,40 +38,43 @@ public static class WindowsImageInterop
 {
     [DllImport("gdi32.dll", EntryPoint = "GetObjectW", SetLastError = true)]
     private static extern int GetBitmapObject(IntPtr handle, int size, out NativeBitmap bitmap);
+    [DllImport("gdi32.dll", EntryPoint = "GetObjectW", SetLastError = false, ExactSpelling = true)]
+    internal static extern unsafe int GetBitmapObjectRaw(IntPtr hObject, int cbBuffer, NativeBitmap* lpvObject);
     [DllImport("gdi32.dll", SetLastError = true)]
     private static extern int GetDIBits(IntPtr dc, IntPtr bitmap, uint start, uint lines, IntPtr pixels,
         ref BITMAPINFOHEADER header, uint usage);
     [DllImport("gdi32.dll")]
     private static extern bool GdiFlush();
-    [DllImport("user32.dll", EntryPoint = "GetIconInfo")]
-    private static extern int GetIconInfoRaw(IntPtr hIcon, out Win32IconInfo piconinfo);
-
+    [DllImport("gdi32.dll", EntryPoint = "GdiFlush", SetLastError = false, ExactSpelling = true)]
+    internal static extern int GdiFlushRaw();
     [StructLayout(LayoutKind.Sequential)]
-    internal struct Win32IconInfo
-    {
-        public int fIcon;
-        public int xHotspot;
-        public int yHotspot;
-        public IntPtr hbmMask;
-        public IntPtr hbmColor;
-    }
-
-    internal static bool TryGetIconInfoBlittable(IntPtr hIcon, out Win32IconInfo iconInfo) =>
-        GetIconInfoRaw(hIcon, out iconInfo) != 0;
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct NativeBitmap
+    internal struct NativeBitmap
     {
         public int Type, Width, Height, WidthBytes;
         public ushort Planes, BitsPixel;
         public IntPtr Bits;
     }
 
+    internal static unsafe bool TryGetBitmapSize(IntPtr bitmap, out Size size)
+    {
+        NativeBitmap info = default;
+        if (bitmap == IntPtr.Zero || GetBitmapObjectRaw(bitmap, sizeof(NativeBitmap), &info) == 0 ||
+            info.Width <= 0 || info.Height == 0)
+        {
+            size = Size.Empty;
+            return false;
+        }
+        size = new Size(info.Width, Math.Abs(info.Height));
+        return true;
+    }
+
     public static Size GetBitmapSize(IntPtr bitmap)
     {
-        if (GetBitmapObject(bitmap, Marshal.SizeOf<NativeBitmap>(), out NativeBitmap info) == 0)
-            throw new Win32Exception();
-        return new Size(info.Width, info.Height);
+        if (!TryGetBitmapSize(bitmap, out Size size))
+        {
+            throw new Win32Exception("GetObjectW failed for bitmap.");
+        }
+        return size;
     }
 
     public static SKBitmap FromHBitmap(IntPtr handle, bool preserveAlpha = false)
@@ -194,9 +197,16 @@ public static class WindowsImageInterop
         IntPtr handle = IntPtr.Zero, previous = IntPtr.Zero;
         try
         {
-            BITMAPINFOHEADER header = new(size.Width, -size.Height, 32) { biSize = 40, biSizeImage = checked((uint)size.Width * (uint)size.Height * 4) };
-            handle = NativeMethods.CreateDIBSection(dc, ref header, 0, out IntPtr pixels, IntPtr.Zero, 0);
-            if (handle == IntPtr.Zero) throw new Win32Exception();
+            BITMAPINFOHEADER header = default;
+            header.biSize = 40;
+            header.biWidth = size.Width;
+            header.biHeight = -size.Height;
+            header.biPlanes = 1;
+            header.biBitCount = 32;
+            header.biSizeImage = checked((uint)size.Width * (uint)size.Height * 4);
+            IntPtr pixels = IntPtr.Zero;
+            handle = NativeMethods.CreateDIBSectionRaw(dc, &header, 0, &pixels, IntPtr.Zero, 0);
+            if (handle == IntPtr.Zero || pixels == IntPtr.Zero) throw new Win32Exception("CreateDIBSection failed.");
             previous = NativeMethods.SelectObject(dc, handle);
             using SKBitmap surface = new();
             if (!surface.InstallPixels(new SKImageInfo(size.Width, size.Height, SKColorType.Bgra8888, SKAlphaType.Unpremul), pixels, size.Width * 4))
@@ -209,7 +219,7 @@ public static class WindowsImageInterop
                 canvas.Flush();
             }
             draw(dc);
-            GdiFlush();
+            GdiFlushRaw();
             // GDI mask operations can clear alpha. Restore it before Skia copies
             // the pixels, otherwise transparent RGB values are discarded.
             SetOpaque(surface);
@@ -218,8 +228,8 @@ public static class WindowsImageInterop
         finally
         {
             if (previous != IntPtr.Zero) NativeMethods.SelectObject(dc, previous);
-            if (handle != IntPtr.Zero) NativeMethods.DeleteObject(handle);
-            NativeMethods.DeleteDC(dc);
+            if (handle != IntPtr.Zero) NativeMethods.DeleteObjectRaw(handle);
+            NativeMethods.DeleteDCRaw(dc);
         }
     }
 
@@ -242,17 +252,21 @@ public static class WindowsImageInterop
     {
         result = null;
         if (icon == IntPtr.Zero) return false;
-        if (size.IsEmpty && TryGetIconInfoBlittable(icon, out Win32IconInfo info))
+        NativeIconInfo info = default;
+        if (size.IsEmpty && NativeMethods.GetIconInfoRaw(icon, &info) != 0)
         {
             try
             {
-                Size maskSize = GetBitmapSize(info.hbmColor != IntPtr.Zero ? info.hbmColor : info.hbmMask);
-                size = new Size(maskSize.Width, info.hbmColor != IntPtr.Zero ? maskSize.Height : maskSize.Height / 2);
+                IntPtr hbm = info.hbmColor != IntPtr.Zero ? info.hbmColor : info.hbmMask;
+                if (hbm != IntPtr.Zero && TryGetBitmapSize(hbm, out Size maskSize))
+                {
+                    size = new Size(maskSize.Width, info.hbmColor != IntPtr.Zero ? maskSize.Height : maskSize.Height / 2);
+                }
             }
             finally
             {
-                if (info.hbmColor != IntPtr.Zero) NativeMethods.DeleteObject(info.hbmColor);
-                if (info.hbmMask != IntPtr.Zero) NativeMethods.DeleteObject(info.hbmMask);
+                if (info.hbmColor != IntPtr.Zero) NativeMethods.DeleteObjectRaw(info.hbmColor);
+                if (info.hbmMask != IntPtr.Zero) NativeMethods.DeleteObjectRaw(info.hbmMask);
             }
         }
         if (size.IsEmpty || size.Width <= 0 || size.Height <= 0) return false;
@@ -268,13 +282,16 @@ public static class WindowsImageInterop
         IntPtr dibHandle = IntPtr.Zero, previous = IntPtr.Zero;
         try
         {
-            BITMAPINFOHEADER header = new(w, -stackedHeight, 32)
-            {
-                biSize = 40,
-                biSizeImage = checked((uint)w * (uint)stackedHeight * 4)
-            };
-            dibHandle = NativeMethods.CreateDIBSection(dc, ref header, 0, out IntPtr stackedPixels, IntPtr.Zero, 0);
-            if (dibHandle == IntPtr.Zero) throw new Win32Exception();
+            BITMAPINFOHEADER header = default;
+            header.biSize = 40;
+            header.biWidth = w;
+            header.biHeight = -stackedHeight;
+            header.biPlanes = 1;
+            header.biBitCount = 32;
+            header.biSizeImage = checked((uint)w * (uint)stackedHeight * 4);
+            IntPtr stackedPixels = IntPtr.Zero;
+            dibHandle = NativeMethods.CreateDIBSectionRaw(dc, &header, 0, &stackedPixels, IntPtr.Zero, 0);
+            if (dibHandle == IntPtr.Zero || stackedPixels == IntPtr.Zero) throw new Win32Exception("CreateDIBSection failed.");
             previous = NativeMethods.SelectObject(dc, dibHandle);
 
             uint* darkPtr = (uint*)stackedPixels;
@@ -282,9 +299,9 @@ public static class WindowsImageInterop
             new Span<uint>(darkPtr, pixelCount).Fill(0xFF000000u);
             new Span<uint>(lightPtr, pixelCount).Fill(0xFFFFFFFFu);
 
-            NativeMethods.DrawIconEx(dc, 0, 0, icon, w, h, 0, IntPtr.Zero, NativeConstants.DI_NORMAL);
-            NativeMethods.DrawIconEx(dc, 0, h, icon, w, h, 0, IntPtr.Zero, NativeConstants.DI_NORMAL);
-            GdiFlush();
+            NativeMethods.DrawIconExRaw(dc, 0, 0, icon, w, h, 0, IntPtr.Zero, NativeConstants.DI_NORMAL);
+            NativeMethods.DrawIconExRaw(dc, 0, h, icon, w, h, 0, IntPtr.Zero, NativeConstants.DI_NORMAL);
+            GdiFlushRaw();
 
             bool hasXor = false;
             for (int i = 0; i < pixelCount; i++)
@@ -305,7 +322,7 @@ public static class WindowsImageInterop
 
             using SKBitmap composited = (hasXor && background != null)
                 ? DrawNative(size, SKColors.Black,
-                    compDc => NativeMethods.DrawIconEx(compDc, 0, 0, icon, w, h, 0, IntPtr.Zero, NativeConstants.DI_NORMAL),
+                    compDc => NativeMethods.DrawIconExRaw(compDc, 0, 0, icon, w, h, 0, IntPtr.Zero, NativeConstants.DI_NORMAL),
                     canvas => DrawBackgroundArea(canvas, background, new SKRectI(position.X, position.Y, position.X + w, position.Y + h)))
                 : null;
             uint* compPtr = composited != null ? (uint*)composited.GetPixels() : null;
@@ -362,8 +379,8 @@ public static class WindowsImageInterop
         finally
         {
             if (previous != IntPtr.Zero) NativeMethods.SelectObject(dc, previous);
-            if (dibHandle != IntPtr.Zero) NativeMethods.DeleteObject(dibHandle);
-            NativeMethods.DeleteDC(dc);
+            if (dibHandle != IntPtr.Zero) NativeMethods.DeleteObjectRaw(dibHandle);
+            NativeMethods.DeleteDCRaw(dc);
         }
     }
 

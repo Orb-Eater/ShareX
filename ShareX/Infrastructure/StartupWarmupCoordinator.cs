@@ -213,9 +213,9 @@ internal static class StartupWarmupCoordinator
                     "GetClipboardSequenceNumber", "RegisterClipboardFormat",
                     "OpenClipboardNative", "CloseClipboardNative", "EmptyClipboardNative", "SetClipboardDataNative",
                     "GetMonitorInfo", "OpenProcess", "QueryFullProcessImageName", "CloseHandle",
-                    "GetWindowThreadProcessId", "GetWindowThreadProcessIdNative", "CreateDIBSection", "CreateCompatibleDC", "SelectObject", "DeleteDC",
+                    "GetWindowThreadProcessId", "GetWindowThreadProcessIdNative", "CreateDIBSection", "CreateDIBSectionRaw", "CreateCompatibleDC", "SelectObject", "DeleteDC", "DeleteDCRaw",
                     "DwmIsCompositionEnabled", "DwmIsCompositionEnabledNative", "DwmGetWindowAttribute", "DwmGetWindowAttributeRectNative");
-                InteropWarmup.Prelink(typeof(WindowsImageInterop), "GetBitmapObject", "GetDIBits", "GdiFlush");
+                InteropWarmup.Prelink(typeof(WindowsImageInterop), "GetBitmapObject", "GetBitmapObjectRaw", "GetDIBits", "GdiFlush", "GdiFlushRaw");
                 InteropWarmup.Prelink(typeof(CaptureHelpers), "EnumDisplayMonitors", "GetMonitorInfoW", "MonitorFromPoint");
                 _ = HotkeyType.PrintScreen.GetLocalizedDescription();
                 _ = ShareX.Localization.Strings.UploadTask_Prepare_Preparing;

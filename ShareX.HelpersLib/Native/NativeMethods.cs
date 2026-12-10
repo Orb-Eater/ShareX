@@ -80,6 +80,9 @@ namespace ShareX.HelpersLib
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool DestroyIcon(IntPtr hIcon);
 
+        [DllImport("user32.dll", EntryPoint = "DestroyIcon", SetLastError = false, ExactSpelling = true)]
+        internal static extern int DestroyIconRaw(IntPtr hIcon);
+
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
@@ -110,6 +113,11 @@ namespace ShareX.HelpersLib
         [DllImport("user32.dll")]
         public static extern bool DrawIconEx(IntPtr hdc, int xLeft, int yTop, IntPtr hIcon, int cxWidth, int cyHeight, int istepIfAniCur, IntPtr hbrFlickerFreeDraw, int diFlags);
 
+        [DllImport("user32.dll", EntryPoint = "DrawIconEx", SetLastError = false, ExactSpelling = true)]
+        internal static extern int DrawIconExRaw(
+            IntPtr hdc, int xLeft, int yTop, IntPtr hIcon,
+            int cxWidth, int cyHeight, int istepIfAniCur, IntPtr hbrFlickerFreeDraw, int diFlags);
+
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         public static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
 
@@ -138,6 +146,9 @@ namespace ShareX.HelpersLib
         [DllImport("user32.dll")]
         public static extern bool GetCursorInfo(out CursorInfo pci);
 
+        [DllImport("user32.dll", EntryPoint = "GetCursorInfo", SetLastError = false, ExactSpelling = true)]
+        internal static extern unsafe int GetCursorInfoRaw(CursorInfo* pci);
+
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool GetCursorPos(out POINT lpPoint);
@@ -153,6 +164,9 @@ namespace ShareX.HelpersLib
 
         [DllImport("user32.dll")]
         public static extern bool GetIconInfo(IntPtr hIcon, out IconInfo piconinfo);
+
+        [DllImport("user32.dll", EntryPoint = "GetIconInfo", SetLastError = false, ExactSpelling = true)]
+        internal static extern unsafe int GetIconInfoRaw(IntPtr hIcon, NativeIconInfo* piconinfo);
 
         [DllImport("user32.dll")]
         public static extern IntPtr CreateIconIndirect([In] ref IconInfo piconinfo);
@@ -569,14 +583,24 @@ namespace ShareX.HelpersLib
         [DllImport("gdi32.dll")]
         public static extern bool DeleteDC(IntPtr hDC);
 
+        [DllImport("gdi32.dll", EntryPoint = "DeleteDC", SetLastError = false, ExactSpelling = true)]
+        internal static extern int DeleteDCRaw(IntPtr hdc);
+
         [DllImport("gdi32.dll")]
         public static extern bool DeleteObject(IntPtr hObject);
+
+        [DllImport("gdi32.dll", EntryPoint = "DeleteObject", SetLastError = false, ExactSpelling = true)]
+        internal static extern int DeleteObjectRaw(IntPtr hObject);
 
         [DllImport("gdi32.dll")]
         public static extern IntPtr SelectObject(IntPtr hdc, IntPtr hgdiobj);
 
         [DllImport("gdi32.dll", SetLastError = true)]
         public static extern IntPtr CreateDIBSection(IntPtr hdc, [In] ref BITMAPINFOHEADER pbmi, uint pila, out IntPtr ppvBits, IntPtr hSection, uint dwOffset);
+
+        [DllImport("gdi32.dll", EntryPoint = "CreateDIBSection", SetLastError = false, ExactSpelling = true)]
+        internal static extern unsafe IntPtr CreateDIBSectionRaw(
+            IntPtr hdc, BITMAPINFOHEADER* pbmi, uint usage, IntPtr* ppvBits, IntPtr hSection, uint dwOffset);
 
         [DllImport("gdi32.dll")]
         public static extern int GetDeviceCaps(IntPtr hdc, int nIndex);

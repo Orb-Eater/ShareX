@@ -79,9 +79,10 @@ public static class RegionCaptureIntegration
     private static DpiAnchorInfo _cachedAnchorInfo;
     private static string? _cachedScreenSetup;
 
-    internal sealed class CachedDirectRingCursor(byte[] pixels, int rowBytes, int width, int height)
+    internal sealed class CachedDirectRingCursor(byte[] pixels, IntPtr pixelsPtr, int rowBytes, int width, int height)
     {
         public readonly byte[] Pixels = pixels;
+        public readonly IntPtr PixelsPtr = pixelsPtr;
         public readonly int RowBytes = rowBytes;
         public readonly int Width = width;
         public readonly int Height = height;
@@ -99,12 +100,262 @@ public static class RegionCaptureIntegration
         int rowBytes = bmp.RowBytes;
         if (src == IntPtr.Zero || w <= 0 || h <= 0 || rowBytes < w * 4) return null;
         int totalBytes = checked(rowBytes * h);
-        byte[] copy = new byte[totalBytes];
+        byte[] copy = GC.AllocateArray<byte>(totalBytes, pinned: true);
+        IntPtr pixelsPtr;
         fixed (byte* dst = copy)
         {
             Buffer.MemoryCopy((void*)src, dst, totalBytes, totalBytes);
+            pixelsPtr = (IntPtr)dst;
         }
-        return new CachedDirectRingCursor(copy, rowBytes, w, h);
+        return new CachedDirectRingCursor(copy, pixelsPtr, rowBytes, w, h);
+    }
+
+    internal sealed class DirectRingCursorPrefetch
+    {
+        public readonly IntPtr Handle;
+        public float SizeMultiplier;
+        public Point Hotspot;
+        public Size EffectiveSize;
+        public SKBitmap? Bitmap;
+        public bool IsXor;
+        public bool Failed;
+
+        private readonly object _gate = new();
+        private int _done;
+        private int _abandoned;
+
+        internal DirectRingCursorPrefetch(IntPtr handle)
+        {
+            Handle = handle;
+        }
+
+        internal void RunWorker()
+        {
+            SKBitmap? produced = null;
+            float mult = 1f;
+            Point hotspot = Point.Empty;
+            Size effSize = Size.Empty;
+            bool isXor = false;
+            bool failed = false;
+
+            try
+            {
+                if (Volatile.Read(ref _shutdown) != 0 || Volatile.Read(ref _abandoned) != 0)
+                {
+                    failed = true;
+                }
+                else
+                {
+                    mult = CursorData.GetCursorSizeMultiplier();
+                    if (!CursorData.TryReadCursorMetrics(Handle, mult, out hotspot, out _, out effSize) ||
+                        effSize.Width <= 0 || effSize.Height <= 0)
+                    {
+                        failed = true;
+                    }
+                    else if (Volatile.Read(ref _shutdown) != 0 || Volatile.Read(ref _abandoned) != 0)
+                    {
+                        failed = true;
+                    }
+                    else
+                    {
+                        bool converted = WindowsImageInterop.TryFromIconWithoutBackground(Handle, effSize, out SKBitmap? bmp);
+                        if (converted)
+                        {
+                            if (bmp != null &&
+                                bmp.ColorType == SKColorType.Bgra8888 &&
+                                bmp.AlphaType == SKAlphaType.Premul &&
+                                bmp.GetPixels() != IntPtr.Zero)
+                            {
+                                produced = bmp;
+                            }
+                            else
+                            {
+                                bmp?.Dispose();
+                                failed = true;
+                            }
+                        }
+                        else
+                        {
+                            bmp?.Dispose();
+                            isXor = true;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                produced?.Dispose();
+                produced = null;
+                failed = true;
+            }
+            finally
+            {
+                SKBitmap? discardAfterLock = null;
+                lock (_gate)
+                {
+                    SizeMultiplier = mult;
+                    Hotspot = hotspot;
+                    EffectiveSize = effSize;
+                    IsXor = isXor;
+                    Failed = failed;
+
+                    if (produced != null)
+                    {
+                        if (_abandoned == 0)
+                        {
+                            Bitmap = produced;
+                        }
+                        else
+                        {
+                            discardAfterLock = produced;
+                        }
+                    }
+
+                    Volatile.Write(ref _done, 1);
+                    Monitor.PulseAll(_gate);
+                }
+
+                discardAfterLock?.Dispose();
+            }
+        }
+
+        internal bool TryClaim(
+            IntPtr expectedHandle,
+            float expectedSizeMultiplier,
+            out SKBitmap? bitmap,
+            out Point hotspot,
+            out Size effectiveSize,
+            out bool knownXor)
+        {
+            bitmap = null;
+            hotspot = Point.Empty;
+            effectiveSize = Size.Empty;
+            knownXor = false;
+
+            if (Handle != expectedHandle)
+            {
+                Interlocked.Increment(ref _cursorPrefetchHandleChanged);
+                return false;
+            }
+
+            if (Volatile.Read(ref _done) == 0)
+            {
+                Interlocked.Increment(ref _cursorPrefetchJoinWaits);
+                lock (_gate)
+                {
+                    while (Volatile.Read(ref _done) == 0)
+                    {
+                        Monitor.Wait(_gate);
+                    }
+                }
+            }
+
+            if (SizeMultiplier != expectedSizeMultiplier)
+            {
+                Interlocked.Increment(ref _cursorPrefetchSizeMultChanged);
+                return false;
+            }
+
+            if (Failed)
+            {
+                Interlocked.Increment(ref _cursorPrefetchFailed);
+                return false;
+            }
+
+            if (IsXor)
+            {
+                Interlocked.Increment(ref _cursorPrefetchXor);
+                hotspot = Hotspot;
+                effectiveSize = EffectiveSize;
+                knownXor = true;
+                return false;
+            }
+
+            lock (_gate)
+            {
+                if (Bitmap == null)
+                {
+                    return false;
+                }
+
+                bitmap = Bitmap;
+                Bitmap = null;
+                hotspot = Hotspot;
+                effectiveSize = EffectiveSize;
+            }
+
+            Interlocked.Increment(ref _cursorPrefetchHits);
+            return true;
+        }
+
+        internal void Abandon()
+        {
+            SKBitmap? toDispose;
+            lock (_gate)
+            {
+                Volatile.Write(ref _abandoned, 1);
+                toDispose = Bitmap;
+                Bitmap = null;
+            }
+
+            toDispose?.Dispose();
+        }
+    }
+
+    private static int _cursorPrefetchStarted;
+    private static int _cursorPrefetchHits;
+    private static int _cursorPrefetchHandleChanged;
+    private static int _cursorPrefetchSizeMultChanged;
+    private static int _cursorPrefetchXor;
+    private static int _cursorPrefetchJoinWaits;
+    private static int _cursorPrefetchFailed;
+    private static int _cursorPrefetchCacheWarmSkips;
+
+    private static long _directRingCaptureSeq;
+    private static long _pendingStockCursorWarmupCaptureId;
+
+    internal static long NextDirectRingCaptureId() => Interlocked.Increment(ref _directRingCaptureSeq);
+
+    internal static unsafe DirectRingCursorPrefetch? BeginDirectRingCursorPrefetch()
+    {
+        if (!OperatingSystem.IsWindows() || Volatile.Read(ref _shutdown) != 0)
+        {
+            return null;
+        }
+
+        if (Volatile.Read(ref _stockCursorCacheReady) != 0)
+        {
+            Interlocked.Increment(ref _cursorPrefetchCacheWarmSkips);
+            return null;
+        }
+
+        CursorInfo ci = default;
+        ci.cbSize = sizeof(CursorInfo);
+        if (NativeMethods.GetCursorInfoRaw(&ci) == 0 ||
+            ci.flags != NativeConstants.CURSOR_SHOWING ||
+            ci.hCursor == IntPtr.Zero)
+        {
+            return null;
+        }
+
+        DirectRingCursorPrefetch prefetch = new(ci.hCursor);
+        bool queued = false;
+        try
+        {
+            queued = ThreadPool.UnsafeQueueUserWorkItem(static s => s.RunWorker(), prefetch, preferLocal: false);
+        }
+        catch
+        {
+            queued = false;
+        }
+
+        if (!queued)
+        {
+            return null;
+        }
+
+        Interlocked.Increment(ref _cursorPrefetchStarted);
+        return prefetch;
     }
 
     // 1-slot cached non-XOR cursor template for static Windows stock system cursors (invalidated on UserPreferenceChanged,
@@ -146,6 +397,14 @@ public static class RegionCaptureIntegration
     public static void NoteHotkey(bool wantMark) => RegionCaptureDiagnostics.NoteHotkey(wantMark);
     internal static int GeometryRetryCount => Volatile.Read(ref _geometryRetryCount);
     internal static int ReusedWindowCount => Volatile.Read(ref _reusedWindowCount);
+    internal static int CursorPrefetchStarted => Volatile.Read(ref _cursorPrefetchStarted);
+    internal static int CursorPrefetchHits => Volatile.Read(ref _cursorPrefetchHits);
+    internal static int CursorPrefetchHandleChanged => Volatile.Read(ref _cursorPrefetchHandleChanged);
+    internal static int CursorPrefetchSizeMultChanged => Volatile.Read(ref _cursorPrefetchSizeMultChanged);
+    internal static int CursorPrefetchXor => Volatile.Read(ref _cursorPrefetchXor);
+    internal static int CursorPrefetchJoinWaits => Volatile.Read(ref _cursorPrefetchJoinWaits);
+    internal static int CursorPrefetchFailed => Volatile.Read(ref _cursorPrefetchFailed);
+    internal static int CursorPrefetchCacheWarmSkips => Volatile.Read(ref _cursorPrefetchCacheWarmSkips);
 
     public static bool IsParkedOrMaintenanceWindow(Avalonia.Controls.Window window) =>
         window is RegionCaptureWindow rcw && (rcw.IsParkedForReuse || rcw.IsInternalMaintenanceShow);
@@ -172,7 +431,21 @@ public static class RegionCaptureIntegration
         if (OperatingSystem.IsWindows())
         {
             DxgiDesktopCapturer.EnsureSystemEventsHookedAsync();
-            CursorData.FlushDeferredUserPreferenceHook();
+        }
+        CursorData.FlushDeferredUserPreferenceHook();
+        if (Interlocked.Exchange(ref _pendingStockCursorWarmupCaptureId, 0) != 0)
+        {
+            QueueWarmUpStockCursorCache();
+        }
+    }
+
+    internal static void FlushDeferredCursorWarmupOnCancel()
+    {
+        if (Volatile.Read(ref _shutdown) != 0) return;
+        CursorData.FlushDeferredUserPreferenceHook();
+        if (Interlocked.Exchange(ref _pendingStockCursorWarmupCaptureId, 0) != 0)
+        {
+            QueueWarmUpStockCursorCache();
         }
     }
 
@@ -213,6 +486,14 @@ public static class RegionCaptureIntegration
         Volatile.Write(ref _userCaptureActivityCount, 0);
         Volatile.Write(ref _geometryRetryCount, 0);
         Volatile.Write(ref _reusedWindowCount, 0);
+        Volatile.Write(ref _cursorPrefetchStarted, 0);
+        Volatile.Write(ref _cursorPrefetchHits, 0);
+        Volatile.Write(ref _cursorPrefetchHandleChanged, 0);
+        Volatile.Write(ref _cursorPrefetchSizeMultChanged, 0);
+        Volatile.Write(ref _cursorPrefetchXor, 0);
+        Volatile.Write(ref _cursorPrefetchJoinWaits, 0);
+        Volatile.Write(ref _cursorPrefetchFailed, 0);
+        Volatile.Write(ref _cursorPrefetchCacheWarmSkips, 0);
     }
 
     /// <summary>Bounds of the last captured region, or of all regions when several were captured.</summary>
@@ -510,6 +791,7 @@ public static class RegionCaptureIntegration
 
         UnhookDisplayAndCursorEvents();
         ClearCachedCursorTemplate();
+        Volatile.Write(ref _pendingStockCursorWarmupCaptureId, 0);
 
         if (windows.Length == 0 && _parkedWindow == null && _inFlightMaintenanceWindow == null)
         {
@@ -847,7 +1129,8 @@ public static class RegionCaptureIntegration
             return [];
         }
 
-        List<IntPtr> handles = new(CandidateStaticStockCursorDefs.Length);
+        IntPtr[] buffer = new IntPtr[CandidateStaticStockCursorDefs.Length];
+        int count = 0;
         Microsoft.Win32.RegistryKey? cursorsKey = null;
         try
         {
@@ -857,22 +1140,39 @@ public static class RegionCaptureIntegration
                 string? configuredPath = cursorsKey?.GetValue(regName) as string;
                 if (IsAnimatedCursorPath(configuredPath)) continue;
                 IntPtr stockHandle = NativeMethods.LoadCursor(IntPtr.Zero, id);
-                if (stockHandle != IntPtr.Zero && !handles.Contains(stockHandle))
+                if (stockHandle == IntPtr.Zero) continue;
+
+                bool duplicate = false;
+                for (int i = 0; i < count; i++)
                 {
-                    handles.Add(stockHandle);
+                    if (buffer[i] == stockHandle)
+                    {
+                        duplicate = true;
+                        break;
+                    }
+                }
+
+                if (!duplicate)
+                {
+                    buffer[count++] = stockHandle;
                 }
             }
         }
         catch
         {
-            handles.Clear();
+            return [];
         }
         finally
         {
             cursorsKey?.Dispose();
         }
 
-        return handles.ToArray();
+        if (count != buffer.Length)
+        {
+            Array.Resize(ref buffer, count);
+        }
+
+        return buffer;
     }
 
     private static void EnsureStockCursorListBuilt()
@@ -911,6 +1211,7 @@ public static class RegionCaptureIntegration
         try
         {
             if (!EnsureDisplayAndCursorEventsHooked()) return;
+            Volatile.Write(ref _pendingStockCursorWarmupCaptureId, 0);
             EnsureStockCursorListBuilt();
             long epoch;
             // Populate the 1-slot template for the current static stock cursor off the capture critical path.
@@ -1273,14 +1574,17 @@ public static class RegionCaptureIntegration
         Func<Rectangle, uint[], bool> readPatch,
         out SKBitmap? cursor,
         out CachedDirectRingCursor? cachedCursor,
-        out Point position)
+        out Point position,
+        DirectRingCursorPrefetch? prefetch = null,
+        long captureId = 0)
     {
         cursor = null;
         cachedCursor = null;
         position = Point.Empty;
 
-        CursorInfo ci = new() { cbSize = System.Runtime.CompilerServices.Unsafe.SizeOf<CursorInfo>() };
-        if (!NativeMethods.GetCursorInfo(out ci) ||
+        CursorInfo ci = default;
+        ci.cbSize = sizeof(CursorInfo);
+        if (NativeMethods.GetCursorInfoRaw(&ci) == 0 ||
             ci.flags != NativeConstants.CURSOR_SHOWING ||
             ci.hCursor == IntPtr.Zero)
         {
@@ -1289,7 +1593,7 @@ public static class RegionCaptureIntegration
 
         // Fast hit against the existing 1-slot static Windows stock cursor cache (zero GetIconInfo/DrawIconEx/GDI/Skia).
         // Never run Registry / 14x File.Exists / SystemEvents hook synchronously on a cold capture critical path;
-        // if not initialized yet, warm it in the background and take the direct CursorData path for this capture.
+        // defer stock warmup past FileSavedCallback (with capture-ID safety net) and use overlapped prefetch when cold.
         float mult = CursorData.GetCursorSizeMultiplier();
         bool knownXor = false;
         bool cacheReady = Volatile.Read(ref _stockCursorCacheReady) != 0;
@@ -1342,15 +1646,63 @@ public static class RegionCaptureIntegration
         }
         else
         {
-            QueueWarmUpStockCursorCache();
+            long effectiveCaptureId = captureId != 0 ? captureId : NextDirectRingCaptureId();
+            long prev = Interlocked.CompareExchange(ref _pendingStockCursorWarmupCaptureId, effectiveCaptureId, 0);
+            if (prev != 0 && prev != effectiveCaptureId)
+            {
+                Volatile.Write(ref _pendingStockCursorWarmupCaptureId, 0);
+                QueueWarmUpStockCursorCache();
+            }
         }
 
-        CursorData cd = new();
-        if (!cd.IsVisible || cd.Handle == IntPtr.Zero) return true;
-
-        position = new Point(cd.DrawPosition.X - captureBounds.X, cd.DrawPosition.Y - captureBounds.Y);
-        Size effSize = cd.EffectiveSize;
         const int maxCursorExtent = 512;
+        Point hotspot = Point.Empty;
+        Size effSize = Size.Empty;
+        bool hasMetricsFromPrefetch = false;
+
+        if (!cacheReady && prefetch != null)
+        {
+            if (prefetch.TryClaim(ci.hCursor, mult, out SKBitmap? prefBmp, out Point prefHotspot, out Size prefEffSize, out bool prefKnownXor))
+            {
+                if (prefBmp != null)
+                {
+                    position = new Point(
+                        ci.ptScreenPos.X - prefHotspot.X - captureBounds.X,
+                        ci.ptScreenPos.Y - prefHotspot.Y - captureBounds.Y);
+                    int pwCheck = prefBmp.Width > 0 ? prefBmp.Width : maxCursorExtent;
+                    int phCheck = prefBmp.Height > 0 ? prefBmp.Height : maxCursorExtent;
+                    if (position.X + pwCheck <= 0 || position.Y + phCheck <= 0 ||
+                        position.X >= captureBounds.Width || position.Y >= captureBounds.Height)
+                    {
+                        prefBmp.Dispose();
+                        return true;
+                    }
+
+                    cursor = prefBmp;
+                    return true;
+                }
+            }
+            else if (prefKnownXor)
+            {
+                hotspot = prefHotspot;
+                effSize = prefEffSize;
+                knownXor = true;
+                hasMetricsFromPrefetch = true;
+            }
+        }
+
+        if (!hasMetricsFromPrefetch)
+        {
+            if (!CursorData.TryReadCursorMetrics(ci.hCursor, mult, out hotspot, out _, out effSize))
+            {
+                hotspot = Point.Empty;
+                effSize = Size.Empty;
+            }
+        }
+
+        position = new Point(
+            ci.ptScreenPos.X - hotspot.X - captureBounds.X,
+            ci.ptScreenPos.Y - hotspot.Y - captureBounds.Y);
         int estW = effSize.Width > 0 ? effSize.Width : maxCursorExtent;
         int estH = effSize.Height > 0 ? effSize.Height : maxCursorExtent;
         if (position.X + estW <= 0 || position.Y + estH <= 0 ||
@@ -1359,20 +1711,10 @@ public static class RegionCaptureIntegration
             return true;
         }
 
-        bool canCacheResolved = canCacheCursor && cd.Handle == ci.hCursor;
-        if (!canCacheResolved && cacheReady && cd.Handle != IntPtr.Zero)
-        {
-            lock (CursorCacheLock)
-            {
-                capturedEpoch = _cursorCacheEpoch;
-                canCacheResolved = Volatile.Read(ref _shutdown) == 0 && _cursorPreferenceHooked &&
-                    _cacheableStaticStockCursors != null &&
-                    IsCacheableStaticStockCursorLocked(cd.Handle);
-            }
-        }
+        bool canCacheResolved = canCacheCursor;
 
         SKBitmap? bmp = null;
-        if (!(knownXor && cd.Handle == ci.hCursor) && WindowsImageInterop.TryFromIconWithoutBackground(cd.Handle, effSize, out bmp) && bmp != null)
+        if (!knownXor && WindowsImageInterop.TryFromIconWithoutBackground(ci.hCursor, effSize, out bmp) && bmp != null)
         {
             if (canCacheResolved && !effSize.IsEmpty)
             {
@@ -1387,10 +1729,10 @@ public static class RegionCaptureIntegration
                         toDispose = _cachedNonXorCursorTemplate;
                         _cachedNonXorCursorTemplate = templateCopy;
                         _cachedDirectRingCursor = rawBytes;
-                        _cachedCursorHandle = cd.Handle;
+                        _cachedCursorHandle = ci.hCursor;
                         _cachedCursorSize = effSize;
-                        _cachedCursorHotspot = cd.Hotspot;
-                        _cachedCursorSizeMultiplier = cd.SizeMultiplier;
+                        _cachedCursorHotspot = hotspot;
+                        _cachedCursorSizeMultiplier = mult;
                         _cachedCursorHasHotspot = true;
                         _cachedCursorIsXor = false;
                     }
@@ -1416,10 +1758,10 @@ public static class RegionCaptureIntegration
                         displaced = _cachedNonXorCursorTemplate;
                         _cachedNonXorCursorTemplate = null;
                         _cachedDirectRingCursor = null;
-                        _cachedCursorHandle = cd.Handle;
+                        _cachedCursorHandle = ci.hCursor;
                         _cachedCursorSize = effSize;
-                        _cachedCursorHotspot = cd.Hotspot;
-                        _cachedCursorSizeMultiplier = cd.SizeMultiplier;
+                        _cachedCursorHotspot = hotspot;
+                        _cachedCursorSizeMultiplier = mult;
                         _cachedCursorHasHotspot = true;
                         _cachedCursorIsXor = true;
                     }
@@ -1427,22 +1769,25 @@ public static class RegionCaptureIntegration
                 displaced?.Dispose();
             }
 
-            if (effSize.IsEmpty && WindowsImageInterop.TryGetIconInfoBlittable(cd.Handle, out WindowsImageInterop.Win32IconInfo info))
+            if (effSize.IsEmpty)
             {
-                try
+                NativeIconInfo info = default;
+                if (NativeMethods.GetIconInfoRaw(ci.hCursor, &info) != 0)
                 {
-                    IntPtr hbm = info.hbmColor != IntPtr.Zero ? info.hbmColor : info.hbmMask;
-                    if (hbm != IntPtr.Zero)
+                    try
                     {
-                        Size maskSize = WindowsImageInterop.GetBitmapSize(hbm);
-                        effSize = new Size(maskSize.Width,
-                            info.hbmColor != IntPtr.Zero ? maskSize.Height : maskSize.Height / 2);
+                        IntPtr hbm = info.hbmColor != IntPtr.Zero ? info.hbmColor : info.hbmMask;
+                        if (hbm != IntPtr.Zero && WindowsImageInterop.TryGetBitmapSize(hbm, out Size maskSize))
+                        {
+                            effSize = new Size(maskSize.Width,
+                                info.hbmColor != IntPtr.Zero ? maskSize.Height : maskSize.Height / 2);
+                        }
                     }
-                }
-                finally
-                {
-                    if (info.hbmColor != IntPtr.Zero) NativeMethods.DeleteObject(info.hbmColor);
-                    if (info.hbmMask != IntPtr.Zero) NativeMethods.DeleteObject(info.hbmMask);
+                    finally
+                    {
+                        if (info.hbmColor != IntPtr.Zero) NativeMethods.DeleteObjectRaw(info.hbmColor);
+                        if (info.hbmMask != IntPtr.Zero) NativeMethods.DeleteObjectRaw(info.hbmMask);
+                    }
                 }
             }
 
@@ -1476,7 +1821,7 @@ public static class RegionCaptureIntegration
                     }
                 }
                 patchBmp.NotifyPixelsChanged();
-                bmp = WindowsImageInterop.FromIcon(cd.Handle, effSize, patchBmp, new Point(position.X - cx0, position.Y - cy0));
+                bmp = WindowsImageInterop.FromIcon(ci.hCursor, effSize, patchBmp, new Point(position.X - cx0, position.Y - cy0));
             }
             finally
             {
@@ -1497,7 +1842,7 @@ public static class RegionCaptureIntegration
         return true;
     }
 
-    private static Size ResolveCursorSize(CursorData data)
+    private static unsafe Size ResolveCursorSize(CursorData data)
     {
         if (!data.EffectiveSize.IsEmpty) return data.EffectiveSize;
         if (data.Handle == IntPtr.Zero) return Size.Empty;
@@ -1512,19 +1857,19 @@ public static class RegionCaptureIntegration
             }
         }
 
-        if (WindowsImageInterop.TryGetIconInfoBlittable(data.Handle, out WindowsImageInterop.Win32IconInfo info))
+        NativeIconInfo info = default;
+        if (NativeMethods.GetIconInfoRaw(data.Handle, &info) != 0)
         {
             try
             {
                 IntPtr bmp = info.hbmColor != IntPtr.Zero ? info.hbmColor : info.hbmMask;
-                if (bmp == IntPtr.Zero) return Size.Empty;
-                Size maskSize = WindowsImageInterop.GetBitmapSize(bmp);
+                if (bmp == IntPtr.Zero || !WindowsImageInterop.TryGetBitmapSize(bmp, out Size maskSize)) return Size.Empty;
                 return new Size(maskSize.Width, info.hbmColor != IntPtr.Zero ? maskSize.Height : maskSize.Height / 2);
             }
             finally
             {
-                if (info.hbmColor != IntPtr.Zero) NativeMethods.DeleteObject(info.hbmColor);
-                if (info.hbmMask != IntPtr.Zero) NativeMethods.DeleteObject(info.hbmMask);
+                if (info.hbmColor != IntPtr.Zero) NativeMethods.DeleteObjectRaw(info.hbmColor);
+                if (info.hbmMask != IntPtr.Zero) NativeMethods.DeleteObjectRaw(info.hbmMask);
             }
         }
 
@@ -2154,7 +2499,8 @@ public static class RegionCaptureIntegration
         InteropWarmup.Prelink(typeof(NativeMethods),
             "BringWindowToTopNative", "SetForegroundWindowNative", "GetForegroundWindow", "GetCursorPos",
             "ClipCursorRectNative", "ClipCursorPtrNative",
-            "GetCursorInfo", "CopyIcon", "GetIconInfo", "DeleteObject", "DestroyIcon", "DrawIconEx",
+            "GetCursorInfo", "GetCursorInfoRaw", "CopyIcon", "GetIconInfo", "GetIconInfoRaw",
+            "DeleteObject", "DeleteObjectRaw", "DestroyIcon", "DestroyIconRaw", "DrawIconEx", "DrawIconExRaw",
             "EnumWindows", "EnumChildWindows", "IsWindowVisible", "IsIconic", "IsZoomed",
             "DwmIsCompositionEnabled", "DwmGetWindowAttribute", "GetClassName", "GetClientRect", "ClientToScreen",
             "GetWindowRect", "GetWindowLongPtr64", "GetWindowLong32", "GetWindowText", "GetWindowTextLength");
