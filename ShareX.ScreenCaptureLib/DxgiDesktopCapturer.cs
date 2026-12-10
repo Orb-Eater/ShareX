@@ -861,7 +861,7 @@ public static unsafe partial class DxgiDesktopCapturer
         bool anyTileCopied = false;
         try
         {
-            bool topoOk = EnsureTopologyLocked(out bool freshlyEnumerated, deferSystemEvents: true, out long s06Ticks, out long s07Ticks);
+            bool topoOk = EnsureTopologyCoreLocked(out bool freshlyEnumerated, deferSystemEvents: true, out long s06Ticks, out long s07Ticks);
             _rtS06 = s06Ticks;
             _rtS07 = s07Ticks;
             if (!topoOk || _outputs.Count == 0)
@@ -2770,9 +2770,9 @@ public static unsafe partial class DxgiDesktopCapturer
     }
 
     private static bool EnsureTopologyLocked(out bool freshlyEnumerated) =>
-        EnsureTopologyLocked(out freshlyEnumerated, deferSystemEvents: false, out _, out _);
+        EnsureTopologyCoreLocked(out freshlyEnumerated, deferSystemEvents: false, out _, out _);
 
-    private static bool EnsureTopologyLocked(out bool freshlyEnumerated, bool deferSystemEvents, out long s06Ticks, out long s07Ticks)
+    private static bool EnsureTopologyCoreLocked(out bool freshlyEnumerated, bool deferSystemEvents, out long s06Ticks, out long s07Ticks)
     {
         freshlyEnumerated = false;
         s06Ticks = 0;
