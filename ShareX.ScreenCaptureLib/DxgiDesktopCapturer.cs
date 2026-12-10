@@ -817,6 +817,7 @@ public static unsafe partial class DxgiDesktopCapturer
 
     private static long _rtTopo, _rtAcq, _rtBegin, _rtSlot0, _rtSlot12, _rtCursor, _rtMap0, _rtMapTotal, _rtReclaim, _rtUnmapCopy, _rtDrain, _rtFrozen, _rtEarlyUnmap, _rtFinalUnmap, _rtMarkDone;
     private static long _rtS05, _rtS06, _rtS07, _rtS08;
+    private static long _rtQueueHelpers, _rtDibWaitG0, _rtDibWaitG1, _rtSlot2, _rtMapAhead;
     private static int _rtGroups, _rtBands, _rtSlotH, _rtSlot0Created;
     internal static long LastMarkCompletedEndTimestamp { get; private set; }
 
@@ -828,7 +829,8 @@ public static unsafe partial class DxgiDesktopCapturer
                $"s12={_rtSlot12 * f:F2} cur={_rtCursor * f:F2} map0={_rtMap0 * f:F2} mapAll={_rtMapTotal * f:F2} " +
                $"recl={_rtReclaim * f:F2} ucopy={_rtUnmapCopy * f:F2} drain={_rtDrain * f:F2} frz={_rtFrozen * f:F2} | " +
                $"eunm={_rtEarlyUnmap * f:F2} funm={_rtFinalUnmap * f:F2} mk={_rtMarkDone * f:F2} | " +
-               $"s05={_rtS05 * f:F2} s06={_rtS06 * f:F2} s07={_rtS07 * f:F2} s08={_rtS08 * f:F2}";
+               $"s05={_rtS05 * f:F2} s06={_rtS06 * f:F2} s07={_rtS07 * f:F2} s08={_rtS08 * f:F2} | " +
+               $"qh={_rtQueueHelpers * f:F2} dw0={_rtDibWaitG0 * f:F2} dw1={_rtDibWaitG1 * f:F2} s2={_rtSlot2 * f:F2} ma={_rtMapAhead * f:F2}";
     }
 
     private static bool TryCaptureToDirectRingPngCore(Rectangle rect, out bool cancelRequest, out bool dxgiAcquireFailed,
@@ -840,6 +842,7 @@ public static unsafe partial class DxgiDesktopCapturer
         hookSystemEventsAfterLock = false;
         _rtTopo = _rtAcq = _rtBegin = _rtSlot0 = _rtSlot12 = _rtCursor = _rtMap0 = _rtMapTotal = _rtReclaim = _rtUnmapCopy = _rtDrain = _rtFrozen = _rtEarlyUnmap = _rtFinalUnmap = _rtMarkDone = 0;
         _rtS05 = _rtS06 = _rtS07 = _rtS08 = 0;
+        _rtQueueHelpers = _rtDibWaitG0 = _rtDibWaitG1 = _rtSlot2 = _rtMapAhead = 0;
         _rtGroups = _rtBands = _rtSlotH = _rtSlot0Created = 0;
         if (!OperatingSystem.IsWindows() || sink == null ||
             rect.Width <= 0 || rect.Height <= 0 || rect.Width > 16384 ||
@@ -3714,8 +3717,24 @@ public static unsafe partial class DxgiDesktopCapturer
             ctx.Flush();
         }
 
-        int effProcs = GetEffectiveProcessorCount();
+        int sinkProcs = sink.EffectiveProcessorCount;
+        int effProcs = sinkProcs > 0 ? sinkProcs : GetEffectiveProcessorCount();
         int helperCount = Math.Max(1, Math.Min(bandCount, effProcs) - 1);
+        if (sink.ColdPrimed)
+        {
+            int cap = sink.ColdHelperCap;
+            if (cap <= 0)
+            {
+                int maxGroupBands = 1;
+                for (int g = 0; g < numGroups; g++)
+                {
+                    int sz = groupB1[g] - groupB0[g];
+                    if (sz > maxGroupBands) maxGroupBands = sz;
+                }
+                cap = maxGroupBands;
+            }
+            if (helperCount > cap) helperCount = cap;
+        }
         IntPtr[] slotPtr = new IntPtr[3];
         int[] slotPitch = new int[3];
         int[] slotCopyFirst = new int[3];
@@ -3730,10 +3749,10 @@ public static unsafe partial class DxgiDesktopCapturer
         int activeWorkers = 0;
         int waitingWorkers = 0;
         int callerWaitingSlot = -1;
-        int nextHelperId = -1;
         bool abortedBeforeMap = false;
         Exception? failure = null;
-        object gate = new();
+        object workerGate = new();
+        object callerGate = new();
         object? callerWorkerState = null;
 
         void RunBand(int g, int s, int bandIndex, ref object? workerState)
@@ -3749,7 +3768,8 @@ public static unsafe partial class DxgiDesktopCapturer
             catch (Exception ex)
             {
                 Interlocked.CompareExchange(ref failure, ex, null);
-                lock (gate) Monitor.PulseAll(gate);
+                lock (workerGate) Monitor.PulseAll(workerGate);
+                lock (callerGate) Monitor.Pulse(callerGate);
                 try { sink.RecordFailure(ex); } catch { }
             }
             finally
@@ -3763,7 +3783,7 @@ public static unsafe partial class DxgiDesktopCapturer
                     Interlocked.MemoryBarrier();
                     if (Volatile.Read(ref callerWaitingSlot) == s)
                     {
-                        lock (gate) Monitor.PulseAll(gate);
+                        lock (callerGate) Monitor.Pulse(callerGate);
                     }
                 }
             }
@@ -3789,7 +3809,6 @@ public static unsafe partial class DxgiDesktopCapturer
 
         void HelperLoop()
         {
-            int myId = Interlocked.Increment(ref nextHelperId);
             object? workerState = null;
             try
             {
@@ -3801,12 +3820,13 @@ public static unsafe partial class DxgiDesktopCapturer
                 {
                     try
                     {
-                        sink.PrewarmWorkerState(ref workerState, myId, Math.Max(1, helperCount), sortedLocalMonitors, ref mappedGroupCount);
+                        sink.PrewarmWorkerState(ref workerState, 0, Math.Max(1, helperCount), sortedLocalMonitors, ref mappedGroupCount);
                     }
                     catch (Exception ex)
                     {
                         Interlocked.CompareExchange(ref failure, ex, null);
-                        lock (gate) Monitor.PulseAll(gate);
+                        lock (workerGate) Monitor.PulseAll(workerGate);
+                        lock (callerGate) Monitor.Pulse(callerGate);
                         try { sink.RecordFailure(ex); } catch { }
                     }
                 }
@@ -3823,7 +3843,7 @@ public static unsafe partial class DxgiDesktopCapturer
                         continue;
                     }
 
-                    lock (gate)
+                    lock (workerGate)
                     {
                         Interlocked.Increment(ref waitingWorkers);
                         try
@@ -3842,7 +3862,7 @@ public static unsafe partial class DxgiDesktopCapturer
                                 }
                                 if (!hasUnclaimed)
                                 {
-                                    Monitor.Wait(gate);
+                                    Monitor.Wait(workerGate);
                                 }
                             }
                         }
@@ -3857,7 +3877,7 @@ public static unsafe partial class DxgiDesktopCapturer
             {
                 if (Interlocked.Decrement(ref activeWorkers) == 0)
                 {
-                    lock (gate) Monitor.PulseAll(gate);
+                    lock (callerGate) Monitor.Pulse(callerGate);
                 }
                 if (workerState != null)
                 {
@@ -3867,6 +3887,7 @@ public static unsafe partial class DxgiDesktopCapturer
         }
 
         long map0Ticks = 0, mapTotalTicks = 0, reclaimTicks = 0, unmapCopyTicks = 0, slot0Ticks = 0, slot12Ticks = 0, curTicks = 0, drainTicks = 0, earlyUnmapTicks = 0, finalUnmapTicks = 0;
+        long queueHelpersTicks = 0, dibWaitG0Ticks = 0, dibWaitG1Ticks = 0, slot2Ticks = 0, mapAheadTicks = 0;
         _rtGroups = numGroups;
         _rtBands = bandCount;
         _rtSlotH = slotHeight;
@@ -3883,6 +3904,7 @@ public static unsafe partial class DxgiDesktopCapturer
             QueueCopyGroup(0, ring[0]!);
             slot0Ticks = Stopwatch.GetTimestamp() - tS0;
 
+            long tQ0 = Stopwatch.GetTimestamp();
             Action helperAction = HelperLoop;
             for (int w = 0; w < helperCount; w++)
             {
@@ -3896,7 +3918,7 @@ public static unsafe partial class DxgiDesktopCapturer
                 {
                     if (Interlocked.Decrement(ref activeWorkers) == 0)
                     {
-                        lock (gate) Monitor.PulseAll(gate);
+                        lock (callerGate) Monitor.Pulse(callerGate);
                     }
                     throw;
                 }
@@ -3904,11 +3926,12 @@ public static unsafe partial class DxgiDesktopCapturer
                 {
                     if (Interlocked.Decrement(ref activeWorkers) == 0)
                     {
-                        lock (gate) Monitor.PulseAll(gate);
+                        lock (callerGate) Monitor.Pulse(callerGate);
                     }
                     break;
                 }
             }
+            queueHelpersTicks = Stopwatch.GetTimestamp() - tQ0;
 
             // Create ring[1] uncontended + kick off Group 1 DMA before Map(0) so CreateTexture2D(ring[1]) runs
             // in the shadow of cold DMA #0 (~0.5-0.8 ms) and keeps the GPU 2-deep; defer cold ring[2] creation
@@ -3925,10 +3948,10 @@ public static unsafe partial class DxgiDesktopCapturer
             if (prepareCursorAfterPrime != null && !prepareCursorAfterPrime())
             {
                 abortedBeforeMap = true;
-                lock (gate)
+                lock (workerGate)
                 {
                     Volatile.Write(ref mappingFinished, 1);
-                    Monitor.PulseAll(gate);
+                    Monitor.PulseAll(workerGate);
                 }
                 return false;
             }
@@ -3974,18 +3997,22 @@ public static unsafe partial class DxgiDesktopCapturer
                     {
                         // Join only Stage A (Group 0's bottom-up pages, ~0.06 ms) so encoders start immediately;
                         // Stage B (remaining pages) finishes linearly overlapped with Group 0's 15-core encode.
+                        long tDw0 = Stopwatch.GetTimestamp();
                         sink.WaitForColdDibGroup0PreFault();
+                        dibWaitG0Ticks = Stopwatch.GetTimestamp() - tDw0;
                     }
                     else if (g == 1)
                     {
+                        long tDw1 = Stopwatch.GetTimestamp();
                         sink.WaitForColdDibPreFault();
+                        dibWaitG1Ticks = Stopwatch.GetTimestamp() - tDw1;
                     }
                     Volatile.Write(ref mappedGroupCount, g + 1);
 
                     Interlocked.MemoryBarrier();
                     if (Volatile.Read(ref waitingWorkers) > 0)
                     {
-                        lock (gate) Monitor.PulseAll(gate);
+                        lock (workerGate) Monitor.PulseAll(workerGate);
                     }
                 }
 
@@ -3994,7 +4021,9 @@ public static unsafe partial class DxgiDesktopCapturer
                 {
                     long tS2 = Stopwatch.GetTimestamp();
                     ring[2] = adapter.EnsureDirectRingSlot(2, width, slotHeight);
-                    slot12Ticks += Stopwatch.GetTimestamp() - tS2;
+                    long dtS2 = Stopwatch.GetTimestamp() - tS2;
+                    slot2Ticks = dtS2;
+                    slot12Ticks += dtS2;
                 }
 
                 if (g + 2 < numGroups)
@@ -4003,6 +4032,7 @@ public static unsafe partial class DxgiDesktopCapturer
                     if (isMapped[rs])
                     {
                         long tR0 = Stopwatch.GetTimestamp();
+                        long mapAheadInRecl = 0;
                         int oldG = g - 1;
                         int oldB1 = groupB1[oldG];
                         // Caller steals any unclaimed bands of the oldest mapped slot first so progress holds even with 0 helpers.
@@ -4032,9 +4062,12 @@ public static unsafe partial class DxgiDesktopCapturer
                             ID3D11Texture2D nextTex = ring[nextS]!;
                             long tMNext0 = Stopwatch.GetTimestamp();
                             // D3D11_MAP_FLAG_DO_NOT_WAIT = 0x00100000 (numeric cast keeps standalone MockDxgi.cs compiling).
-                            if (ctx.Map(nextTex, 0, MapMode.Read, (Vortice.Direct3D11.MapFlags)0x00100000, out MappedSubresource mNext).Success)
+                            bool nextMapped = ctx.Map(nextTex, 0, MapMode.Read, (Vortice.Direct3D11.MapFlags)0x00100000, out MappedSubresource mNext).Success;
+                            long dtMNext = Stopwatch.GetTimestamp() - tMNext0;
+                            mapAheadTicks += dtMNext;
+                            mapAheadInRecl = dtMNext;
+                            if (nextMapped)
                             {
-                                mapTotalTicks += Stopwatch.GetTimestamp() - tMNext0;
                                 isMapped[nextS] = true;
                                 int nextPitch = checked((int)mNext.RowPitch);
                                 int nextCopyRows = groupCopyCount[nextG];
@@ -4054,14 +4087,14 @@ public static unsafe partial class DxgiDesktopCapturer
                                 Interlocked.MemoryBarrier();
                                 if (Volatile.Read(ref waitingWorkers) > 0)
                                 {
-                                    lock (gate) Monitor.PulseAll(gate);
+                                    lock (workerGate) Monitor.PulseAll(workerGate);
                                 }
                             }
                         }
 
                         if (Volatile.Read(ref slotRemaining[rs]) > 0 && Volatile.Read(ref failure) == null)
                         {
-                            lock (gate)
+                            lock (callerGate)
                             {
                                 // Full fence (LOCK XCHG) before reading slotRemaining[rs] to close x86-64 TSO Dekker reordering.
                                 Interlocked.Exchange(ref callerWaitingSlot, rs);
@@ -4069,7 +4102,7 @@ public static unsafe partial class DxgiDesktopCapturer
                                 {
                                     while (Volatile.Read(ref slotRemaining[rs]) > 0 && Volatile.Read(ref failure) == null)
                                     {
-                                        Monitor.Wait(gate);
+                                        Monitor.Wait(callerGate);
                                     }
                                 }
                                 finally
@@ -4078,7 +4111,8 @@ public static unsafe partial class DxgiDesktopCapturer
                                 }
                             }
                         }
-                        reclaimTicks += Stopwatch.GetTimestamp() - tR0;
+                        long reclDelta = (Stopwatch.GetTimestamp() - tR0) - mapAheadInRecl;
+                        if (reclDelta > 0) reclaimTicks += reclDelta;
 
                         if (Volatile.Read(ref failure) != null) break;
 
@@ -4099,10 +4133,10 @@ public static unsafe partial class DxgiDesktopCapturer
             }
 
             long tD0 = Stopwatch.GetTimestamp();
-            lock (gate)
+            lock (workerGate)
             {
                 Volatile.Write(ref mappingFinished, 1);
-                Monitor.PulseAll(gate);
+                Monitor.PulseAll(workerGate);
             }
 
             while (Volatile.Read(ref failure) == null && TryClaimAndRunAnyMapped(ref callerWorkerState))
@@ -4113,21 +4147,21 @@ public static unsafe partial class DxgiDesktopCapturer
         catch (Exception ex)
         {
             Interlocked.CompareExchange(ref failure, ex, null);
-            lock (gate)
+            lock (workerGate)
             {
                 Volatile.Write(ref mappingFinished, 1);
-                Monitor.PulseAll(gate);
+                Monitor.PulseAll(workerGate);
             }
             try { sink.RecordFailure(ex); } catch { }
         }
         finally
         {
             long tW0 = Stopwatch.GetTimestamp();
-            lock (gate)
+            lock (callerGate)
             {
                 while (Volatile.Read(ref activeWorkers) != 0)
                 {
-                    Monitor.Wait(gate);
+                    Monitor.Wait(callerGate);
                 }
             }
             drainTicks += Stopwatch.GetTimestamp() - tW0;
@@ -4158,6 +4192,11 @@ public static unsafe partial class DxgiDesktopCapturer
             _rtDrain = drainTicks;
             _rtEarlyUnmap = earlyUnmapTicks;
             _rtFinalUnmap = finalUnmapTicks;
+            _rtQueueHelpers = queueHelpersTicks;
+            _rtDibWaitG0 = dibWaitG0Ticks;
+            _rtDibWaitG1 = dibWaitG1Ticks;
+            _rtSlot2 = slot2Ticks;
+            _rtMapAhead = mapAheadTicks;
         }
 
         if (abortedBeforeMap) return false;
@@ -5906,6 +5945,9 @@ internal interface IProgressivePngSink : IDisposable
 
 internal interface IDirectRingPngSink : IDisposable
 {
+    int EffectiveProcessorCount => 0;
+    bool ColdPrimed => false;
+    int ColdHelperCap => 0;
     bool TryComputeLayoutOnly(int width, int height, Rectangle[] sortedLocalMonitors, out int[] bandRowStarts, out int[] groupBandStarts, out int slotHeight)
     {
         bandRowStarts = [];

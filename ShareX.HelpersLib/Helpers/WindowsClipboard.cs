@@ -124,6 +124,15 @@ internal static class WindowsClipboard
         }
     }
 
+    internal static bool HasCachedDib(int exactByteLength)
+    {
+        if (exactByteLength < MinCachedDibBytes) return false;
+        lock (dibCacheLock)
+        {
+            return cachedDibHandle != IntPtr.Zero && cachedDibByteLength == exactByteLength;
+        }
+    }
+
     internal static IntPtr TakeOrAllocDibHGlobal(int exactByteLength) =>
         TakeOrAllocDibHGlobal(exactByteLength, out _, out _);
 

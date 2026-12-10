@@ -76,6 +76,8 @@ namespace ShareX.ScreenCaptureLib
                 return false;
             }
 
+            directRing.PrimeCold(bounds.Width, bounds.Height);
+
             Bitmap? cursorBmp = null;
             Presentation.RegionCapture.RegionCaptureIntegration.DirectRingCursorPrefetch? cursorPrefetch = null;
             DirectRingPngSinkAdapter adapter = new(directRing, beforeBegin);
@@ -151,6 +153,7 @@ namespace ShareX.ScreenCaptureLib
             }
             finally
             {
+                directRing.ReleaseColdPrime();
                 directRing.ClearCursorOverlay();
                 cursorBmp?.Dispose();
                 cursorPrefetch?.Abandon();
@@ -188,6 +191,10 @@ namespace ShareX.ScreenCaptureLib
                 }
                 return pair.Monitors;
             }
+
+            public int EffectiveProcessorCount => session.EffectiveProcessorCount;
+            public bool ColdPrimed => session.ColdPrimed;
+            public int ColdHelperCap => session.ColdHelperCap;
 
             public bool TryComputeLayoutOnly(int width, int height, Rectangle[] sortedLocalMonitors, out int[] bandRowStarts, out int[] groupBandStarts, out int slotHeight) =>
                 session.TryComputeLayoutOnly(width, height, GetMonitors(sortedLocalMonitors), out bandRowStarts, out groupBandStarts, out slotHeight);

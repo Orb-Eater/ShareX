@@ -147,6 +147,17 @@ public static unsafe class FastPngWriter
         private readonly int _maxIdle = Math.Clamp(GetEffectiveProcessorCount(), 2, 32);
         private bool _retired;
 
+        public int IdleCount
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    return _retired ? 0 : _idle.Count;
+                }
+            }
+        }
+
         public WorkerBandContext Rent(NativeBufferPool fallbackPool)
         {
             lock (_sync)
@@ -680,6 +691,45 @@ public static unsafe class FastPngWriter
     {
         private const int StateActive = 0;
         private const int StateDisposed = 1;
+        private const int EarlyDibNone = 0;
+        private const int EarlyDibQueued = 1;
+        private const int EarlyDibAllocating = 2;
+        private const int EarlyDibReady = 3;
+        private const int EarlyDibConsumed = 4;
+        private const int EarlyDibAbandoned = 5;
+
+        private static int s_earlyDibRefused;
+
+        private sealed class ColdPrimeBatch(DirectRingSession session, bool coldPool, bool coldDib)
+        {
+            public readonly DirectRingSession Session = session;
+            public readonly object Gate = new();
+            public readonly bool ColdPool = coldPool;
+            public readonly bool ColdDib = coldDib;
+            public int Arrived;
+            public int Target;
+            public bool Released;
+            public int SlabsRemaining;
+            public int Stop;
+            public NativeBufferPool Buffers;
+            public WorkerContextPool CtxPool;
+        }
+
+        private sealed class DibFaultBatch(DirectRingSession session, byte* pixels, int pixelBytes, int g0StartPage,
+            int pageCount, int workerCount, bool isEarly, ColdPrimeBatch primeBatch)
+        {
+            public readonly DirectRingSession Session = session;
+            public readonly byte* Pixels = pixels;
+            public readonly int PixelBytes = pixelBytes;
+            public readonly int G0StartPage = g0StartPage;
+            public readonly int PageCount = pageCount;
+            public readonly int WorkerCount = workerCount;
+            public readonly bool IsEarly = isEarly;
+            public readonly ColdPrimeBatch PrimeBatch = primeBatch;
+            public int NextWorker = -1;
+            public int Remaining = 1;
+            public int CancelledOrFailed;
+        }
 
         private readonly FastPngFilter _filter;
         private readonly int _level;
@@ -696,6 +746,27 @@ public static unsafe class FastPngWriter
         private int[] _bandRowStarts;
         private int _groupSizeBands;
         private int _slotHeight;
+        private int _effectiveProcessorCount;
+        private int _coldPoolPrimed;
+        private int _primeStarted;
+        private ColdPrimeBatch _primeBatch;
+
+        private readonly object _earlyGate = new();
+        private int _earlyDibState;
+        private IntPtr _earlyDibHandle;
+        private byte* _earlyDibPixelsBase;
+        private bool _earlyDibLocked;
+        private bool _earlyDibZeroed;
+        private bool _earlyDibPreFaulted;
+        private int _earlyDibStride;
+        private int _earlyDibTotalBytes;
+        private int _earlyDibEpoch;
+        private int _earlyDibWidth;
+        private int _earlyDibHeight;
+        private int _earlyStageARows;
+        private bool _earlyDibAllocated;
+        private int _earlyDibCancel;
+        private int _dibFaultCompleted;
 
         private IntPtr _liveDibHandle;
         private byte* _liveDibPixelsBase;
@@ -1100,9 +1171,605 @@ public static unsafe class FastPngWriter
         public int Height => _height;
         public int BandCount => _bandCount;
         public int DibCacheEpoch => _dibCacheEpoch;
+        internal const int ColdHelperCap32T = 15;
+        internal int EffectiveProcessorCount => _effectiveProcessorCount;
+        public bool ColdPrimed => Volatile.Read(ref _coldPoolPrimed) != 0;
+        public int ColdHelperCap => ColdHelperCap32T;
         public bool IsCompleted => _completed && Volatile.Read(ref _state) == StateActive && Volatile.Read(ref _cancelled) == 0 && Volatile.Read(ref _failure) == null;
         public Exception Failure => Volatile.Read(ref _failure);
         internal DirectWriteStageProfile LastWriteProfile { get; private set; }
+
+        // Capture-thread cold prime guard: must NOT touch any FastPngWriter static field or method so
+        // FastPngWriter..cctor (CrcTable, IdatTypeCrc, System.Runtime.Intrinsics, pools) runs off-thread.
+        public void PrimeCold(int width, int height)
+        {
+            if (width <= 0 || height <= 0 || width > 16384 || height > MaxSide ||
+                Volatile.Read(ref _state) != StateActive || _begun || Volatile.Read(ref _cancelled) != 0)
+            {
+                return;
+            }
+
+            long dibStride = (((long)width * 3L) + 3L) / 4L * 4L;
+            long dibTotal = 40L + dibStride * height;
+            bool coldPool = ThreadPool.ThreadCount < Math.Min(Environment.ProcessorCount, 16);
+            bool coldDib = _allocDibHGlobal && OperatingSystem.IsWindows() &&
+                dibTotal >= 1024L * 1024L && dibTotal <= int.MaxValue &&
+                Volatile.Read(ref s_earlyDibRefused) == 0 &&
+                !WindowsClipboard.HasCachedDib((int)dibTotal);
+            if (!coldPool && !coldDib) return;
+            if (Interlocked.CompareExchange(ref _primeStarted, 1, 0) != 0) return;
+
+            if (coldPool)
+            {
+                Volatile.Write(ref _coldPoolPrimed, 1);
+            }
+
+            if (coldDib)
+            {
+                lock (_earlyGate)
+                {
+                    if (Volatile.Read(ref _state) != StateActive || _begun || Volatile.Read(ref _cancelled) != 0)
+                    {
+                        Volatile.Write(ref _coldPoolPrimed, 0);
+                        return;
+                    }
+                    _earlyDibState = EarlyDibQueued;
+                    _earlyDibWidth = width;
+                    _earlyDibHeight = height;
+                }
+            }
+
+            ColdPrimeBatch batch = new(this, coldPool, coldDib);
+            Volatile.Write(ref _primeBatch, batch);
+
+            bool rootQueued = false;
+            try
+            {
+                rootQueued = ThreadPool.UnsafeQueueUserWorkItem(static st => st.Session.RunColdPrimeRoot(st), batch, preferLocal: false);
+            }
+            catch
+            {
+                rootQueued = false;
+            }
+
+            if (!rootQueued)
+            {
+                Volatile.Write(ref _coldPoolPrimed, 0);
+                Volatile.Write(ref batch.Stop, 1);
+                lock (batch.Gate)
+                {
+                    batch.Released = true;
+                    Interlocked.Exchange(ref batch.SlabsRemaining, 0);
+                    Monitor.PulseAll(batch.Gate);
+                }
+                if (coldDib)
+                {
+                    lock (_earlyGate)
+                    {
+                        if (_earlyDibState == EarlyDibQueued)
+                        {
+                            _earlyDibState = EarlyDibAbandoned;
+                            Monitor.PulseAll(_earlyGate);
+                        }
+                    }
+                }
+            }
+        }
+
+        public void ReleaseColdPrime()
+        {
+            ColdPrimeBatch batch = Volatile.Read(ref _primeBatch);
+            if (batch == null) return;
+            Volatile.Write(ref batch.Stop, 1);
+            lock (batch.Gate)
+            {
+                batch.Released = true;
+                Interlocked.Exchange(ref batch.SlabsRemaining, 0);
+                Monitor.PulseAll(batch.Gate);
+            }
+        }
+
+        private void SettleEarlyDib()
+        {
+            lock (_earlyGate)
+            {
+                if (_earlyDibState == EarlyDibQueued)
+                {
+                    _earlyDibState = EarlyDibAbandoned;
+                    Monitor.PulseAll(_earlyGate);
+                }
+                while (_earlyDibState == EarlyDibAllocating)
+                {
+                    Monitor.Wait(_earlyGate);
+                }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool IsDibFaultCancelled(bool isEarly) =>
+            Volatile.Read(ref _cancelled) != 0 || (isEarly && Volatile.Read(ref _earlyDibCancel) != 0);
+
+        private void RunColdPrimeRoot(ColdPrimeBatch batch)
+        {
+            try
+            {
+                RuntimeHelpers.RunClassConstructor(typeof(FastPngWriter).TypeHandle);
+                batch.Buffers = Volatile.Read(ref pool);
+                batch.CtxPool = Volatile.Read(ref workerContexts);
+
+                int effProcs = GetEffectiveProcessorCount();
+
+                if (batch.ColdDib)
+                {
+                    bool doAlloc = false;
+                    int ew = 0, eh = 0;
+                    lock (_earlyGate)
+                    {
+                        if (_earlyDibState == EarlyDibQueued && Volatile.Read(ref _cancelled) == 0)
+                        {
+                            _earlyDibState = EarlyDibAllocating;
+                            ew = _earlyDibWidth;
+                            eh = _earlyDibHeight;
+                            doAlloc = true;
+                        }
+                    }
+
+                    if (doAlloc)
+                    {
+                        TryAllocAndLockDibHeader(ew, eh, out IntPtr dibH, out byte* dibPixels, out bool dibLocked,
+                            out bool dibZeroed, out bool dibPreFaulted, out int dibStride, out int dibTotal);
+                        int dibEpoch = dibH != IntPtr.Zero ? WindowsClipboard.ResolveCapturedEpochForHandle(dibH) : 0;
+
+                        bool freeImmediately = false;
+                        int stateAfterFree = EarlyDibAbandoned;
+                        bool needsPreFault = false;
+                        int stageARows = 0;
+                        lock (_earlyGate)
+                        {
+                            if (dibH == IntPtr.Zero || dibPixels == null)
+                            {
+                                if (dibH != IntPtr.Zero)
+                                {
+                                    freeImmediately = true;
+                                    stateAfterFree = EarlyDibNone;
+                                }
+                                else
+                                {
+                                    _earlyDibState = EarlyDibNone;
+                                    Monitor.PulseAll(_earlyGate);
+                                }
+                            }
+                            else if (Volatile.Read(ref _cancelled) != 0 || _earlyDibState == EarlyDibAbandoned)
+                            {
+                                _earlyDibAllocated = true;
+                                freeImmediately = true;
+                                stateAfterFree = EarlyDibAbandoned;
+                            }
+                            else
+                            {
+                                _earlyDibHandle = dibH;
+                                _earlyDibPixelsBase = dibPixels;
+                                _earlyDibLocked = dibLocked;
+                                _earlyDibZeroed = dibZeroed;
+                                _earlyDibPreFaulted = dibPreFaulted;
+                                _earlyDibStride = dibStride;
+                                _earlyDibTotalBytes = dibTotal;
+                                _earlyDibEpoch = dibEpoch;
+                                _earlyDibAllocated = true;
+                                stageARows = Math.Min(eh, 240);
+                                _earlyStageARows = stageARows;
+                                needsPreFault = dibZeroed && !dibPreFaulted && dibTotal > 40;
+                                Volatile.Write(ref _dibFaultCompleted, needsPreFault ? 0 : 1);
+                                if (needsPreFault)
+                                {
+                                    Volatile.Write(ref _dibGroup0FaultPending, 1);
+                                    Volatile.Write(ref _dibFaultPending, 1);
+                                }
+                                _earlyDibState = EarlyDibReady;
+                                Monitor.PulseAll(_earlyGate);
+                            }
+                        }
+
+                        if (freeImmediately)
+                        {
+                            try
+                            {
+                                if (dibLocked && dibH != IntPtr.Zero) WindowsClipboard.UnlockHGlobal(dibH);
+                                if (dibH != IntPtr.Zero) WindowsClipboard.FreeHGlobal(dibH);
+                            }
+                            finally
+                            {
+                                lock (_earlyGate)
+                                {
+                                    _earlyDibState = stateAfterFree;
+                                    Monitor.PulseAll(_earlyGate);
+                                }
+                            }
+                        }
+                        else if (needsPreFault)
+                        {
+                            try
+                            {
+                                StartColdDibPreFault(dibPixels, dibTotal - 40, dibStride, eh, stageARows, effProcs,
+                                    isEarly: true, sentinelAlreadyRaised: true,
+                                    primeBatch: (batch.ColdPool && effProcs > 1) ? batch : null);
+                            }
+                            catch
+                            {
+                                // Sentinel counters already released in StartColdDibPreFault finally; _dibFaultCompleted stays 0.
+                            }
+                        }
+                    }
+                }
+
+                if (!batch.ColdPool || effProcs <= 1)
+                {
+                    if (effProcs <= 1) Volatile.Write(ref _coldPoolPrimed, 0);
+                    return;
+                }
+
+                int coldHelpers = Math.Min(effProcs <= 16 ? 15 : ColdHelperCap32T, effProcs - 1);
+                int dibWorkers = batch.ColdDib ? Math.Clamp(effProcs >> 2, 2, 4) : 0;
+                // Reserve 4 logical threads during topo+acq for Main + DxgiColdPrestart + A1 ColdPrep + A4 cursor prefetch
+                // so slab priming never preempts the cold D3D11/DXGI critical path on E-Core (<= 16T) or All-Core.
+                int target = effProcs <= 16
+                    ? Math.Min(Math.Max(effProcs >= 6 ? 1 : 0, effProcs - 4 - dibWorkers), coldHelpers)
+                    : Math.Max(0, Math.Min(coldHelpers, effProcs - 4 - dibWorkers));
+                if (target == 0)
+                {
+                    Volatile.Write(ref _coldPoolPrimed, 0);
+                    return;
+                }
+
+                lock (batch.Gate)
+                {
+                    if (batch.Released || Volatile.Read(ref batch.Stop) != 0) return;
+                    batch.Target = target;
+                    int neededSlabs = Math.Max(0, coldHelpers + 1 - batch.CtxPool.IdleCount);
+                    Interlocked.Exchange(ref batch.SlabsRemaining, neededSlabs);
+                }
+
+                for (int i = 1; i < target; i++)
+                {
+                    if (Volatile.Read(ref batch.Stop) != 0)
+                    {
+                        lock (batch.Gate)
+                        {
+                            batch.Target -= (target - i);
+                            if (batch.Arrived >= batch.Target)
+                            {
+                                batch.Released = true;
+                                Monitor.PulseAll(batch.Gate);
+                            }
+                        }
+                        break;
+                    }
+
+                    bool queued = false;
+                    try
+                    {
+                        queued = ThreadPool.UnsafeQueueUserWorkItem(static st => RunPrimeWorker(st), batch, preferLocal: false);
+                    }
+                    catch
+                    {
+                        queued = false;
+                    }
+
+                    if (!queued)
+                    {
+                        lock (batch.Gate)
+                        {
+                            batch.Target--;
+                            if (batch.Arrived >= batch.Target)
+                            {
+                                batch.Released = true;
+                                Monitor.PulseAll(batch.Gate);
+                            }
+                        }
+                    }
+                }
+
+                RunPrimeWorker(batch);
+            }
+            catch
+            {
+                lock (_earlyGate)
+                {
+                    if (_earlyDibState is EarlyDibQueued or EarlyDibAllocating)
+                    {
+                        _earlyDibState = EarlyDibAbandoned;
+                        Monitor.PulseAll(_earlyGate);
+                    }
+                }
+                Volatile.Write(ref batch.Stop, 1);
+                lock (batch.Gate)
+                {
+                    batch.Released = true;
+                    Interlocked.Exchange(ref batch.SlabsRemaining, 0);
+                    Monitor.PulseAll(batch.Gate);
+                }
+            }
+        }
+
+        private static void RunPrimeWorker(ColdPrimeBatch batch)
+        {
+            try
+            {
+                if (Volatile.Read(ref batch.Stop) == 0 && Interlocked.Decrement(ref batch.SlabsRemaining) >= 0)
+                {
+                    WorkerBandContext ctx = new(batch.Buffers);
+                    try
+                    {
+                        ctx.PreFaultSlabIfCold(ref batch.Stop);
+                    }
+                    finally
+                    {
+                        batch.CtxPool.Return(ctx);
+                    }
+                }
+
+                lock (batch.Gate)
+                {
+                    if (++batch.Arrived >= batch.Target)
+                    {
+                        batch.Released = true;
+                        Monitor.PulseAll(batch.Gate);
+                    }
+                    while (!batch.Released)
+                    {
+                        if (!Monitor.Wait(batch.Gate, 250))
+                        {
+                            batch.Released = true;
+                            Monitor.PulseAll(batch.Gate);
+                            break;
+                        }
+                    }
+                }
+
+                DrainPrimeSlabs(batch);
+            }
+            catch
+            {
+                lock (batch.Gate)
+                {
+                    batch.Released = true;
+                    Monitor.PulseAll(batch.Gate);
+                }
+            }
+        }
+
+        private static void DrainPrimeSlabs(ColdPrimeBatch batch)
+        {
+            NativeBufferPool buffers = batch.Buffers;
+            WorkerContextPool ctxPool = batch.CtxPool;
+            if (buffers == null || ctxPool == null) return;
+            while (Volatile.Read(ref batch.Stop) == 0 && Interlocked.Decrement(ref batch.SlabsRemaining) >= 0)
+            {
+                WorkerBandContext ctx = new(buffers);
+                try
+                {
+                    ctx.PreFaultSlabIfCold(ref batch.Stop);
+                }
+                finally
+                {
+                    ctxPool.Return(ctx);
+                }
+            }
+        }
+
+        private static void RunDibFaultWorker(DibFaultBatch b)
+        {
+            bool g0Signaled = false;
+            bool cancelledOrFailed = false;
+            try
+            {
+                int w = Interlocked.Increment(ref b.NextWorker);
+                if (w < b.WorkerCount)
+                {
+                    int g0Start = b.G0StartPage;
+                    int g0Pages = b.PageCount - g0Start;
+                    int a0 = g0Start + (int)((long)g0Pages * w / b.WorkerCount);
+                    int a1 = g0Start + (int)((long)g0Pages * (w + 1) / b.WorkerCount);
+                    int b0 = (int)((long)g0Start * w / b.WorkerCount);
+                    int b1 = (int)((long)g0Start * (w + 1) / b.WorkerCount);
+                    byte* p = b.Pixels;
+
+                    for (int pg = a0; pg < a1; pg++)
+                    {
+                        if (((pg - a0) & 31) == 0 && b.Session.IsDibFaultCancelled(b.IsEarly))
+                        {
+                            cancelledOrFailed = true;
+                            break;
+                        }
+                        p[(long)pg << 12] = 0;
+                    }
+
+                    // Touch the final DIB byte strictly inside Stage A before releasing Group 0 encoders:
+                    // bottom-up row y=0 (Band 0 / Group 0) sits at [pixelBytes - stride .. pixelBytes).
+                    if (!cancelledOrFailed && w == b.WorkerCount - 1 && b.PixelBytes > 0)
+                    {
+                        if (b.Session.IsDibFaultCancelled(b.IsEarly))
+                        {
+                            cancelledOrFailed = true;
+                        }
+                        else
+                        {
+                            p[b.PixelBytes - 1] = 0;
+                        }
+                    }
+
+                    g0Signaled = true;
+                    if (Interlocked.Decrement(ref b.Session._dibGroup0FaultPending) == 0)
+                    {
+                        lock (b.Session._dibFaultGate) Monitor.PulseAll(b.Session._dibFaultGate);
+                    }
+
+                    if (!cancelledOrFailed)
+                    {
+                        for (int pg = b0; pg < b1; pg++)
+                        {
+                            if (((pg - b0) & 31) == 0 && b.Session.IsDibFaultCancelled(b.IsEarly))
+                            {
+                                cancelledOrFailed = true;
+                                break;
+                            }
+                            p[(long)pg << 12] = 0;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                cancelledOrFailed = true;
+            }
+            finally
+            {
+                if (cancelledOrFailed)
+                {
+                    Interlocked.Exchange(ref b.CancelledOrFailed, 1);
+                }
+                if (!g0Signaled && Interlocked.Decrement(ref b.Session._dibGroup0FaultPending) == 0)
+                {
+                    lock (b.Session._dibFaultGate) Monitor.PulseAll(b.Session._dibFaultGate);
+                }
+                if (Interlocked.Decrement(ref b.Remaining) == 0 &&
+                    Volatile.Read(ref b.CancelledOrFailed) == 0 &&
+                    !b.Session.IsDibFaultCancelled(b.IsEarly))
+                {
+                    Volatile.Write(ref b.Session._dibFaultCompleted, 1);
+                }
+                if (Interlocked.Decrement(ref b.Session._dibFaultPending) == 0)
+                {
+                    lock (b.Session._dibFaultGate) Monitor.PulseAll(b.Session._dibFaultGate);
+                }
+            }
+
+            if (b.PrimeBatch != null)
+            {
+                DrainPrimeSlabs(b.PrimeBatch);
+            }
+        }
+
+        private void StartColdDibPreFault(byte* dibPixels, int pixelBytes, int dibStride, int height, int stageARows,
+            int effProcs, bool isEarly, bool sentinelAlreadyRaised, ColdPrimeBatch primeBatch)
+        {
+            if (dibPixels == null || pixelBytes <= 0)
+            {
+                Volatile.Write(ref _dibFaultCompleted, 1);
+                if (sentinelAlreadyRaised)
+                {
+                    if (Interlocked.Decrement(ref _dibGroup0FaultPending) == 0)
+                    {
+                        lock (_dibFaultGate) Monitor.PulseAll(_dibFaultGate);
+                    }
+                    if (Interlocked.Decrement(ref _dibFaultPending) == 0)
+                    {
+                        lock (_dibFaultGate) Monitor.PulseAll(_dibFaultGate);
+                    }
+                }
+                return;
+            }
+
+            int pageCount = (int)(((long)pixelBytes + 4095L) >> 12);
+            if (pageCount < 512)
+            {
+                try
+                {
+                    bool cancelled = false;
+                    for (int pg = 0; pg < pageCount; pg++)
+                    {
+                        if ((pg & 31) == 0 && IsDibFaultCancelled(isEarly))
+                        {
+                            cancelled = true;
+                            break;
+                        }
+                        dibPixels[(long)pg << 12] = 0;
+                    }
+                    if (!cancelled && !IsDibFaultCancelled(isEarly))
+                    {
+                        dibPixels[pixelBytes - 1] = 0;
+                        Volatile.Write(ref _dibFaultCompleted, 1);
+                    }
+                }
+                finally
+                {
+                    if (sentinelAlreadyRaised)
+                    {
+                        if (Interlocked.Decrement(ref _dibGroup0FaultPending) == 0)
+                        {
+                            lock (_dibFaultGate) Monitor.PulseAll(_dibFaultGate);
+                        }
+                        if (Interlocked.Decrement(ref _dibFaultPending) == 0)
+                        {
+                            lock (_dibFaultGate) Monitor.PulseAll(_dibFaultGate);
+                        }
+                    }
+                }
+                return;
+            }
+
+            int clampedStageARows = Math.Clamp(stageARows, 1, height);
+            long g0MinByte = (long)(height - clampedStageARows) * dibStride;
+            int g0StartPage = Math.Clamp((int)(g0MinByte >> 12), 0, pageCount);
+            int workers = Math.Clamp(effProcs >> 2, 2, 4);
+
+            if (!sentinelAlreadyRaised)
+            {
+                Volatile.Write(ref _dibGroup0FaultPending, 1);
+                Volatile.Write(ref _dibFaultPending, 1);
+            }
+
+            DibFaultBatch batch = new(this, dibPixels, pixelBytes, g0StartPage, pageCount, workers, isEarly, primeBatch);
+            try
+            {
+                for (int w = 0; w < workers; w++)
+                {
+                    Interlocked.Increment(ref _dibGroup0FaultPending);
+                    Interlocked.Increment(ref _dibFaultPending);
+                    Interlocked.Increment(ref batch.Remaining);
+                    bool queued = false;
+                    try
+                    {
+                        queued = ThreadPool.UnsafeQueueUserWorkItem(static st => RunDibFaultWorker(st), batch, preferLocal: false);
+                    }
+                    catch
+                    {
+                        Interlocked.Exchange(ref batch.CancelledOrFailed, 1);
+                        Interlocked.Decrement(ref batch.Remaining);
+                        if (Interlocked.Decrement(ref _dibGroup0FaultPending) == 0)
+                        {
+                            lock (_dibFaultGate) Monitor.PulseAll(_dibFaultGate);
+                        }
+                        if (Interlocked.Decrement(ref _dibFaultPending) == 0)
+                        {
+                            lock (_dibFaultGate) Monitor.PulseAll(_dibFaultGate);
+                        }
+                        throw;
+                    }
+                    if (!queued)
+                    {
+                        RunDibFaultWorker(batch);
+                    }
+                }
+            }
+            finally
+            {
+                if (Interlocked.Decrement(ref _dibGroup0FaultPending) == 0)
+                {
+                    lock (_dibFaultGate) Monitor.PulseAll(_dibFaultGate);
+                }
+                if (Interlocked.Decrement(ref batch.Remaining) == 0 &&
+                    Volatile.Read(ref batch.CancelledOrFailed) == 0 &&
+                    !IsDibFaultCancelled(isEarly))
+                {
+                    Volatile.Write(ref _dibFaultCompleted, 1);
+                }
+                if (Interlocked.Decrement(ref _dibFaultPending) == 0)
+                {
+                    lock (_dibFaultGate) Monitor.PulseAll(_dibFaultGate);
+                }
+            }
+        }
 
         public void PrewarmWorkerState(ref object workerState, int workerIndex, int workerCount, PixelRect[] sortedMonitors, ref int mappedGroupCount)
         {
@@ -1121,6 +1788,11 @@ public static unsafe class FastPngWriter
 
         public void WaitForColdDibGroup0PreFault()
         {
+            if (_dibGroup0BandEnd == 0)
+            {
+                WaitForColdDibPreFault();
+                return;
+            }
             if (Volatile.Read(ref _dibGroup0FaultPending) <= 0) return;
             lock (_dibFaultGate)
             {
@@ -1148,9 +1820,11 @@ public static unsafe class FastPngWriter
             bandCount = 0;
             groupSizeBands = 0;
             slotHeight = 0;
+            ReleaseColdPrime();
             if (_begun || Volatile.Read(ref _state) != StateActive) return false;
             if (!CanUseFastDeflate(_level) || width is <= 0 or > MaxSide or > 16384 || height is <= 0 or > MaxSide) return false;
 
+            _effectiveProcessorCount = GetEffectiveProcessorCount();
             int stride = checked(width * 3);
             long rawSize = checked((long)(stride + 1) * height);
             int bc = ComputeBandCount(rawSize, stride, height, _level, requestedBands: 0);
@@ -1185,6 +1859,7 @@ public static unsafe class FastPngWriter
             bandRowStarts = null;
             groupBandStarts = null;
             slotHeight = 0;
+            ReleaseColdPrime();
             if (_begun || Volatile.Read(ref _state) != StateActive) return false;
             if (!CanUseFastDeflate(_level) || width is <= 0 or > MaxSide or > 16384 || height is <= 0 or > MaxSide) return false;
 
@@ -1195,6 +1870,7 @@ public static unsafe class FastPngWriter
 
             int maxBandRows = Math.Max(1, FastDeflateEncoder.DefaultBlockSize / line);
             int effProcs = GetEffectiveProcessorCount();
+            _effectiveProcessorCount = effProcs;
             int helpers = Math.Max(1, effProcs - 1);
             // Cap each heavy group at 15 bands so 16-core E-core machines (15 helpers) complete every DISPLAY2 group
             // in a single wave without a 2nd-wave straggler, while 32t machines stay fed across 2-3 mapped slots.
@@ -1326,6 +2002,8 @@ public static unsafe class FastPngWriter
 
         private bool BeginCore(int width, int height, int bc, int[] bandRowStarts, int gSize, int g0BandEnd, int sHeight)
         {
+            SettleEarlyDib();
+
             IntPtr dibH = IntPtr.Zero;
             byte* dibPixels = null;
             bool dibLocked = false;
@@ -1334,20 +2012,72 @@ public static unsafe class FastPngWriter
             int dibStride = 0;
             int dibTotal = 0;
             int dibEpoch = 0;
+            bool consumedEarlyDib = false;
 
             if (_allocDibHGlobal && OperatingSystem.IsWindows())
             {
-                TryAllocAndLockDibHeader(width, height, out dibH, out dibPixels, out dibLocked, out dibZeroed, out dibPreFaulted, out dibStride, out dibTotal);
-                if (dibH == IntPtr.Zero || dibPixels == null)
+                IntPtr mismatchH = IntPtr.Zero;
+                bool mismatchLocked = false;
+                lock (_earlyGate)
                 {
-                    // Refuse direct ring cleanly so caller falls back to SKBitmap path instead of failing clipboard commit.
-                    if (dibLocked && dibH != IntPtr.Zero) WindowsClipboard.UnlockHGlobal(dibH);
-                    if (dibH != IntPtr.Zero) WindowsClipboard.FreeHGlobal(dibH);
-                    return false;
+                    if (_earlyDibState == EarlyDibReady)
+                    {
+                        if (_earlyDibWidth == width && _earlyDibHeight == height)
+                        {
+                            dibH = _earlyDibHandle;
+                            dibPixels = _earlyDibPixelsBase;
+                            dibLocked = _earlyDibLocked;
+                            dibZeroed = _earlyDibZeroed;
+                            dibPreFaulted = _earlyDibPreFaulted;
+                            dibStride = _earlyDibStride;
+                            dibTotal = _earlyDibTotalBytes;
+                            dibEpoch = _earlyDibEpoch;
+                            _earlyDibHandle = IntPtr.Zero;
+                            _earlyDibPixelsBase = null;
+                            _earlyDibLocked = false;
+                            _earlyDibState = EarlyDibConsumed;
+                            consumedEarlyDib = true;
+                        }
+                        else
+                        {
+                            mismatchH = _earlyDibHandle;
+                            mismatchLocked = _earlyDibLocked;
+                            _earlyDibHandle = IntPtr.Zero;
+                            _earlyDibPixelsBase = null;
+                            _earlyDibLocked = false;
+                            _earlyDibState = EarlyDibAbandoned;
+                        }
+                    }
                 }
-                // Capture epoch immediately on the allocating thread (lastTakenDibEpoch is [ThreadStatic]).
-                dibEpoch = WindowsClipboard.ResolveCapturedEpochForHandle(dibH);
+
+                if (mismatchH != IntPtr.Zero)
+                {
+                    Volatile.Write(ref _earlyDibCancel, 1);
+                    WaitForColdDibPreFault();
+                    if (mismatchLocked) WindowsClipboard.UnlockHGlobal(mismatchH);
+                    WindowsClipboard.FreeHGlobal(mismatchH);
+                    Volatile.Write(ref _earlyDibCancel, 0);
+                    Volatile.Write(ref _dibFaultCompleted, 0);
+                }
+
+                if (!consumedEarlyDib)
+                {
+                    TryAllocAndLockDibHeader(width, height, out dibH, out dibPixels, out dibLocked, out dibZeroed, out dibPreFaulted, out dibStride, out dibTotal);
+                    if (dibH == IntPtr.Zero || dibPixels == null)
+                    {
+                        // Refuse direct ring cleanly so caller falls back to SKBitmap path instead of failing clipboard commit.
+                        if (dibLocked && dibH != IntPtr.Zero) WindowsClipboard.UnlockHGlobal(dibH);
+                        if (dibH != IntPtr.Zero) WindowsClipboard.FreeHGlobal(dibH);
+                        return false;
+                    }
+                    // Capture epoch immediately on the allocating thread (lastTakenDibEpoch is [ThreadStatic]).
+                    dibEpoch = WindowsClipboard.ResolveCapturedEpochForHandle(dibH);
+                }
             }
+
+            int g0EndRow = bandRowStarts != null
+                ? bandRowStarts[Math.Clamp(g0BandEnd, 1, bc)]
+                : (int)((long)height * Math.Clamp(g0BandEnd, 1, bc) / bc);
 
             _buffers = Volatile.Read(ref pool);
             _ctxPool = Volatile.Read(ref workerContexts);
@@ -1368,7 +2098,13 @@ public static unsafe class FastPngWriter
             _dibPadBytes = dibStride > 0 ? (dibStride - width * 3) : 0;
             _dibTotalBytes = dibTotal;
             _dibCacheEpoch = dibEpoch;
-            _dibGroup0BandEnd = g0BandEnd;
+            _dibGroup0BandEnd = (consumedEarlyDib && g0EndRow > _earlyStageARows) ? 0 : g0BandEnd;
+
+            bool needsSyncPreFault = !consumedEarlyDib && _dibNeedsPreFault && dibPixels != null && dibTotal > 40;
+            if (!consumedEarlyDib)
+            {
+                Volatile.Write(ref _dibFaultCompleted, needsSyncPreFault ? 0 : 1);
+            }
             _begun = true;
 
             // Queue StreamWriterLoop BEFORE launching DIB pre-fault workers or capture helpers so it claims an idle
@@ -1395,140 +2131,13 @@ public static unsafe class FastPngWriter
                 }
             }
 
-            // On a fresh cold GMEM_ZEROINIT DIB (not a pre-faulted warm cached handle), launch 4 linear workers in
-            // two contiguous stages: Stage A faults Group 0's bottom-up pages [g0StartPage..pageCount) (~0.06 ms) so
-            // Group 0 can start encoding immediately after Map(0), then Stage B faults [0..g0StartPage) linearly
-            // overlapped with Group 0's 15-core encode — preserving linear PFN contiguity for fast GlobalFree.
-            if (_dibNeedsPreFault && dibPixels != null && dibTotal > 40)
+            // On a fresh cold GMEM_ZEROINIT DIB not already started by PrimeCold, launch linear 2-stage pre-fault
+            // using class-state DibFaultBatch (zero ValueTuple JIT).
+            if (needsSyncPreFault)
             {
-                int pixelBytes = dibTotal - 40;
-                int pageCount = (int)(((long)pixelBytes + 4095L) >> 12);
-                if (pageCount < 512)
-                {
-                    for (int pg = 0; pg < pageCount; pg++)
-                    {
-                        dibPixels[(long)pg << 12] = 0;
-                    }
-                }
-                else
-                {
-                    int g0EndRow = bandRowStarts != null
-                        ? bandRowStarts[Math.Clamp(g0BandEnd, 1, bc)]
-                        : (int)((long)height * Math.Clamp(g0BandEnd, 1, bc) / bc);
-                    long g0MinByte = (long)(height - g0EndRow) * dibStride;
-                    int g0StartPage = Math.Clamp((int)(g0MinByte >> 12), 0, pageCount);
-                    int g0Pages = pageCount - g0StartPage;
-
-                    int workers = Math.Clamp(GetEffectiveProcessorCount() >> 2, 2, 4);
-                    Volatile.Write(ref _dibGroup0FaultPending, 1);
-                    Volatile.Write(ref _dibFaultPending, 1);
-                    try
-                    {
-                        for (int w = 0; w < workers; w++)
-                        {
-                            int a0 = g0StartPage + (int)((long)g0Pages * w / workers);
-                            int a1 = g0StartPage + (int)((long)g0Pages * (w + 1) / workers);
-                            int b0 = (int)((long)g0StartPage * w / workers);
-                            int b1 = (int)((long)g0StartPage * (w + 1) / workers);
-                            Interlocked.Increment(ref _dibGroup0FaultPending);
-                            Interlocked.Increment(ref _dibFaultPending);
-                            bool queued = false;
-                            try
-                            {
-                                queued = ThreadPool.UnsafeQueueUserWorkItem(static st =>
-                                {
-                                    bool g0Signaled = false;
-                                    try
-                                    {
-                                        byte* p = st.Session._liveDibPixelsBase;
-                                        for (int pg = st.A0; pg < st.A1; pg++)
-                                        {
-                                            if (((pg - st.A0) & 31) == 0 && Volatile.Read(ref st.Session._cancelled) != 0) break;
-                                            p[(long)pg << 12] = 0;
-                                        }
-                                        g0Signaled = true;
-                                        if (Interlocked.Decrement(ref st.Session._dibGroup0FaultPending) == 0)
-                                        {
-                                            lock (st.Session._dibFaultGate) Monitor.PulseAll(st.Session._dibFaultGate);
-                                        }
-                                        for (int pg = st.B0; pg < st.B1; pg++)
-                                        {
-                                            if (((pg - st.B0) & 31) == 0 && Volatile.Read(ref st.Session._cancelled) != 0) break;
-                                            p[(long)pg << 12] = 0;
-                                        }
-                                    }
-                                    finally
-                                    {
-                                        if (!g0Signaled && Interlocked.Decrement(ref st.Session._dibGroup0FaultPending) == 0)
-                                        {
-                                            lock (st.Session._dibFaultGate) Monitor.PulseAll(st.Session._dibFaultGate);
-                                        }
-                                        if (Interlocked.Decrement(ref st.Session._dibFaultPending) == 0)
-                                        {
-                                            lock (st.Session._dibFaultGate) Monitor.PulseAll(st.Session._dibFaultGate);
-                                        }
-                                    }
-                                }, (Session: this, A0: a0, A1: a1, B0: b0, B1: b1), preferLocal: false);
-                            }
-                            catch
-                            {
-                                if (Interlocked.Decrement(ref _dibGroup0FaultPending) == 0)
-                                {
-                                    lock (_dibFaultGate) Monitor.PulseAll(_dibFaultGate);
-                                }
-                                if (Interlocked.Decrement(ref _dibFaultPending) == 0)
-                                {
-                                    lock (_dibFaultGate) Monitor.PulseAll(_dibFaultGate);
-                                }
-                                throw;
-                            }
-                            if (!queued)
-                            {
-                                bool g0Signaled = false;
-                                try
-                                {
-                                    for (int pg = a0; pg < a1; pg++)
-                                    {
-                                        if (((pg - a0) & 31) == 0 && Volatile.Read(ref _cancelled) != 0) break;
-                                        dibPixels[(long)pg << 12] = 0;
-                                    }
-                                    g0Signaled = true;
-                                    if (Interlocked.Decrement(ref _dibGroup0FaultPending) == 0)
-                                    {
-                                        lock (_dibFaultGate) Monitor.PulseAll(_dibFaultGate);
-                                    }
-                                    for (int pg = b0; pg < b1; pg++)
-                                    {
-                                        if (((pg - b0) & 31) == 0 && Volatile.Read(ref _cancelled) != 0) break;
-                                        dibPixels[(long)pg << 12] = 0;
-                                    }
-                                }
-                                finally
-                                {
-                                    if (!g0Signaled && Interlocked.Decrement(ref _dibGroup0FaultPending) == 0)
-                                    {
-                                        lock (_dibFaultGate) Monitor.PulseAll(_dibFaultGate);
-                                    }
-                                    if (Interlocked.Decrement(ref _dibFaultPending) == 0)
-                                    {
-                                        lock (_dibFaultGate) Monitor.PulseAll(_dibFaultGate);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    finally
-                    {
-                        if (Interlocked.Decrement(ref _dibGroup0FaultPending) == 0)
-                        {
-                            lock (_dibFaultGate) Monitor.PulseAll(_dibFaultGate);
-                        }
-                        if (Interlocked.Decrement(ref _dibFaultPending) == 0)
-                        {
-                            lock (_dibFaultGate) Monitor.PulseAll(_dibFaultGate);
-                        }
-                    }
-                }
+                int effProcs = _effectiveProcessorCount > 0 ? _effectiveProcessorCount : GetEffectiveProcessorCount();
+                StartColdDibPreFault(dibPixels, dibTotal - 40, dibStride, height, g0EndRow, effProcs,
+                    isEarly: false, sentinelAlreadyRaised: false, primeBatch: null);
             }
 
             return true;
@@ -1582,6 +2191,8 @@ public static unsafe class FastPngWriter
         public void Cancel()
         {
             Interlocked.Exchange(ref _cancelled, 1);
+            ReleaseColdPrime();
+            SettleEarlyDib();
             _completed = false;
             WaitForColdDibPreFault();
             SignalAndWaitStreamThread(1);
@@ -1600,6 +2211,7 @@ public static unsafe class FastPngWriter
             if (_begun && Volatile.Read(ref _cancelled) == 0 && Volatile.Read(ref _failure) == null)
             {
                 _completed = true;
+                Volatile.Write(ref s_earlyDibRefused, 0);
                 if (_bandReady != null)
                 {
                     lock (_streamGate)
@@ -2486,6 +3098,8 @@ public static unsafe class FastPngWriter
         {
             if (Interlocked.Exchange(ref _state, StateDisposed) != StateActive) return;
             Interlocked.Exchange(ref _cancelled, 1);
+            ReleaseColdPrime();
+            SettleEarlyDib();
             WaitForColdDibPreFault();
             SignalAndWaitStreamThread(1);
             if (_streamFileCompleted && !_streamFileConsumed && !string.IsNullOrEmpty(_streamFilePath))
@@ -2496,6 +3110,34 @@ public static unsafe class FastPngWriter
             IntPtr leftoverPng = Interlocked.Exchange(ref _streamClipPngHandle, IntPtr.Zero);
             if (leftoverPng != IntPtr.Zero) WindowsClipboard.FreeHGlobal(leftoverPng);
             ClearCursorOverlay();
+
+            IntPtr unconsumedEarlyH = IntPtr.Zero;
+            bool unconsumedEarlyLocked = false;
+            bool earlyAllocated;
+            lock (_earlyGate)
+            {
+                earlyAllocated = _earlyDibAllocated;
+                if (_earlyDibState == EarlyDibReady)
+                {
+                    unconsumedEarlyH = _earlyDibHandle;
+                    unconsumedEarlyLocked = _earlyDibLocked;
+                    _earlyDibHandle = IntPtr.Zero;
+                    _earlyDibPixelsBase = null;
+                    _earlyDibLocked = false;
+                    _earlyDibState = EarlyDibAbandoned;
+                    Monitor.PulseAll(_earlyGate);
+                }
+            }
+            if (unconsumedEarlyH != IntPtr.Zero)
+            {
+                if (unconsumedEarlyLocked) WindowsClipboard.UnlockHGlobal(unconsumedEarlyH);
+                WindowsClipboard.FreeHGlobal(unconsumedEarlyH);
+            }
+            if (earlyAllocated && !_begun)
+            {
+                Volatile.Write(ref s_earlyDibRefused, 1);
+            }
+
             if (_liveDibLocked && _liveDibHandle != IntPtr.Zero)
             {
                 WindowsClipboard.UnlockHGlobal(_liveDibHandle);
@@ -2503,7 +3145,14 @@ public static unsafe class FastPngWriter
             }
             if (_liveDibHandle != IntPtr.Zero)
             {
-                WindowsClipboard.ReturnUnusedOrFreeDibHGlobal(_liveDibHandle, _dibTotalBytes, _dibCacheEpoch);
+                if (_begun && Volatile.Read(ref _dibFaultCompleted) != 0)
+                {
+                    WindowsClipboard.ReturnUnusedOrFreeDibHGlobal(_liveDibHandle, _dibTotalBytes, _dibCacheEpoch);
+                }
+                else
+                {
+                    WindowsClipboard.FreeHGlobal(_liveDibHandle);
+                }
                 _liveDibHandle = IntPtr.Zero;
             }
             _liveDibPixelsBase = null;
@@ -4302,21 +4951,24 @@ public static unsafe class FastPngWriter
                 return;
             }
             byte* p = _slabBase;
-            // Touch only the hot active slices (Hash2 64K + Seqs 32K + Rows 32K + Filtered 240K = ~368 KB).
+            // Touch only the hot active slices (Hash2 64K + Seqs 32K + Rows 32K + Filtered 256K = 384 KB).
             static bool TouchRange(byte* basePtr, int start, int len, ref int stop)
             {
+                if (len <= 0) return true;
                 int end = start + len;
                 for (int off = start; off < end; off += 4096)
                 {
                     if ((off & 0x7FFF) == 0 && Volatile.Read(ref stop) > 0) return false;
                     basePtr[off] = 0;
                 }
+                if (Volatile.Read(ref stop) > 0) return false;
+                basePtr[end - 1] = 0;
                 return true;
             }
             if (TouchRange(p, SlabHash2Offset, SlabHash2Size, ref stopSignal) &&
                 TouchRange(p, SlabSeqsOffset, 32768, ref stopSignal) &&
                 TouchRange(p, SlabRowsOffset, 32768, ref stopSignal) &&
-                TouchRange(p, SlabFilteredOffset, 245760, ref stopSignal))
+                TouchRange(p, SlabFilteredOffset, SlabFilteredSize, ref stopSignal))
             {
                 Volatile.Write(ref _slabPreFaulted, 1);
             }
