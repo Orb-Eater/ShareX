@@ -92,6 +92,12 @@ internal static partial class IdleMemoryCoordinator
     internal const int DefaultIdleDriftBaselineDelayMilliseconds = 2_000;
     // The drift check pages out again once the working set has grown this much past that level.
     internal const long DefaultIdleDriftBytes = 512 * 1024;
+    // At idle nothing collects what the drift checks and the work that runs anyway allocate (threads come and go and
+    // heap blocks are freed between checks, so a check builds new lists, about 40 KB), and the managed heap grows
+    // with it until the runtime's own budget is used up: about 15 MB of commit within an hour on 105401f4e. Once this
+    // much has been allocated since the last gen-0 collection, a drift check runs one just before it reads the pages
+    // (so that pass pages out what the collection touched).
+    internal const long DefaultIdleGarbageCollectBytes = 1024 * 1024;
 
     private const int JanitorOffscreenMinCoord = -32000;
     private const int JanitorOffscreenMaxCoord = 32000;
@@ -227,6 +233,7 @@ internal static partial class IdleMemoryCoordinator
     internal static int IdleDriftCheckMilliseconds { get; set; } = DefaultIdleDriftCheckMilliseconds;
     internal static int IdleDriftBaselineDelayMilliseconds { get; set; } = DefaultIdleDriftBaselineDelayMilliseconds;
     internal static long IdleDriftBytes { get; set; } = DefaultIdleDriftBytes;
+    internal static long IdleGarbageCollectBytes { get; set; } = DefaultIdleGarbageCollectBytes;
     internal static int DriftPageOutCount => Volatile.Read(ref _driftPageOutCount);
     internal static int HeapTidyCount => Volatile.Read(ref _heapTidyCount);
     internal static int TidyDeferredCount => Volatile.Read(ref _tidyDeferredCount);
@@ -589,6 +596,7 @@ internal static partial class IdleMemoryCoordinator
         IdleDriftCheckMilliseconds = DefaultIdleDriftCheckMilliseconds;
         IdleDriftBaselineDelayMilliseconds = DefaultIdleDriftBaselineDelayMilliseconds;
         IdleDriftBytes = DefaultIdleDriftBytes;
+        IdleGarbageCollectBytes = DefaultIdleGarbageCollectBytes;
         Volatile.Write(ref _driftPageOutCount, 0);
     }
 
@@ -2366,7 +2374,11 @@ internal static partial class IdleMemoryCoordinator
 
                     // Reading every page's state takes about 20 ms: off the UI thread, so a capture hotkey that comes
                     // in meanwhile does not wait for it.
-                    var scan = await Task.Run(() => FindResidentPrivateRuns()).ConfigureAwait(false);
+                    var scan = await Task.Run(static () =>
+                    {
+                        CollectIdleGarbage();
+                        return FindResidentPrivateRuns();
+                    }).ConfigureAwait(false);
                     if (!IsDriftWatchCurrent(ticket, token)) return;
 
                     await Dispatcher.UIThread.InvokeAsync(() =>
@@ -2397,6 +2409,20 @@ internal static partial class IdleMemoryCoordinator
             }
             cts.Dispose();
         }
+    }
+
+    // Gen-0 collections and bytes allocated when the drift check last saw a new collection (its own or the runtime's).
+    private static int _idleGarbageCollections;
+    private static long _idleGarbageMark;
+
+    // See DefaultIdleGarbageCollectBytes. Called by the drift check only.
+    private static void CollectIdleGarbage()
+    {
+        bool collectedSince = GC.CollectionCount(0) != _idleGarbageCollections;
+        if (!collectedSince && GC.GetTotalAllocatedBytes() - _idleGarbageMark < IdleGarbageCollectBytes) return;
+        if (!collectedSince) GC.Collect(0, GCCollectionMode.Forced, blocking: true);
+        _idleGarbageCollections = GC.CollectionCount(0);
+        _idleGarbageMark = GC.GetTotalAllocatedBytes();
     }
 
     // The idle release's own conditions for paging out, asked again for each extra page-out. UI thread only.
@@ -2755,7 +2781,15 @@ internal static partial class IdleMemoryCoordinator
     private static MemoryRange[] IntersectRanges(MemoryRange[] a, MemoryRange[] b)
     {
         if (IsCoveredBy(a, b)) return a;
-        List<MemoryRange> result = [];
+        MemoryRange[] result = new MemoryRange[OverlapRanges(a, b, null)];
+        OverlapRanges(a, b, result);
+        return result;
+    }
+
+    // Writes the parts of a that b covers to into (when given) and returns how many there are.
+    private static int OverlapRanges(MemoryRange[] a, MemoryRange[] b, MemoryRange[]? into)
+    {
+        int count = 0;
         int j = 0;
         foreach (MemoryRange range in a)
         {
@@ -2768,11 +2802,12 @@ internal static partial class IdleMemoryCoordinator
                 long overlapEnd = Math.Min(end, (long)b[k].VirtualAddress + (long)b[k].NumberOfBytes);
                 if (overlapEnd > overlapStart)
                 {
-                    result.Add(new MemoryRange { VirtualAddress = (IntPtr)overlapStart, NumberOfBytes = (IntPtr)(overlapEnd - overlapStart) });
+                    if (into != null) into[count] = new MemoryRange { VirtualAddress = (IntPtr)overlapStart, NumberOfBytes = (IntPtr)(overlapEnd - overlapStart) };
+                    count++;
                 }
             }
         }
-        return result.ToArray();
+        return count;
     }
 
     // The parts of a not covered by b. Both inputs address-ordered and non-overlapping; so is the result.
