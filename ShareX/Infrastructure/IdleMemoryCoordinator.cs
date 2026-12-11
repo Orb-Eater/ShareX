@@ -79,13 +79,19 @@ internal static partial class IdleMemoryCoordinator
     private const int IdleRetireTrimDelayMs = 300;
     private const int IdleRetireTrimRetryDelayMs = 50;
     private const int IdleRecheckMilliseconds = 5 * 60 * 1000;
-    // The drift check looks sooner after an idle release, and after each time it paged out again: for a while pages
-    // keep coming back. Thread-pool and Windows worker threads end 20-40 s after their last work, and each ending thread
-    // brings a few hundred KB back into the working set (13 pool threads: 2.9 MB); the page-out's own code gets
-    // compiled again in the background (1.8 MB).
-    private const int IdleSettlingRecheckMilliseconds = 45_000;
-    // The drift check pages out again once this much has come back into the working set since the last page-out.
-    private const long IdleDriftBytes = 1024 * 1024;
+    // How often the drift check looks at the working set while pages are paged out (one system call). Pages keep coming
+    // back in steps: thread-pool, garbage-collector and Windows worker threads end 20-40 s after their last work, and
+    // each ending thread brings a few hundred KB back (13 pool threads: 2.9 MB); the runtime also compiles code that
+    // runs while idle again in the background, on a thread it starts and ends each time (1-4 MB; mostly in the first
+    // minutes of a process, now and then for half an hour). Measured over 35 minutes with a check every 45 s, then every
+    // 5 minutes once one found nothing: 1.5 MB right after a page-out, but 3.4 MB as the median.
+    internal const int DefaultIdleDriftCheckMilliseconds = 15_000;
+    // After a page-out the drift check waits this long before it reads the level it measures growth from: by then the
+    // work that runs every second has brought its pages back (the screen-link keeper alone about 1 MB within a second).
+    // Measured from the level right after the page-out instead, that 1 MB alone asked for a page-out at every check.
+    internal const int DefaultIdleDriftBaselineDelayMilliseconds = 2_000;
+    // The drift check pages out again once the working set has grown this much past that level.
+    internal const long DefaultIdleDriftBytes = 512 * 1024;
 
     private const int JanitorOffscreenMinCoord = -32000;
     private const int JanitorOffscreenMaxCoord = 32000;
@@ -132,8 +138,7 @@ internal static partial class IdleMemoryCoordinator
     private static MemoryRange[]? _capturePagesForWake;
     private static long _capturePageBytes;
     private static long _capturePageBytesLogged;
-    // The private working set right after the last page-out, for the drift check (0: Windows cannot tell).
-    private static long _privateWorkingSetAfterPageOut;
+    private static int _driftPageOutCount;
     // Set between two releases: a capture ran / something else ran (start-up counts as something else).
     private static int _captureSinceRelease;
     private static int _otherSinceRelease = 1;
@@ -206,6 +211,10 @@ internal static partial class IdleMemoryCoordinator
     internal static long TidyCommitThresholdBytes { get; set; } = DefaultTidyCommitThresholdBytes;
     internal static long TidyExcessCommitThresholdBytes { get; set; } = DefaultTidyExcessCommitThresholdBytes;
     internal static Func<bool>? FullscreenCheckOverride { get; set; }
+    internal static int IdleDriftCheckMilliseconds { get; set; } = DefaultIdleDriftCheckMilliseconds;
+    internal static int IdleDriftBaselineDelayMilliseconds { get; set; } = DefaultIdleDriftBaselineDelayMilliseconds;
+    internal static long IdleDriftBytes { get; set; } = DefaultIdleDriftBytes;
+    internal static int DriftPageOutCount => Volatile.Read(ref _driftPageOutCount);
     internal static int HeapTidyCount => Volatile.Read(ref _heapTidyCount);
     internal static int TidyDeferredCount => Volatile.Read(ref _tidyDeferredCount);
     internal static int TidyRetryAttemptCount => Volatile.Read(ref _tidyRetryAttemptCount);
@@ -564,6 +573,10 @@ internal static partial class IdleMemoryCoordinator
         TidyExcessCommitThresholdBytes = DefaultTidyExcessCommitThresholdBytes;
         FullscreenCheckOverride = null;
         EnableAggressiveGc = false;
+        IdleDriftCheckMilliseconds = DefaultIdleDriftCheckMilliseconds;
+        IdleDriftBaselineDelayMilliseconds = DefaultIdleDriftBaselineDelayMilliseconds;
+        IdleDriftBytes = DefaultIdleDriftBytes;
+        Volatile.Write(ref _driftPageOutCount, 0);
     }
 
     // Must be called while holding Sync.
@@ -922,7 +935,7 @@ internal static partial class IdleMemoryCoordinator
                 // here: a window opened since the snapshot sets "other" without stopping this release.
                 bool capture = Interlocked.Exchange(ref _captureSinceRelease, 0) != 0;
                 bool other = Interlocked.Exchange(ref _otherSinceRelease, 0) != 0;
-                var pagedRanges = PagePrivateDataOut(capture && !other ? usedByCapture : null, snapshotMs);
+                var pagedRanges = PagePrivateDataOut(FindResidentPrivateRuns(), capture && !other ? usedByCapture : null, snapshotMs);
                 pagedOut = true;
                 bool stillQuiet;
                 lock (Sync)
@@ -2318,41 +2331,42 @@ internal static partial class IdleMemoryCoordinator
     {
         CancellationToken token = cts.Token;
         int collections = collectionsAtTrim;
-        int delay = IdleSettlingRecheckMilliseconds;
         try
         {
-            while (Volatile.Read(ref _pagedOut) != null &&
-                   !token.IsCancellationRequested &&
-                   Volatile.Read(ref _shutdown) == 0 &&
-                   !ApplicationLifecycle.IsClosing &&
-                   ticket == Volatile.Read(ref _ticket))
+            // One round per page-out: read the settled level, then check against it until a check pages out again.
+            while (IsDriftWatchCurrent(ticket, token))
             {
-                await Task.Delay(delay, token).ConfigureAwait(false);
-                if (token.IsCancellationRequested ||
-                    Volatile.Read(ref _shutdown) != 0 ||
-                    ApplicationLifecycle.IsClosing ||
-                    ticket != Volatile.Read(ref _ticket) ||
-                    Volatile.Read(ref _pagedOut) == null)
-                {
-                    return;
-                }
+                await Task.Delay(IdleDriftBaselineDelayMilliseconds, token).ConfigureAwait(false);
+                if (!IsDriftWatchCurrent(ticket, token)) return;
+                long settled = ReadPrivateWorkingSet();
 
-                delay = IdleRecheckMilliseconds;
-                if (!HasDriftedSincePageOut(collections)) continue;
-
-                await Dispatcher.UIThread.InvokeAsync(() =>
+                bool pagedOutAgain = false;
+                while (!pagedOutAgain)
                 {
-                    if (!CanReleaseOnUi(ticket, token) || AnyWindowActive() ||
-                        ShareX.Tools.MouseHighlighterManager.IsManuallyActive ||
-                        TryGetTidyWaitReason(out _, out _))
+                    await Task.Delay(IdleDriftCheckMilliseconds, token).ConfigureAwait(false);
+                    if (!IsDriftWatchCurrent(ticket, token)) return;
+                    if (!HasDriftedSince(settled, collections)) continue;
+
+                    // Reading every page's state takes about 20 ms: off the UI thread, so a capture hotkey that comes
+                    // in meanwhile does not wait for it.
+                    var scan = await Task.Run(() => FindResidentPrivateRuns()).ConfigureAwait(false);
+                    if (!IsDriftWatchCurrent(ticket, token)) return;
+
+                    await Dispatcher.UIThread.InvokeAsync(() =>
                     {
-                        return;
-                    }
+                        if (!CanReleaseOnUi(ticket, token) || AnyWindowActive() ||
+                            ShareX.Tools.MouseHighlighterManager.IsManuallyActive ||
+                            TryGetTidyWaitReason(out _, out _))
+                        {
+                            return;
+                        }
 
-                    PageOutAgain();
-                    collections = GC.CollectionCount(0);
-                    delay = IdleSettlingRecheckMilliseconds;
-                });
+                        PageOutAgain(scan);
+                        Interlocked.Increment(ref _driftPageOutCount);
+                        collections = GC.CollectionCount(0);
+                        pagedOutAgain = true;
+                    });
+                }
             }
         }
         catch (OperationCanceledException)
@@ -2375,13 +2389,19 @@ internal static partial class IdleMemoryCoordinator
         }
     }
 
-    // Whether pages came back into the working set since the last page-out: by its measured size where Windows reports
-    // it, else by whether a garbage collection ran (one touches most of the managed heap).
-    private static bool HasDriftedSincePageOut(int collectionsAtPageOut)
+    private static bool IsDriftWatchCurrent(long ticket, CancellationToken token) =>
+        !token.IsCancellationRequested &&
+        Volatile.Read(ref _shutdown) == 0 &&
+        !ApplicationLifecycle.IsClosing &&
+        ticket == Volatile.Read(ref _ticket) &&
+        Volatile.Read(ref _pagedOut) != null;
+
+    // Whether pages came back into the working set since it settled after the last page-out: by its measured size where
+    // Windows reports it, else by whether a garbage collection ran (one touches most of the managed heap).
+    private static bool HasDriftedSince(long settledWorkingSet, int collectionsAtPageOut)
     {
-        long atPageOut = Volatile.Read(ref _privateWorkingSetAfterPageOut);
-        long now = atPageOut > 0 ? ReadPrivateWorkingSet() : 0;
-        return now > 0 ? now - atPageOut >= IdleDriftBytes : GC.CollectionCount(0) != collectionsAtPageOut;
+        long now = settledWorkingSet > 0 ? ReadPrivateWorkingSet() : 0;
+        return now > 0 ? now - settledWorkingSet >= IdleDriftBytes : GC.CollectionCount(0) != collectionsAtPageOut;
     }
 
     // Task Manager's "Memory" for this process; 0 where Windows cannot tell (before Windows 10 22H2).
@@ -2406,12 +2426,12 @@ internal static partial class IdleMemoryCoordinator
         Volatile.Write(ref _capturePagesForWake, capturePages.Length > 0 ? capturePages : null);
     }
 
-    private static void PageOutAgain()
+    private static void PageOutAgain((MemoryRange[] Resident, MemoryRange[] Committed) scan)
     {
         Dispatcher.UIThread.VerifyAccess();
         MemoryRange[]? earlier = Volatile.Read(ref _pagedOut);
         if (earlier == null) return;
-        MemoryRange[] again = PagePrivateDataOut(usedByCapture: null);
+        MemoryRange[] again = PagePrivateDataOut(scan, usedByCapture: null);
         // Published even when nothing new went out: the lists may have dropped freed memory.
         if (Interlocked.CompareExchange(ref _pagedOut, _out, earlier) == earlier)
         {
@@ -2471,15 +2491,18 @@ internal static partial class IdleMemoryCoordinator
     }
 
     /// <summary>
-    /// Pages out every resident private page (the capture pages too) and returns what it paged out. With
+    /// Pages out every resident private page (the capture pages too) and returns what it paged out.
+    /// <paramref name="scan"/> is what <see cref="FindResidentPrivateRuns"/> found just before (the drift check reads it on
+    /// a pool thread; a page freed or touched since is caught by the next pass). With
     /// <paramref name="usedByCapture"/> (paged-out pages a capture brought back, read at the start of the release that
     /// follows a period with a capture and nothing else), those pages are learned as capture pages first (see
     /// UpdateCapturePages). The bookkeeping, list building and log line all run before the page-out calls, so this
     /// pass's own work does not bring pages straight back into the working set after they went out. UI thread only.
     /// </summary>
-    private static MemoryRange[] PagePrivateDataOut(MemoryRange[]? usedByCapture, double snapshotMs = 0)
+    private static MemoryRange[] PagePrivateDataOut(
+        (MemoryRange[] Resident, MemoryRange[] Committed) scan, MemoryRange[]? usedByCapture, double snapshotMs = 0)
     {
-        (MemoryRange[] resident, MemoryRange[] committed) = FindResidentPrivateRuns();
+        (MemoryRange[] resident, MemoryRange[] committed) = scan;
         long listedBefore = Volatile.Read(ref _capturePageBytes);
         MemoryRange[]? learned = usedByCapture != null ? IntersectRanges(usedByCapture, resident) : null;
         long leftBytes = UpdateCapturePages(learned, committed);
@@ -2507,7 +2530,6 @@ internal static partial class IdleMemoryCoordinator
             VirtualUnlock(range.VirtualAddress, range.NumberOfBytes);
         }
 
-        Volatile.Write(ref _privateWorkingSetAfterPageOut, ReadPrivateWorkingSet());
         return resident;
     }
 
