@@ -44,6 +44,8 @@ namespace ShareX;
 internal sealed class ThumbnailItemViewModel : INotifyPropertyChanged, IDisposable
 {
     private int _refreshVersion;
+    // The file the thumbnail (shown or being decoded) was made from, and at what size.
+    private ThumbnailSource? _thumbnailSource;
     private Bitmap? _thumbnail;
     private Bitmap? _hoverFrame;
     private int _hoverVersion;
@@ -274,12 +276,10 @@ internal sealed class ThumbnailItemViewModel : INotifyPropertyChanged, IDisposab
             return;
         }
 
-        string? filePath = Task.Info?.FilePath;
-
-        if (!string.IsNullOrEmpty(filePath) && File.Exists(filePath) &&
-            (FileHelpers.IsImageFile(filePath) || FileHelpers.IsVideoFile(filePath)))
+        // A task reports several changes after its file is saved: decode again only when the file or the size changed.
+        if (TryGetThumbnailSource(out ThumbnailSource source) && source != _thumbnailSource)
         {
-            StartThumbnailRefresh(filePath, null);
+            StartThumbnailRefresh(source, source.Path, null);
         }
     }
 
@@ -293,7 +293,40 @@ internal sealed class ThumbnailItemViewModel : INotifyPropertyChanged, IDisposab
             return;
         }
 
-        StartThumbnailRefresh(null, image, savedPreview);
+        // A saved preview is the bytes just written to the task's file, so that file needs no decode of its own until
+        // it changes.
+        ThumbnailSource? source = !savedPreview.IsEmpty && TryGetThumbnailSource(out ThumbnailSource file) &&
+            file.Length == savedPreview.Length ? file : null;
+        StartThumbnailRefresh(source, null, image, savedPreview);
+    }
+
+    private bool TryGetThumbnailSource(out ThumbnailSource source)
+    {
+        source = default;
+        string? filePath = Task.Info?.FilePath;
+
+        if (string.IsNullOrEmpty(filePath) || !(FileHelpers.IsImageFile(filePath) || FileHelpers.IsVideoFile(filePath)))
+        {
+            return false;
+        }
+
+        try
+        {
+            FileInfo file = new(filePath);
+
+            if (!file.Exists)
+            {
+                return false;
+            }
+
+            (int width, int height) = GetThumbnailPixelSize();
+            source = new ThumbnailSource(filePath, file.Length, file.LastWriteTimeUtc, width, height);
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return false;
+        }
     }
 
     private void RefreshMetadata()
@@ -384,6 +417,7 @@ internal sealed class ThumbnailItemViewModel : INotifyPropertyChanged, IDisposab
         {
             // Release decoded previews when switching to the list view.
             _refreshVersion++;
+            _thumbnailSource = null;
             Thumbnail = null;
         }
 
@@ -393,12 +427,17 @@ internal sealed class ThumbnailItemViewModel : INotifyPropertyChanged, IDisposab
     // Width and Height are layout units; decode at the monitor's pixel density so previews stay sharp on high-DPI displays.
     internal static double RenderScaling { get; set; } = 1;
 
-    private void StartThumbnailRefresh(string? filePath, DrawingBitmap? image, ReadOnlyMemory<byte> savedPreview = default)
+    private (int Width, int Height) GetThumbnailPixelSize()
+    {
+        double scaling = double.IsFinite(RenderScaling) && RenderScaling > 1 ? RenderScaling : 1;
+        return ((int)Math.Ceiling(Width * scaling), (int)Math.Ceiling(Height * scaling));
+    }
+
+    private void StartThumbnailRefresh(ThumbnailSource? source, string? filePath, DrawingBitmap? image, ReadOnlyMemory<byte> savedPreview = default)
     {
         int version = ++_refreshVersion;
-        double scaling = double.IsFinite(RenderScaling) && RenderScaling > 1 ? RenderScaling : 1;
-        int width = (int)Math.Ceiling(Width * scaling);
-        int height = (int)Math.Ceiling(Height * scaling);
+        _thumbnailSource = source;
+        (int width, int height) = GetThumbnailPixelSize();
         _ = RefreshThumbnailAsync(version, width, height, filePath, image, savedPreview);
     }
 
@@ -414,6 +453,11 @@ internal sealed class ThumbnailItemViewModel : INotifyPropertyChanged, IDisposab
                 {
                     Thumbnail = bitmap;
                 }
+                else
+                {
+                    // Nothing was decoded: the next task change tries the file again.
+                    _thumbnailSource = null;
+                }
             }
             else
             {
@@ -426,12 +470,11 @@ internal sealed class ThumbnailItemViewModel : INotifyPropertyChanged, IDisposab
     {
         try
         {
-            if (!savedPreview.IsEmpty && System.Runtime.InteropServices.MemoryMarshal.TryGetArray(savedPreview, out var bytes))
+            if (!savedPreview.IsEmpty)
             {
                 try
                 {
-                    using MemoryStream stream = new(bytes.Array!, bytes.Offset, bytes.Count, false);
-                    using DrawingBitmap? decoded = DrawingBitmap.Decode(stream);
+                    using DrawingBitmap? decoded = DrawingBitmap.Decode(savedPreview.Span);
                     if (decoded != null)
                         return BitmapConversionHelpers.CreatePreview(decoded, new Avalonia.PixelSize(width, height), smooth: true);
                 }
@@ -444,8 +487,7 @@ internal sealed class ThumbnailItemViewModel : INotifyPropertyChanged, IDisposab
 
             if (!string.IsNullOrEmpty(filePath) && File.Exists(filePath) && FileHelpers.IsImageFile(filePath))
             {
-                using FileStream stream = File.Open(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                return DecodeToFit(stream, width, height);
+                return DecodeFileToFit(filePath, width, height);
             }
 
             if (!string.IsNullOrEmpty(filePath) && File.Exists(filePath) && FileHelpers.IsVideoFile(filePath))
@@ -468,6 +510,34 @@ internal sealed class ThumbnailItemViewModel : INotifyPropertyChanged, IDisposab
         }
 
         return null;
+    }
+
+    private static Bitmap DecodeFileToFit(string filePath, int width, int height)
+    {
+        // Skia opens the file itself. Read through a .NET stream, the whole file passes through a pooled array as large
+        // as the file, and every pool thread that decoded one keeps its array (2 MB each for a 5120x1440 PNG).
+        using (SkiaSharp.SKCodec? codec = SkiaSharp.SKCodec.Create(filePath))
+        {
+            if (codec != null)
+            {
+                SkiaSharp.SKImageInfo info = codec.Info;
+                float scale = Math.Min(1f, Math.Min((float)width / info.Width, (float)height / info.Height));
+
+                // A JPEG can be decoded smaller, in eighths, rounded to the nearest: asking for twice the box never
+                // lands below it. Other formats come back full size.
+                SkiaSharp.SKSizeI size = codec.GetScaledDimensions(Math.Min(1f, scale * 2));
+                using DrawingBitmap? decoded = DrawingBitmap.Decode(codec, new SkiaSharp.SKImageInfo(size.Width, size.Height));
+
+                if (decoded != null)
+                {
+                    return BitmapConversionHelpers.CreatePreview(decoded, new Avalonia.PixelSize(width, height), smooth: true);
+                }
+            }
+        }
+
+        // Skia could not open or read it (a path it cannot open, for one): let Avalonia try.
+        using FileStream stream = File.Open(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        return DecodeToFit(stream, width, height);
     }
 
     // Decode only as large as the thumbnail box needs, without enlarging small images.
@@ -560,6 +630,8 @@ internal sealed class ThumbnailItemViewModel : INotifyPropertyChanged, IDisposab
     private void OnPropertyChanged([CallerMemberName] string? propertyName = null) =>
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
 }
+
+internal readonly record struct ThumbnailSource(string Path, long Length, DateTime LastWriteTimeUtc, int Width, int Height);
 
 internal sealed class HotkeyTipViewModel
 {
