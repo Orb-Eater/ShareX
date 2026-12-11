@@ -79,6 +79,13 @@ internal static partial class IdleMemoryCoordinator
     private const int IdleRetireTrimDelayMs = 300;
     private const int IdleRetireTrimRetryDelayMs = 50;
     private const int IdleRecheckMilliseconds = 5 * 60 * 1000;
+    // The drift check looks sooner after an idle release, and after each time it paged out again: for a while pages
+    // keep coming back. Thread-pool and Windows worker threads end 20-40 s after their last work, and each ending thread
+    // brings a few hundred KB back into the working set (13 pool threads: 2.9 MB); the page-out's own code gets
+    // compiled again in the background (1.8 MB).
+    private const int IdleSettlingRecheckMilliseconds = 45_000;
+    // The drift check pages out again once this much has come back into the working set since the last page-out.
+    private const long IdleDriftBytes = 1024 * 1024;
 
     private const int JanitorOffscreenMinCoord = -32000;
     private const int JanitorOffscreenMaxCoord = 32000;
@@ -125,6 +132,8 @@ internal static partial class IdleMemoryCoordinator
     private static MemoryRange[]? _capturePagesForWake;
     private static long _capturePageBytes;
     private static long _capturePageBytesLogged;
+    // The private working set right after the last page-out, for the drift check (0: Windows cannot tell).
+    private static long _privateWorkingSetAfterPageOut;
     // Set between two releases: a capture ran / something else ran (start-up counts as something else).
     private static int _captureSinceRelease;
     private static int _otherSinceRelease = 1;
@@ -2309,6 +2318,7 @@ internal static partial class IdleMemoryCoordinator
     {
         CancellationToken token = cts.Token;
         int collections = collectionsAtTrim;
+        int delay = IdleSettlingRecheckMilliseconds;
         try
         {
             while (Volatile.Read(ref _pagedOut) != null &&
@@ -2317,7 +2327,7 @@ internal static partial class IdleMemoryCoordinator
                    !ApplicationLifecycle.IsClosing &&
                    ticket == Volatile.Read(ref _ticket))
             {
-                await Task.Delay(IdleRecheckMilliseconds, token).ConfigureAwait(false);
+                await Task.Delay(delay, token).ConfigureAwait(false);
                 if (token.IsCancellationRequested ||
                     Volatile.Read(ref _shutdown) != 0 ||
                     ApplicationLifecycle.IsClosing ||
@@ -2327,8 +2337,8 @@ internal static partial class IdleMemoryCoordinator
                     return;
                 }
 
-                int currentGen0 = GC.CollectionCount(0);
-                if (currentGen0 == collections) continue;
+                delay = IdleRecheckMilliseconds;
+                if (!HasDriftedSincePageOut(collections)) continue;
 
                 await Dispatcher.UIThread.InvokeAsync(() =>
                 {
@@ -2341,6 +2351,7 @@ internal static partial class IdleMemoryCoordinator
 
                     PageOutAgain();
                     collections = GC.CollectionCount(0);
+                    delay = IdleSettlingRecheckMilliseconds;
                 });
             }
         }
@@ -2362,6 +2373,23 @@ internal static partial class IdleMemoryCoordinator
             }
             cts.Dispose();
         }
+    }
+
+    // Whether pages came back into the working set since the last page-out: by its measured size where Windows reports
+    // it, else by whether a garbage collection ran (one touches most of the managed heap).
+    private static bool HasDriftedSincePageOut(int collectionsAtPageOut)
+    {
+        long atPageOut = Volatile.Read(ref _privateWorkingSetAfterPageOut);
+        long now = atPageOut > 0 ? ReadPrivateWorkingSet() : 0;
+        return now > 0 ? now - atPageOut >= IdleDriftBytes : GC.CollectionCount(0) != collectionsAtPageOut;
+    }
+
+    // Task Manager's "Memory" for this process; 0 where Windows cannot tell (before Windows 10 22H2).
+    private static long ReadPrivateWorkingSet()
+    {
+        if (!OperatingSystem.IsWindows()) return 0;
+        ProcessMemoryCountersEx2 counters = new() { Size = (uint)Marshal.SizeOf<ProcessMemoryCountersEx2>() };
+        return GetProcessMemoryInfo(GetCurrentProcess(), ref counters, counters.Size) ? (long)counters.PrivateWorkingSetSize : 0;
     }
 
     // Publishes, after a release, everything that is out now (this pass and earlier ones, minus what came back or was
@@ -2479,6 +2507,7 @@ internal static partial class IdleMemoryCoordinator
             VirtualUnlock(range.VirtualAddress, range.NumberOfBytes);
         }
 
+        Volatile.Write(ref _privateWorkingSetAfterPageOut, ReadPrivateWorkingSet());
         return resident;
     }
 
@@ -2740,6 +2769,20 @@ internal static partial class IdleMemoryCoordinator
 
     [DllImport("kernel32.dll")]
     private static extern IntPtr GetCurrentProcess();
+
+    // PROCESS_MEMORY_COUNTERS_EX2.
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessMemoryCountersEx2
+    {
+        public uint Size, PageFaultCount;
+        public nuint PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage,
+            QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage, PagefileUsage, PeakPagefileUsage, PrivateUsage,
+            PrivateWorkingSetSize;
+        public ulong SharedCommitUsage;
+    }
+
+    [DllImport("kernel32.dll", EntryPoint = "K32GetProcessMemoryInfo")]
+    private static extern bool GetProcessMemoryInfo(IntPtr process, ref ProcessMemoryCountersEx2 counters, uint size);
 
     [DllImport("shell32.dll")]
     private static extern int SHQueryUserNotificationState(out int pquns);
