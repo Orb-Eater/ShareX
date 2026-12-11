@@ -2468,8 +2468,9 @@ internal static partial class IdleMemoryCoordinator
             Volatile.Write(ref _capturePageBytesLogged, listedNow);
             DebugHelper.WriteLine($"Idle memory: paging out {TotalBytes(resident) / 1048576.0:0.0} MB, capture pages included; " +
                 $"{listedNow / 1048576.0:0.0} MB of capture pages listed for read-back at the next capture (was " +
-                $"{listedBefore / 1048576.0:0.0}); the last capture brought back {learnedBytes / 1048576.0:0.0} MB that had been " +
-                $"paged out (reading that took {snapshotMs:0.0} ms)" +
+                $"{listedBefore / 1048576.0:0.0})" +
+                (learned != null ? $"; the last capture brought back {learnedBytes / 1048576.0:0.0} MB that had been paged out " +
+                    $"(reading that took {snapshotMs:0.0} ms)" : "; freed memory left the list") +
                 (leftBytes > 0 ? $"; {leftBytes / 1048576.0:0.0} MB of pages captures no longer touch left the list." : "."));
         }
 
