@@ -93,7 +93,7 @@ internal static partial class IdleMemoryCoordinator
     // The drift check pages out again once the working set has grown this much past that level.
     internal const long DefaultIdleDriftBytes = 512 * 1024;
     // At idle nothing collects what the drift checks and the work that runs anyway allocate (threads come and go and
-    // heap blocks are freed between checks, so a check builds new lists, about 40 KB), and the managed heap grows
+    // heap blocks are freed between checks, so a check builds new lists, tens of KB), and the managed heap grows
     // with it until the runtime's own budget is used up: about 15 MB of commit within an hour on 105401f4e. Once this
     // much has been allocated since the last gen-0 collection, a drift check runs one just before it reads the pages
     // (so that pass pages out what the collection touched).
@@ -124,11 +124,9 @@ internal static partial class IdleMemoryCoordinator
     // touched only on the UI thread. An idle release pages out every resident private page.
     private static MemoryRange[] _out = [];
 
-    // What FindResidentPrivateRuns works in, kept from scan to scan, and the committed list its last scan returned. The
-    // drift check scans again every time pages come back, and at idle no garbage collection runs: with fresh buffers
-    // and lists at every scan the managed heap grew by about 0.5 MB per scan (idle commit +15 MB within an hour).
+    // What FindResidentPrivateRuns works in, kept from scan to scan. The drift check scans again every time pages come
+    // back: with fresh buffers and lists at every scan (and rebuilt range lists) a check left about 0.5 MB of garbage.
     private static ScanBuffers? _scanBuffers;
-    private static MemoryRange[] _lastCommitted = [];
 
     private sealed class ScanBuffers
     {
@@ -234,6 +232,7 @@ internal static partial class IdleMemoryCoordinator
     internal static int IdleDriftBaselineDelayMilliseconds { get; set; } = DefaultIdleDriftBaselineDelayMilliseconds;
     internal static long IdleDriftBytes { get; set; } = DefaultIdleDriftBytes;
     internal static long IdleGarbageCollectBytes { get; set; } = DefaultIdleGarbageCollectBytes;
+    internal static int IdleGarbageCollectionCount => Volatile.Read(ref _idleGarbageCollectionCount);
     internal static int DriftPageOutCount => Volatile.Read(ref _driftPageOutCount);
     internal static int HeapTidyCount => Volatile.Read(ref _heapTidyCount);
     internal static int TidyDeferredCount => Volatile.Read(ref _tidyDeferredCount);
@@ -597,6 +596,7 @@ internal static partial class IdleMemoryCoordinator
         IdleDriftBaselineDelayMilliseconds = DefaultIdleDriftBaselineDelayMilliseconds;
         IdleDriftBytes = DefaultIdleDriftBytes;
         IdleGarbageCollectBytes = DefaultIdleGarbageCollectBytes;
+        Volatile.Write(ref _idleGarbageCollectionCount, 0);
         Volatile.Write(ref _driftPageOutCount, 0);
     }
 
@@ -2374,9 +2374,9 @@ internal static partial class IdleMemoryCoordinator
 
                     // Reading every page's state takes about 20 ms: off the UI thread, so a capture hotkey that comes
                     // in meanwhile does not wait for it.
-                    var scan = await Task.Run(static () =>
+                    var scan = await Task.Run(() =>
                     {
-                        CollectIdleGarbage();
+                        CollectIdleGarbage(ticket, token);
                         return FindResidentPrivateRuns();
                     }).ConfigureAwait(false);
                     if (!IsDriftWatchCurrent(ticket, token)) return;
@@ -2414,13 +2414,21 @@ internal static partial class IdleMemoryCoordinator
     // Gen-0 collections and bytes allocated when the drift check last saw a new collection (its own or the runtime's).
     private static int _idleGarbageCollections;
     private static long _idleGarbageMark;
+    private static int _idleGarbageCollectionCount;
 
     // See DefaultIdleGarbageCollectBytes. Called by the drift check only.
-    private static void CollectIdleGarbage()
+    private static void CollectIdleGarbage(long ticket, CancellationToken token)
     {
-        bool collectedSince = GC.CollectionCount(0) != _idleGarbageCollections;
-        if (!collectedSince && GC.GetTotalAllocatedBytes() - _idleGarbageMark < IdleGarbageCollectBytes) return;
-        if (!collectedSince) GC.Collect(0, GCCollectionMode.Forced, blocking: true);
+        if (GC.CollectionCount(0) == _idleGarbageCollections)
+        {
+            if (GC.GetTotalAllocatedBytes() - _idleGarbageMark < IdleGarbageCollectBytes) return;
+            // Asked again on this thread just before the pause (see TryGetTidyWaitReason for the mouse hook; a hotkey
+            // may also have come in since the UI thread was asked). A collection held back here runs at a later check.
+            if (LowLevelMouseHooks.AnyInstalled || !IsDriftWatchCurrent(ticket, token)) return;
+            GC.Collect(0, GCCollectionMode.Forced, blocking: true);
+            Interlocked.Increment(ref _idleGarbageCollectionCount);
+        }
+
         _idleGarbageCollections = GC.CollectionCount(0);
         _idleGarbageMark = GC.GetTotalAllocatedBytes();
     }
@@ -2690,8 +2698,7 @@ internal static partial class IdleMemoryCoordinator
     }
 
     // Every resident, non-shareable, unlocked, small private page, as address-ordered runs; and the committed readable
-    // memory walked (to drop freed addresses from the paged-out list), regions that touch as one range. The committed
-    // list is the last scan's own array while nothing changed.
+    // memory walked (to drop freed addresses from the paged-out list), regions that touch as one range.
     private static (MemoryRange[] Resident, MemoryRange[] Committed) FindResidentPrivateRuns()
     {
         const long pageSize = 4096;
@@ -2755,12 +2762,7 @@ internal static partial class IdleMemoryCoordinator
         }
 
         MemoryRange[] residentRuns = ranges.ToArray();
-        MemoryRange[] committedRanges = Volatile.Read(ref _lastCommitted);
-        if (!MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(committed)).SequenceEqual(MemoryMarshal.AsBytes(committedRanges.AsSpan())))
-        {
-            committedRanges = committed.ToArray();
-            Volatile.Write(ref _lastCommitted, committedRanges);
-        }
+        MemoryRange[] committedRanges = committed.ToArray();
 
         // A release after a busy period finds far more runs than a drift check does: that long a list is not kept.
         ranges.Clear();
