@@ -118,6 +118,19 @@ internal static partial class IdleMemoryCoordinator
     // touched only on the UI thread. An idle release pages out every resident private page.
     private static MemoryRange[] _out = [];
 
+    // What FindResidentPrivateRuns works in, kept from scan to scan, and the committed list its last scan returned. The
+    // drift check scans again every time pages come back, and at idle no garbage collection runs: with fresh buffers
+    // and lists at every scan the managed heap grew by about 0.5 MB per scan (idle commit +15 MB within an hour).
+    private static ScanBuffers? _scanBuffers;
+    private static MemoryRange[] _lastCommitted = [];
+
+    private sealed class ScanBuffers
+    {
+        public readonly WorkingSetPage[] Pages = new WorkingSetPage[4096];
+        public readonly List<MemoryRange> Resident = [];
+        public readonly List<MemoryRange> Committed = [];
+    }
+
     // The pages captures use ("capture pages"), as a list of addresses only: they are paged out at every idle release
     // like every other private page. A page that was paged out and is back in the working set when the release after a
     // capture starts (before its own work) was touched by that capture, or by work that runs anyway: it is learned. Why
@@ -2450,27 +2463,62 @@ internal static partial class IdleMemoryCoordinator
         return true;
     }
 
+    // Both inputs address-ordered and non-overlapping; so is the result (ranges that overlap become one). Returns a
+    // itself when b adds nothing to it, which is the usual case at a drift check.
     private static MemoryRange[] UnionRanges(MemoryRange[] a, MemoryRange[] b)
     {
-        MemoryRange[] all = [.. a, .. b];
-        Array.Sort(all, static (x, y) => ((long)x.VirtualAddress).CompareTo((long)y.VirtualAddress));
-        List<MemoryRange> joined = new(all.Length);
-        foreach (MemoryRange range in all)
+        if (IsCoveredBy(b, a)) return a;
+        MemoryRange[] joined = new MemoryRange[MergeRanges(a, b, null)];
+        MergeRanges(a, b, joined);
+        return joined;
+    }
+
+    // Walks a and b together in address order, joining ranges that overlap; writes the result to into (when given) and
+    // returns its length.
+    private static int MergeRanges(MemoryRange[] a, MemoryRange[] b, MemoryRange[]? into)
+    {
+        int i = 0, j = 0, count = 0;
+        long lastStart = 0, lastEnd = 0;
+        while (i < a.Length || j < b.Length)
         {
+            MemoryRange range = j == b.Length || (i < a.Length && (long)a[i].VirtualAddress <= (long)b[j].VirtualAddress) ? a[i++] : b[j++];
             long start = (long)range.VirtualAddress;
             long end = start + (long)range.NumberOfBytes;
-            if (joined.Count > 0 && start < (long)joined[^1].VirtualAddress + (long)joined[^1].NumberOfBytes)
+            if (count > 0 && start < lastEnd)
             {
-                long lastStart = (long)joined[^1].VirtualAddress;
-                long lastEnd = Math.Max(lastStart + (long)joined[^1].NumberOfBytes, end);
-                joined[^1] = new MemoryRange { VirtualAddress = (IntPtr)lastStart, NumberOfBytes = (IntPtr)(lastEnd - lastStart) };
+                lastEnd = Math.Max(lastEnd, end);
             }
             else
             {
-                joined.Add(range);
+                lastStart = start;
+                lastEnd = end;
+                count++;
+            }
+
+            if (into != null)
+            {
+                into[count - 1] = new MemoryRange { VirtualAddress = (IntPtr)lastStart, NumberOfBytes = (IntPtr)(lastEnd - lastStart) };
             }
         }
-        return joined.ToArray();
+        return count;
+    }
+
+    // Whether every range of inner lies inside one range of outer. Both address-ordered and non-overlapping.
+    private static bool IsCoveredBy(MemoryRange[] inner, MemoryRange[] outer)
+    {
+        int j = 0;
+        foreach (MemoryRange range in inner)
+        {
+            long start = (long)range.VirtualAddress;
+            long end = start + (long)range.NumberOfBytes;
+            while (j < outer.Length && (long)outer[j].VirtualAddress + (long)outer[j].NumberOfBytes <= start) j++;
+            if (end <= start || j == outer.Length || (long)outer[j].VirtualAddress > start ||
+                (long)outer[j].VirtualAddress + (long)outer[j].NumberOfBytes < end)
+            {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static void Prefetch(MemoryRange[] ranges)
@@ -2552,6 +2600,14 @@ internal static partial class IdleMemoryCoordinator
     /// </summary>
     private static long UpdateCapturePages(MemoryRange[]? learned, MemoryRange[] committed)
     {
+        if (learned == null)
+        {
+            // Nothing learned and nothing listed was freed (the usual drift check): the list stays as it is.
+            bool unchanged = true;
+            foreach (CapturePageLayer layer in _capturePageLayers) unchanged &= IsCoveredBy(layer.Pages, committed);
+            if (unchanged) return 0;
+        }
+
         int now = learned != null ? ++_learningReleaseCount : _learningReleaseCount;
         List<CapturePageLayer> layers = new(_capturePageLayers.Length + 1);
         long left = 0;
@@ -2607,8 +2663,9 @@ internal static partial class IdleMemoryCoordinator
         return left;
     }
 
-    // Every resident, non-shareable, unlocked, small private page, as address-ordered runs; and every committed readable
-    // region walked (to drop freed addresses from the paged-out list).
+    // Every resident, non-shareable, unlocked, small private page, as address-ordered runs; and the committed readable
+    // memory walked (to drop freed addresses from the paged-out list), regions that touch as one range. The committed
+    // list is the last scan's own array while nothing changed.
     private static (MemoryRange[] Resident, MemoryRange[] Committed) FindResidentPrivateRuns()
     {
         const long pageSize = 4096;
@@ -2616,20 +2673,32 @@ internal static partial class IdleMemoryCoordinator
         const ulong leaveAlone = (1UL << 15) | (1UL << 22) | (1UL << 23); // shareable, locked, large page
         const uint memCommit = 0x1000;
         const uint pageUnreadable = 0x01 | 0x100; // PAGE_NOACCESS | PAGE_GUARD
+        const int keptRuns = 4096;
 
-        List<MemoryRange> ranges = [];
-        List<MemoryRange> committed = [];
+        // Taken for the scan and put back after it: a drift check's scan on a pool thread can overlap a release's.
+        ScanBuffers buffers = Interlocked.Exchange(ref _scanBuffers, null) ?? new ScanBuffers();
+        List<MemoryRange> ranges = buffers.Resident;
+        List<MemoryRange> committed = buffers.Committed;
         int infoSize = Marshal.SizeOf<MemoryBasicInformation>();
         int pageInfoSize = Marshal.SizeOf<WorkingSetPage>();
         IntPtr process = GetCurrentProcess();
-        WorkingSetPage[] pages = new WorkingSetPage[4096];
+        WorkingSetPage[] pages = buffers.Pages;
 
         for (long address = 0; VirtualQuery((IntPtr)address, out MemoryBasicInformation region, (IntPtr)infoSize) != IntPtr.Zero;)
         {
             if (region.State == memCommit && (region.Protect & pageUnreadable) == 0)
             {
                 long end = (long)region.BaseAddress + (long)region.RegionSize;
-                committed.Add(new MemoryRange { VirtualAddress = region.BaseAddress, NumberOfBytes = region.RegionSize });
+                long lastStart = committed.Count > 0 ? (long)committed[^1].VirtualAddress : 0;
+                if (committed.Count > 0 && lastStart + (long)committed[^1].NumberOfBytes == (long)region.BaseAddress)
+                {
+                    committed[^1] = new MemoryRange { VirtualAddress = (IntPtr)lastStart, NumberOfBytes = (IntPtr)(end - lastStart) };
+                }
+                else
+                {
+                    committed.Add(new MemoryRange { VirtualAddress = region.BaseAddress, NumberOfBytes = region.RegionSize });
+                }
+
                 for (long batch = (long)region.BaseAddress; batch < end; batch += pages.Length * pageSize)
                 {
                     int count = (int)Math.Min(pages.Length, (end - batch) / pageSize);
@@ -2659,7 +2728,20 @@ internal static partial class IdleMemoryCoordinator
             address = next;
         }
 
-        return (ranges.ToArray(), committed.ToArray());
+        MemoryRange[] residentRuns = ranges.ToArray();
+        MemoryRange[] committedRanges = Volatile.Read(ref _lastCommitted);
+        if (!MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(committed)).SequenceEqual(MemoryMarshal.AsBytes(committedRanges.AsSpan())))
+        {
+            committedRanges = committed.ToArray();
+            Volatile.Write(ref _lastCommitted, committedRanges);
+        }
+
+        // A release after a busy period finds far more runs than a drift check does: that long a list is not kept.
+        ranges.Clear();
+        committed.Clear();
+        if (ranges.Capacity > keptRuns) ranges.Capacity = keptRuns;
+        Volatile.Write(ref _scanBuffers, buffers);
+        return (residentRuns, committedRanges);
     }
 
     private static long TotalBytes(MemoryRange[] ranges)
@@ -2669,9 +2751,10 @@ internal static partial class IdleMemoryCoordinator
         return total;
     }
 
-    // Both inputs address-ordered and non-overlapping; so is the result.
+    // Both inputs address-ordered and non-overlapping; so is the result. Returns a itself when b cuts nothing from it.
     private static MemoryRange[] IntersectRanges(MemoryRange[] a, MemoryRange[] b)
     {
+        if (IsCoveredBy(a, b)) return a;
         List<MemoryRange> result = [];
         int j = 0;
         foreach (MemoryRange range in a)
