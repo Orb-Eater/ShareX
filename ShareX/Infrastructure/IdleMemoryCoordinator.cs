@@ -52,8 +52,8 @@ namespace ShareX;
 /// <summary>
 /// Quiet-period coordinator that releases ShareX-owned transient caches (Skia resource cache, FastPngWriter
 /// private buffer pool, DXGI desktop duplications/staging textures, and ANGLE D3D11 device trim) after 8 seconds
-/// of inactivity, plus one compacting full collection once enough has been allocated since the last one, without
-/// process-wide working-set eviction or periodic re-eviction.
+/// of inactivity, plus one compacting full collection once enough has been allocated since the last one. It then pages
+/// out every private page of the process, and pages out again while idle whenever the working set has grown back.
 /// </summary>
 internal static partial class IdleMemoryCoordinator
 {
@@ -2347,6 +2347,10 @@ internal static partial class IdleMemoryCoordinator
                     if (!IsDriftWatchCurrent(ticket, token)) return;
                     if (!HasDriftedSince(settled, collections)) continue;
 
+                    // While something holds the page-out back (a fullscreen app in front, an active window), the pages
+                    // are not read either: the next check asks again.
+                    if (!await Dispatcher.UIThread.InvokeAsync(() => CanPageOutAgainOnUi(ticket, token))) continue;
+
                     // Reading every page's state takes about 20 ms: off the UI thread, so a capture hotkey that comes
                     // in meanwhile does not wait for it.
                     var scan = await Task.Run(() => FindResidentPrivateRuns()).ConfigureAwait(false);
@@ -2354,15 +2358,8 @@ internal static partial class IdleMemoryCoordinator
 
                     await Dispatcher.UIThread.InvokeAsync(() =>
                     {
-                        if (!CanReleaseOnUi(ticket, token) || AnyWindowActive() ||
-                            ShareX.Tools.MouseHighlighterManager.IsManuallyActive ||
-                            TryGetTidyWaitReason(out _, out _))
-                        {
-                            return;
-                        }
-
-                        PageOutAgain(scan);
-                        Interlocked.Increment(ref _driftPageOutCount);
+                        if (!CanPageOutAgainOnUi(ticket, token)) return;
+                        if (PageOutAgain(scan)) Interlocked.Increment(ref _driftPageOutCount);
                         collections = GC.CollectionCount(0);
                         pagedOutAgain = true;
                     });
@@ -2388,6 +2385,13 @@ internal static partial class IdleMemoryCoordinator
             cts.Dispose();
         }
     }
+
+    // The idle release's own conditions for paging out, asked again for each extra page-out. UI thread only.
+    private static bool CanPageOutAgainOnUi(long ticket, CancellationToken token) =>
+        CanReleaseOnUi(ticket, token) &&
+        !AnyWindowActive() &&
+        !ShareX.Tools.MouseHighlighterManager.IsManuallyActive &&
+        !TryGetTidyWaitReason(out _, out _);
 
     private static bool IsDriftWatchCurrent(long ticket, CancellationToken token) =>
         !token.IsCancellationRequested &&
@@ -2426,11 +2430,12 @@ internal static partial class IdleMemoryCoordinator
         Volatile.Write(ref _capturePagesForWake, capturePages.Length > 0 ? capturePages : null);
     }
 
-    private static void PageOutAgain((MemoryRange[] Resident, MemoryRange[] Committed) scan)
+    // Returns false when nothing is paged out any more (a capture or other activity took the list meanwhile).
+    private static bool PageOutAgain((MemoryRange[] Resident, MemoryRange[] Committed) scan)
     {
         Dispatcher.UIThread.VerifyAccess();
         MemoryRange[]? earlier = Volatile.Read(ref _pagedOut);
-        if (earlier == null) return;
+        if (earlier == null) return false;
         MemoryRange[] again = PagePrivateDataOut(scan, usedByCapture: null);
         // Published even when nothing new went out: the lists may have dropped freed memory.
         if (Interlocked.CompareExchange(ref _pagedOut, _out, earlier) == earlier)
@@ -2441,6 +2446,8 @@ internal static partial class IdleMemoryCoordinator
         {
             Prefetch(again);
         }
+
+        return true;
     }
 
     private static MemoryRange[] UnionRanges(MemoryRange[] a, MemoryRange[] b)
@@ -2497,7 +2504,9 @@ internal static partial class IdleMemoryCoordinator
     /// <paramref name="usedByCapture"/> (paged-out pages a capture brought back, read at the start of the release that
     /// follows a period with a capture and nothing else), those pages are learned as capture pages first (see
     /// UpdateCapturePages). The bookkeeping, list building and log line all run before the page-out calls, so this
-    /// pass's own work does not bring pages straight back into the working set after they went out. UI thread only.
+    /// pass's own work does not bring pages straight back into the working set after they went out. (The logger writes
+    /// the queued line to its file from a pool thread a moment later; at the passes that log, that brings a few pages
+    /// back.) UI thread only.
     /// </summary>
     private static MemoryRange[] PagePrivateDataOut(
         (MemoryRange[] Resident, MemoryRange[] Committed) scan, MemoryRange[]? usedByCapture, double snapshotMs = 0)
@@ -2522,7 +2531,8 @@ internal static partial class IdleMemoryCoordinator
                 $"{listedBefore / 1048576.0:0.0})" +
                 (learned != null ? $"; the last capture brought back {learnedBytes / 1048576.0:0.0} MB that had been paged out " +
                     $"(reading that took {snapshotMs:0.0} ms)" : "; freed memory left the list") +
-                (leftBytes > 0 ? $"; {leftBytes / 1048576.0:0.0} MB of pages captures no longer touch left the list." : "."));
+                (leftBytes > 0 ? $"; {leftBytes / 1048576.0:0.0} MB left the list (untouched for " +
+                    $"{CapturePageUnusedReleaseLimit} idle releases after captures, or past the {HotSetCapBytes / 1048576} MB cap)." : "."));
         }
 
         foreach (MemoryRange range in resident)
