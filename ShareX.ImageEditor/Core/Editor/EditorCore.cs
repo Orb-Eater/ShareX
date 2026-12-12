@@ -1455,6 +1455,10 @@ public class EditorCore : IDisposable
         InvalidateRequested?.Invoke();
     }
 
+    #endregion
+
+    #region Undo/Redo
+
     /// <summary>
     /// Records one undo step for an in-place annotation edit (such as modifier-drag font scaling)
     /// by temporarily restoring the pre-edit state to snapshot the memento, then reapplying the post-edit state.
@@ -1478,10 +1482,6 @@ public class EditorCore : IDisposable
 
         HistoryChanged?.Invoke();
     }
-
-    #endregion
-
-    #region Undo/Redo
 
     public bool CanUndo => _history?.CanUndo ?? false;
     public bool CanRedo => _history?.CanRedo ?? false;

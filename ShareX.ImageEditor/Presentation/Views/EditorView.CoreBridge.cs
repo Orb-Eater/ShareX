@@ -473,9 +473,15 @@ namespace ShareX.ImageEditor.Presentation.Views
                 }
             }
 
-            if (restoredSelectedShape != null)
+            if (restoredSelectedShape?.Tag is Annotation restoredAnnotation
+                && DataContext is MainViewModel vm
+                && CanRestoreSelectionForCurrentTool(vm, restoredAnnotation))
             {
                 _selectionController.RestoreSelectedShape(restoredSelectedShape);
+            }
+            else if (_editorCore.SelectedAnnotation != null)
+            {
+                _editorCore.Deselect();
             }
 
             RefreshSpotlightOverlay();
@@ -487,6 +493,22 @@ namespace ShareX.ImageEditor.Presentation.Views
 
             // Update HasAnnotations state
             UpdateHasAnnotationsState();
+        }
+
+        private static bool CanRestoreSelectionForCurrentTool(MainViewModel vm, Annotation annotation)
+        {
+            if (!vm.AreHostToolbarToolsActive || vm.IsCanvasSizeModeActive)
+            {
+                return false;
+            }
+
+            return vm.ActiveTool switch
+            {
+                EditorTool.Select => true,
+                EditorTool.Crop or EditorTool.CutOut or EditorTool.Freehand => false,
+                EditorTool.Spotlight => annotation is SpotlightAnnotation,
+                _ => annotation.ToolType == vm.ActiveTool
+            };
         }
 
         private void OnAnnotationOrderChanged()

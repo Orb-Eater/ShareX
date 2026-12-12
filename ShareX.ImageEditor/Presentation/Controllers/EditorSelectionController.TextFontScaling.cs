@@ -105,6 +105,7 @@ public partial class EditorSelectionController
         {
             CommitActiveTextEditors();
             _resizeStartRect = GetLogicalRect(outlinedText);
+            RebindDraggedHandle(handleTag);
         }
 
         CaptureTextFontScaleUndoSnapshot(textAnnotation);
@@ -121,6 +122,19 @@ public partial class EditorSelectionController
         _textFontScaleUndoStartPoint = textAnnotation.StartPoint;
         _textFontScaleUndoEndPoint = textAnnotation.EndPoint;
         _textFontScaleUndoFontSize = textAnnotation.FontSize;
+    }
+
+    private void RebindDraggedHandle(string handleTag)
+    {
+        foreach (var handle in _selectionHandles)
+        {
+            if (handle is Avalonia.Controls.Border border
+                && string.Equals(border.Tag?.ToString(), handleTag, StringComparison.Ordinal))
+            {
+                _draggedHandle = border;
+                return;
+            }
+        }
     }
 
     private void StartTextFontScaleAnchor(TextAnnotation textAnnotation, Point startPoint)
@@ -153,12 +167,20 @@ public partial class EditorSelectionController
 
         if (_textEditorBox != null && ReferenceEquals(_textEditorTarget, outlinedText))
         {
+            bool alreadyResizedBeforeAlt = textAnnotation.StartPoint != _textFontScaleUndoStartPoint
+                || textAnnotation.EndPoint != _textFontScaleUndoEndPoint;
+
             CommitActiveTextEditors();
-            if (!_didTextFontScaleDuringDrag)
+            RebindDraggedHandle(handleTag);
+
+            if (!_didTextFontScaleDuringDrag && !alreadyResizedBeforeAlt)
             {
                 CaptureTextFontScaleUndoSnapshot(textAnnotation);
             }
 
+            _resizeStartRect = GetLogicalRect(outlinedText);
+            _resizeStartPoint = currentPoint;
+            _startPoint = currentPoint;
             _isTextFontScaling = false;
         }
 

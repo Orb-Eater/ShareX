@@ -530,6 +530,8 @@ namespace ShareX.ImageEditor.Presentation.Views
             _parentWindow = TopLevel.GetTopLevel(this) as Window;
             if (_parentWindow != null)
             {
+                _parentWindow.AddHandler(KeyDownEvent, OnParentWindowKeyDownTunnel, RoutingStrategies.Tunnel);
+                _parentWindow.AddHandler(KeyUpEvent, OnParentWindowKeyUpTunnel, RoutingStrategies.Tunnel);
                 _parentWindow.KeyDown += OnKeyDown;
                 _parentWindow.KeyUp += OnKeyUp;
                 _parentWindow.Activated += OnWindowActivated;
@@ -1380,6 +1382,22 @@ namespace ShareX.ImageEditor.Presentation.Views
             }
         }
 
+        private void OnParentWindowKeyDownTunnel(object? sender, KeyEventArgs e)
+        {
+            if (_selectionController.TryConsumeModifierKeyDuringHandleDrag(e.Key, isKeyUp: false))
+            {
+                e.Handled = true;
+            }
+        }
+
+        private void OnParentWindowKeyUpTunnel(object? sender, KeyEventArgs e)
+        {
+            if (_selectionController.TryConsumeModifierKeyDuringHandleDrag(e.Key, isKeyUp: true))
+            {
+                e.Handled = true;
+            }
+        }
+
         private void OnKeyDown(object? sender, KeyEventArgs e)
         {
             _inputController.OnKeyDown(sender ?? this, e);
@@ -1389,12 +1407,6 @@ namespace ShareX.ImageEditor.Presentation.Views
 
             // Skip shortcuts when a modal dialog is open (e.g. emoji picker search box)
             if (DataContext is MainViewModel { IsModalOpen: true }) return;
-
-            if (_selectionController.TryConsumeModifierKeyDuringHandleDrag(e.Key, isKeyUp: false))
-            {
-                e.Handled = true;
-                return;
-            }
 
             if (HandleEasterEggKeyDown(e)) return;
 
@@ -1578,12 +1590,6 @@ namespace ShareX.ImageEditor.Presentation.Views
 
             // Skip shortcuts when the user is typing in a text field
             if (e.Source is TextBox || _parentWindow?.FocusManager?.GetFocusedElement() is TextBox) return;
-
-            if (_selectionController.TryConsumeModifierKeyDuringHandleDrag(e.Key, isKeyUp: true))
-            {
-                e.Handled = true;
-                return;
-            }
 
             if (e.Key is Key.LeftCtrl or Key.RightCtrl && !_inputController.IsDrawingActive)
             {
