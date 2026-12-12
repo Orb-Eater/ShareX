@@ -447,6 +447,8 @@ namespace ShareX.ImageEditor.Presentation.Views
         private void OnAnnotationsRestored()
         {
             if (_workspaceDisposed) return;
+            Guid? restoredSelectedId = _editorCore.SelectedAnnotation?.Id;
+            _selectionController.DiscardPendingDragState();
             // Fully rebuild annotation layer from Core state
             // 1. Clear current UI annotations
             var canvas = this.FindControl<Canvas>("AnnotationCanvas");
@@ -456,6 +458,7 @@ namespace ShareX.ImageEditor.Presentation.Views
             _selectionController.ClearSelection();
 
             // 2. Re-create UI for all vector annotations in Core
+            Control? restoredSelectedShape = null;
             foreach (var annotation in _editorCore.Annotations)
             {
                 // Only create UI for vector annotations (Hybrid model)
@@ -463,8 +466,16 @@ namespace ShareX.ImageEditor.Presentation.Views
                 if (shape != null)
                 {
                     canvas.Children.Add(shape);
-
+                    if (restoredSelectedId.HasValue && annotation.Id == restoredSelectedId.Value)
+                    {
+                        restoredSelectedShape = shape;
+                    }
                 }
+            }
+
+            if (restoredSelectedShape != null)
+            {
+                _selectionController.RestoreSelectedShape(restoredSelectedShape);
             }
 
             RefreshSpotlightOverlay();
