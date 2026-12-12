@@ -96,12 +96,17 @@ public partial class EditorSelectionController
     {
         CommitTextFontScaleHistoryIfNeeded();
         var wasSelected = _selectedShape != null;
+        var wasInteracting = IsSelectionInteractionActive();
         _selectedShape = null;
         _isDraggingHandle = false;
         _draggedHandle = null;
         _isDraggingShape = false;
         _pendingEmojiExactRender = false;
         ResetTextFontScaleDragState();
+        if (wasInteracting)
+        {
+            UpdateCanvasCursorForSelectionInteraction();
+        }
         UpdateBoundsObserver(); // Clear observer
         ClearHoverOutline();
         UpdateSelectionHandles();
@@ -627,6 +632,7 @@ public partial class EditorSelectionController
             return;
         }
 
+        // Alt takes precedence over Shift when both are held on a Text resize handle, scaling the font proportionally.
         if (TryHandleTextFontScaleResize(currentPoint, handleTag, isAltHeld))
         {
             return;

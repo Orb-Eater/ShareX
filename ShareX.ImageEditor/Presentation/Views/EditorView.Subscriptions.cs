@@ -117,6 +117,8 @@ namespace ShareX.ImageEditor.Presentation.Views
         {
             if (_parentWindow == null) return;
 
+            _parentWindow.RemoveHandler(KeyDownEvent, OnParentWindowKeyDownTunnel);
+            _parentWindow.RemoveHandler(KeyUpEvent, OnParentWindowKeyUpTunnel);
             _parentWindow.KeyDown -= OnKeyDown;
             _parentWindow.KeyUp -= OnKeyUp;
             _parentWindow.Activated -= OnWindowActivated;

@@ -98,13 +98,23 @@ namespace ShareX.ImageEditor.Presentation.Views
         private void RunScheduledAutoExpand()
         {
             _autoExpandScheduled = false;
-            var targets = _pendingAutoExpandAnnotations.ToList();
-            _pendingAutoExpandAnnotations.Clear();
 
-            if (_workspaceDisposed || targets.Count == 0)
+            if (_workspaceDisposed || _pendingAutoExpandAnnotations.Count == 0)
+            {
+                _pendingAutoExpandAnnotations.Clear();
+                return;
+            }
+
+            // Defer auto-expand while a handle or shape drag is active so committing an inline editor
+            // mid-drag cannot rebuild annotations, clear drag state, or inject an undo step mid-drag.
+            // OnPointerReleased schedules auto-expand once the drag completes.
+            if (_selectionController.IsInteractionActive)
             {
                 return;
             }
+
+            var targets = _pendingAutoExpandAnnotations.ToList();
+            _pendingAutoExpandAnnotations.Clear();
 
             // Text is still being typed: the live expansion handles it, the final fit happens on commit.
             if (_editorCore.IsLiveCanvasExpansionActive)

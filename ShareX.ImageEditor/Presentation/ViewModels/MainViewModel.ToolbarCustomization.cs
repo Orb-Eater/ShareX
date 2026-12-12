@@ -37,6 +37,9 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
         private bool _hostToolbarToolsActive = true;
         private string? _activeHostToolbarItemId;
 
+        /// <summary>False when a host (such as Region Capture) is using its own non-annotation tool.</summary>
+        internal bool AreHostToolbarToolsActive => _hostToolbarToolsActive;
+
         // One editor in ten shows sunglasses for the emoji tool.
         private readonly string _emojiToolIcon = Random.Shared.Next(10) == 0 ? EditorIcons.ToolEmojiSunglasses : EditorIcons.ToolEmoji;
 
