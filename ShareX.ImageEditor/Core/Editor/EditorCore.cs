@@ -1520,6 +1520,30 @@ public class EditorCore : IDisposable
         InvalidateRequested?.Invoke();
     }
 
+    /// <summary>
+    /// Records one undo step for an in-place annotation edit (such as modifier-drag font scaling)
+    /// by temporarily restoring the pre-edit state to snapshot the memento, then reapplying the post-edit state.
+    /// </summary>
+    internal void RecordAnnotationStateChange(Annotation annotation, Action restoreBefore, Action reapplyAfter)
+    {
+        if (annotation == null || !_annotations.Contains(annotation))
+        {
+            return;
+        }
+
+        restoreBefore();
+        try
+        {
+            _history.CreateAnnotationsMemento(force: true);
+        }
+        finally
+        {
+            reapplyAfter();
+        }
+
+        HistoryChanged?.Invoke();
+    }
+
     #endregion
 
     #region Undo/Redo

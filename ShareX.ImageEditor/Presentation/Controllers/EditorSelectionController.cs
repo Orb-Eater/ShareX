@@ -94,12 +94,14 @@ public partial class EditorSelectionController
 
     public void ClearSelection()
     {
+        CommitTextFontScaleHistoryIfNeeded();
         var wasSelected = _selectedShape != null;
         _selectedShape = null;
         _isDraggingHandle = false;
         _draggedHandle = null;
         _isDraggingShape = false;
         _pendingEmojiExactRender = false;
+        ResetTextFontScaleDragState();
         UpdateBoundsObserver(); // Clear observer
         ClearHoverOutline();
         UpdateSelectionHandles();
@@ -115,6 +117,16 @@ public partial class EditorSelectionController
     }
 
     public void SetSelectedShape(Control shape)
+    {
+        SelectShapeCore(shape, autoOpenSpeechBalloonEditor: true);
+    }
+
+    internal void RestoreSelectedShape(Control shape)
+    {
+        SelectShapeCore(shape, autoOpenSpeechBalloonEditor: false);
+    }
+
+    private void SelectShapeCore(Control shape, bool autoOpenSpeechBalloonEditor)
     {
         var wasNull = _selectedShape == null;
         _selectedShape = shape;
@@ -138,7 +150,7 @@ public partial class EditorSelectionController
         }
 
         // Auto-enter text edit mode for speech balloon
-        if (shape is SpeechBalloonControl balloonControl)
+        if (autoOpenSpeechBalloonEditor && shape is SpeechBalloonControl balloonControl)
         {
             var canvas = _view.FindControl<Canvas>("AnnotationCanvas");
             if (canvas != null)
@@ -184,6 +196,7 @@ public partial class EditorSelectionController
                 _startPoint = point; // Capture start for resize delta
                 _resizeStartPoint = point;
                 _resizeStartRect = _selectedShape != null ? GetLogicalRect(_selectedShape) : default;
+                BeginTextFontScaleDragTracking(point, handleSource.Tag?.ToString(), e.KeyModifiers.HasFlag(TextFontScaleModifier));
                 _view.BeginInteractionCursorCapture(e.Pointer, CursorAssetLoader.CustomCursorKind.ClosedHand);
                 e.Handled = true;
                 return true;
@@ -412,7 +425,10 @@ public partial class EditorSelectionController
         {
             UpdateCanvasCursorForSelectionInteraction();
             RefreshSelectionHandleCursors();
-            HandleResize(currentPoint, e.KeyModifiers.HasFlag(KeyModifiers.Shift));
+            HandleResize(
+                currentPoint,
+                e.KeyModifiers.HasFlag(KeyModifiers.Shift),
+                e.KeyModifiers.HasFlag(TextFontScaleModifier));
             e.Handled = true;
             return true;
         }
@@ -479,9 +495,13 @@ public partial class EditorSelectionController
 
         if (_isDraggingHandle)
         {
+            bool suppressNextAltKeyUp = _selectedShape is OutlinedTextControl
+                && e.KeyModifiers.HasFlag(TextFontScaleModifier);
             FinalizeEmojiInteractiveRender();
+            CommitTextFontScaleHistoryIfNeeded();
             _isDraggingHandle = false;
             _draggedHandle = null;
+            ResetTextFontScaleDragState(suppressNextAltKeyUp: suppressNextAltKeyUp);
             UpdateCanvasCursorForSelectionInteraction();
             RefreshSelectionHandleCursors();
             e.Pointer.Capture(null);
@@ -515,7 +535,7 @@ public partial class EditorSelectionController
         return false;
     }
 
-    private void HandleResize(Point currentPoint, bool isShiftHeld = false)
+    private void HandleResize(Point currentPoint, bool isShiftHeld = false, bool isAltHeld = false)
     {
         if (_selectedShape == null || _draggedHandle == null)
         {
@@ -604,6 +624,11 @@ public partial class EditorSelectionController
             ApplyRotationToSelectedShape(currentPoint, rotatableAnnotation, isShiftHeld);
             _startPoint = currentPoint;
             UpdateSelectionHandles();
+            return;
+        }
+
+        if (TryHandleTextFontScaleResize(currentPoint, handleTag, isAltHeld))
+        {
             return;
         }
 

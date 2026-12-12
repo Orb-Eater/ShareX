@@ -1716,6 +1716,12 @@ namespace ShareX.ImageEditor.Presentation.Views
             // Skip shortcuts when a modal dialog is open (e.g. emoji picker search box)
             if (DataContext is MainViewModel { IsModalOpen: true }) return;
 
+            if (_selectionController.TryConsumeModifierKeyDuringHandleDrag(e.Key, isKeyUp: false))
+            {
+                e.Handled = true;
+                return;
+            }
+
             if (HandleEasterEggKeyDown(e)) return;
 
             if (e.KeyModifiers.HasFlag(KeyModifiers.Control) && !_inputController.IsDrawingActive)
@@ -1898,6 +1904,12 @@ namespace ShareX.ImageEditor.Presentation.Views
 
             // Skip shortcuts when the user is typing in a text field
             if (e.Source is TextBox || _parentWindow?.FocusManager?.GetFocusedElement() is TextBox) return;
+
+            if (_selectionController.TryConsumeModifierKeyDuringHandleDrag(e.Key, isKeyUp: true))
+            {
+                e.Handled = true;
+                return;
+            }
 
             if (e.Key is Key.LeftCtrl or Key.RightCtrl && !_inputController.IsDrawingActive)
             {
