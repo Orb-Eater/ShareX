@@ -170,10 +170,10 @@ public partial class EditorSelectionController
             bool alreadyResizedBeforeAlt = textAnnotation.StartPoint != _textFontScaleUndoStartPoint
                 || textAnnotation.EndPoint != _textFontScaleUndoEndPoint;
 
-            CommitActiveTextEditors();
+            bool textChanged = CommitActiveTextEditors();
             RebindDraggedHandle(handleTag);
 
-            if (!_didTextFontScaleDuringDrag && !alreadyResizedBeforeAlt)
+            if (!_didTextFontScaleDuringDrag && (textChanged || !alreadyResizedBeforeAlt))
             {
                 CaptureTextFontScaleUndoSnapshot(textAnnotation);
             }

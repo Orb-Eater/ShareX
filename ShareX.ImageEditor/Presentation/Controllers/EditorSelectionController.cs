@@ -106,6 +106,7 @@ public partial class EditorSelectionController
         if (wasInteracting)
         {
             UpdateCanvasCursorForSelectionInteraction();
+            _view.ResumeDeferredAutoExpandIfNeeded();
         }
         UpdateBoundsObserver(); // Clear observer
         ClearHoverOutline();

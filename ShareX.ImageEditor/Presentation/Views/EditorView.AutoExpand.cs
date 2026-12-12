@@ -95,6 +95,17 @@ namespace ShareX.ImageEditor.Presentation.Views
             }
         }
 
+        internal void ResumeDeferredAutoExpandIfNeeded()
+        {
+            if (_workspaceDisposed || _autoExpandScheduled || _pendingAutoExpandAnnotations.Count == 0)
+            {
+                return;
+            }
+
+            _autoExpandScheduled = true;
+            Dispatcher.UIThread.Post(RunScheduledAutoExpand, DispatcherPriority.Background);
+        }
+
         private void RunScheduledAutoExpand()
         {
             _autoExpandScheduled = false;
