@@ -1381,6 +1381,7 @@ namespace ShareX.ImageEditor.Presentation.Views
                 vm.SelectedAnnotation = null;
                 vm.UpdateCoreHistoryState(false, false);
                 vm.DismissNotification();
+                _selectionController.DiscardPendingDragState();
                 return;
             }
 
