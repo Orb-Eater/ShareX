@@ -732,7 +732,7 @@ internal static partial class IdleMemoryCoordinator
     {
         if (ReferenceEquals(window, _activeJanitorWindow)) return;
         UntrackLiveWindow(window);
-        if (HoldsImage(window))
+        if (HoldsImage(window) && !IsAutoHideSweepInProgress)
         {
             Schedule();
         }

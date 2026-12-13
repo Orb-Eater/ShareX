@@ -205,6 +205,12 @@
                                     </Grid>
                                     <CheckBox Classes="setting" Content="{x:Static res:Strings.ApplicationSettingsWindow_ShowTrayIcon}" IsChecked="{Binding ShowTray, Mode=TwoWay}"/>
                                     <CheckBox Classes="setting" Content="{x:Static res:Strings.ApplicationSettingsWindow_MinimizeToTrayOnStart}" IsEnabled="{Binding SilentRunEnabled}" IsChecked="{Binding SilentRun, Mode=TwoWay}"/>
+                                    <CheckBox Classes="setting" Content="{x:Static res:Strings.ApplicationSettingsWindow_AutoHideIdleWindows}" IsChecked="{Binding AutoHideIdleWindows, Mode=TwoWay}"/>
+                                    <Grid ColumnDefinitions="220,*" ColumnSpacing="8" Margin="24,0,0,0" IsEnabled="{Binding AutoHideIdleWindows}">
+                                        <TextBlock Text="{x:Static res:Strings.ApplicationSettingsWindow_AutoHideIdleWindowsMinutesLabel}" VerticalAlignment="Center" FontWeight="Normal"/>
+                                        <NumericUpDown Grid.Column="1" Classes="form-control" Minimum="1" Maximum="1440" Increment="1" FormatString="0" Value="{Binding AutoHideIdleWindowsMinutes, Mode=TwoWay}"/>
+                                    </Grid>
+                                    <TextBlock Classes="hint" Margin="24,0,0,2" Text="{x:Static res:Strings.ApplicationSettingsWindow_AutoHideIdleWindowsHint}"/>
                                     <CheckBox Classes="setting" Content="{x:Static res:Strings.ApplicationSettingsWindow_ShowProgressInTrayIcon}" IsChecked="{Binding TrayIconProgressEnabled, Mode=TwoWay}"/>
                                     <CheckBox Classes="setting" Content="{x:Static res:Strings.ApplicationSettingsWindow_ShowProgressInTaskbarButton}" IsEnabled="{Binding TaskbarProgressSupported}" IsChecked="{Binding TaskbarProgressEnabled, Mode=TwoWay}"/>
                                     <CheckBox Classes="setting" Content="{x:Static res:Strings.ApplicationSettingsWindow_UseWhiteShareXIcon}" IsChecked="{Binding UseWhiteShareXIcon, Mode=TwoWay}"/>

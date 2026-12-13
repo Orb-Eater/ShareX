@@ -46,6 +46,11 @@ namespace ShareX.ImageEditor.Presentation.Views
         private bool _allowClose;
         private bool _autoSizePending;
 
+        public bool HasUnsavedChanges =>
+            _viewModel.IsDirty ||
+            _viewModel.IsModalOpen ||
+            _viewModel.UseContinueWorkflow;
+
         public EditorWindow() : this(null)
         {
         }

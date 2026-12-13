@@ -452,6 +452,8 @@ internal static partial class IdleMemoryCoordinator
     }
 
     // Stubs filled in by the opt-in auto-hide feature (separate commit).
+    private static int _autoHideSweepInProgress;
+    private static bool IsAutoHideSweepInProgress => Volatile.Read(ref _autoHideSweepInProgress) != 0;
     static partial void OnWindowActivityForAutoHide();
     static partial void EvaluateAutoHideTimerOnUi(long ticket);
     static partial void ResetAutoHideForTesting();
