@@ -96,7 +96,7 @@ public sealed partial class PhotoEditorWindow
         Activate();
     }
 
-    public bool HasUnsavedChanges => IsBusy || _views.Any(v => v.Document.IsDirty);
+    public bool HasUnsavedChanges => IsBusy || IsTextEditing || TaskDocument != null || _views.Any(v => v.Document.IsDirty);
 
     // ------------------------------------------------------------------ closing
 

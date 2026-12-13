@@ -36,9 +36,11 @@ using ShareX.PixelEditor.UI;
 using ShareX.ScreenCaptureLib;
 using ShareX.ScreenCaptureLib.Presentation.RegionCapture;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -59,10 +61,18 @@ internal static partial class IdleMemoryCoordinator
     internal static int AutoClosedWindowCount => Volatile.Read(ref _autoClosedWindowCount);
 
     private static long _autoHideTicket;
+    private static bool _autoHideFullscreenSeen;
+    private static long? _autoHideFullscreenGoneAt;
     private static int _autoHiddenWindowCount;
     private static int _autoClosedWindowCount;
+
     private static readonly FieldInfo? ScrollingWindowServiceField =
         typeof(ScrollingCaptureWindow).GetField("_service", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? ScrollingWindowCaptureOpField =
+        typeof(ScrollingCaptureWindow).GetField("_captureOperation", BindingFlags.Instance | BindingFlags.NonPublic);
+
+    private static readonly string[] BusyBoolPropertyNames = ["IsBusy", "IsEncoding", "IsWorking", "IsProcessing", "IsRunning"];
+    private static readonly ConcurrentDictionary<Type, PropertyInfo[]> BusyBoolPropertyCache = new();
 
     internal static void NotifyAutoHideSettingsChanged()
     {
@@ -71,6 +81,8 @@ internal static partial class IdleMemoryCoordinator
         {
             previous = TakeAutoHideCtsLocked();
             _autoHideTicket = 0;
+            _autoHideFullscreenSeen = false;
+            _autoHideFullscreenGoneAt = null;
         }
         CancelQuietly(previous);
         QueueUnfocusedWindowCheck();
@@ -78,7 +90,11 @@ internal static partial class IdleMemoryCoordinator
 
     static partial void OnWindowActivityForAutoHide()
     {
-        // Window activation already cancels _autoHideCtsField via CancelUnfocusedWindowMonitors.
+        lock (Sync)
+        {
+            _autoHideFullscreenSeen = false;
+            _autoHideFullscreenGoneAt = null;
+        }
     }
 
     static partial void ResetAutoHideForTesting()
@@ -90,6 +106,8 @@ internal static partial class IdleMemoryCoordinator
         lock (Sync)
         {
             _autoHideTicket = 0;
+            _autoHideFullscreenSeen = false;
+            _autoHideFullscreenGoneAt = null;
         }
     }
 
@@ -102,6 +120,8 @@ internal static partial class IdleMemoryCoordinator
             {
                 previous = TakeAutoHideCtsLocked();
                 _autoHideTicket = 0;
+                _autoHideFullscreenSeen = false;
+                _autoHideFullscreenGoneAt = null;
             }
             CancelQuietly(previous);
             return;
@@ -112,7 +132,7 @@ internal static partial class IdleMemoryCoordinator
             return;
         }
 
-        ArmAutoHideTimer(ticket, GetAutoHideDelayMilliseconds(), forceRearm: false);
+        ArmAutoHideTimer(ticket, GetAutoHideDelayMilliseconds(), resetFullscreenState: true);
     }
 
     private static bool IsAutoHideEnabled()
@@ -163,7 +183,7 @@ internal static partial class IdleMemoryCoordinator
         }
     }
 
-    private static void ArmAutoHideTimer(long ticket, int delayMs, bool forceRearm)
+    private static void ArmAutoHideTimer(long ticket, int delayMs, bool resetFullscreenState)
     {
         CancellationTokenSource? previous;
         CancellationTokenSource cts;
@@ -176,9 +196,15 @@ internal static partial class IdleMemoryCoordinator
                 return;
             }
 
-            if (!forceRearm && _autoHideCtsField != null && _autoHideTicket == ticket)
+            if (resetFullscreenState && _autoHideCtsField != null && _autoHideTicket == ticket)
             {
                 return;
+            }
+
+            if (resetFullscreenState)
+            {
+                _autoHideFullscreenSeen = false;
+                _autoHideFullscreenGoneAt = null;
             }
 
             cts = new CancellationTokenSource();
@@ -257,7 +283,26 @@ internal static partial class IdleMemoryCoordinator
 
         if (IsForegroundFullscreenForTidy())
         {
-            ArmAutoHideTimer(ticket, Math.Max(0, TidyRetryDelayMilliseconds), forceRearm: true);
+            lock (Sync)
+            {
+                if (ticket == Volatile.Read(ref _ticket))
+                {
+                    _autoHideFullscreenSeen = true;
+                    _autoHideFullscreenGoneAt = null;
+                }
+            }
+
+            ArmAutoHideTimer(ticket, Math.Max(0, TidyRetryDelayMilliseconds), resetFullscreenState: false);
+            return;
+        }
+
+        long settleLeftMs = AutoHideFullscreenSettleLeftMilliseconds(ticket);
+        if (settleLeftMs > 0)
+        {
+            ArmAutoHideTimer(
+                ticket,
+                (int)Math.Min(settleLeftMs, Math.Max(1, FullscreenSettleCheckMilliseconds)),
+                resetFullscreenState: false);
             return;
         }
 
@@ -277,11 +322,14 @@ internal static partial class IdleMemoryCoordinator
             foreach (Window window in snapshot)
             {
                 if (token.IsCancellationRequested ||
+                    ticket != Volatile.Read(ref _ticket) ||
                     Volatile.Read(ref _shutdown) != 0 ||
                     ApplicationLifecycle.IsClosing ||
                     AnyWindowActive() ||
                     TaskManager.IsBusy ||
-                    RegionCaptureIntegration.IsCaptureInFlight)
+                    RegionCaptureIntegration.IsCaptureInFlight ||
+                    RegionCaptureIntegration.ActiveWindowCount > 0 ||
+                    ScreenRecordManager.IsRecording)
                 {
                     break;
                 }
@@ -292,8 +340,11 @@ internal static partial class IdleMemoryCoordinator
                     try
                     {
                         mainWindow.HideToTray();
-                        hiddenCount++;
-                        Interlocked.Increment(ref _autoHiddenWindowCount);
+                        if (!mainWindow.IsVisible)
+                        {
+                            hiddenCount++;
+                            Interlocked.Increment(ref _autoHiddenWindowCount);
+                        }
                     }
                     catch (Exception ex)
                     {
@@ -305,8 +356,11 @@ internal static partial class IdleMemoryCoordinator
                     try
                     {
                         window.Close();
-                        closedCount++;
-                        Interlocked.Increment(ref _autoClosedWindowCount);
+                        if (!window.IsVisible)
+                        {
+                            closedCount++;
+                            Interlocked.Increment(ref _autoClosedWindowCount);
+                        }
                     }
                     catch (Exception ex)
                     {
@@ -324,6 +378,22 @@ internal static partial class IdleMemoryCoordinator
         {
             DebugHelper.WriteLine($"Idle window cleanup: hid {hiddenCount} main window(s) to tray, closed {closedCount} clean unfocused window(s).");
             Schedule();
+        }
+    }
+
+    private static long AutoHideFullscreenSettleLeftMilliseconds(long ticket)
+    {
+        lock (Sync)
+        {
+            if (ticket != Volatile.Read(ref _ticket) || !_autoHideFullscreenSeen)
+            {
+                return 0;
+            }
+
+            long now = Environment.TickCount64;
+            _autoHideFullscreenGoneAt ??= now;
+            long left = FullscreenSettleMilliseconds - (now - _autoHideFullscreenGoneAt.Value);
+            return left > 0 ? left : 0;
         }
     }
 
@@ -366,6 +436,17 @@ internal static partial class IdleMemoryCoordinator
             return IdleWindowAutoHideAction.Skip;
         }
 
+        // Native Win32 modals (file/folder pickers, print dialogs, native message boxes) disable the owner HWND
+        // without changing Avalonia's managed IsEnabled or OwnedWindows.
+        if (OperatingSystem.IsWindows())
+        {
+            IntPtr hwnd = window.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+            if (hwnd != IntPtr.Zero && !IsWindowEnabledNative(hwnd))
+            {
+                return IdleWindowAutoHideAction.Skip;
+            }
+        }
+
         for (int i = 0; i < allWindows.Count; i++)
         {
             Window other = allWindows[i];
@@ -377,7 +458,7 @@ internal static partial class IdleMemoryCoordinator
 
         string typeName = window.GetType().Name;
 
-        // Always keep pinned images, active capture/recording/persistent overlays, and modal/confirmation dialogs open.
+        // Always keep pinned images, active capture/recording/persistent overlays, and modal/confirmation/prompt dialogs open.
         if (IsProtectedFromAutoHide(typeName))
         {
             return IdleWindowAutoHideAction.Skip;
@@ -408,6 +489,12 @@ internal static partial class IdleMemoryCoordinator
             return showTray ? IdleWindowAutoHideAction.HideToTray : IdleWindowAutoHideAction.Skip;
         }
 
+        // Skip any tool window currently running a background operation (e.g. FFmpeg encoding/converting/trimming).
+        if (IsWindowOrViewModelBusy(window))
+        {
+            return IdleWindowAutoHideAction.Skip;
+        }
+
         return IdleWindowAutoHideAction.Close;
     }
 
@@ -417,7 +504,7 @@ internal static partial class IdleMemoryCoordinator
         "ActionsToolbarWindow" or
         "DragDropUploadWindow" or
         "AutoCaptureWindow" or
-        // Active capture & recording overlays
+        // Active capture & recording overlays and screen measurement tools
         "RegionCaptureWindow" or
         "RegionCaptureTransparentWindow" or
         "ScrollingCaptureRegionWindow" or
@@ -425,8 +512,9 @@ internal static partial class IdleMemoryCoordinator
         "ScreenRecorderBarWindow" or
         "ScreenColorPickerWindow" or
         "RulerWindow" or
+        "ClassicRulerWindow" or
         "NotificationWindow" or
-        // Modal, confirmation, auth, downloader, and interactive prompt dialogs
+        // Modal, confirmation, auth, downloader, upload-input, print, and interactive prompt dialogs
         "MessageBoxWindow" or
         "InputBoxWindow" or
         "ErrorWindow" or
@@ -440,6 +528,15 @@ internal static partial class IdleMemoryCoordinator
         "ImageEffectsConfirmationWindow" or
         "AfterCaptureWindow" or
         "BeforeUploadWindow" or
+        "TextUploadWindow" or
+        "URLUploadWindow" or
+        "ShortenURLWindow" or
+        "ClipboardUploadWindow" or
+        "EmailWindow" or
+        "PrintWindow" or
+        "PrintPreviewWindow" or
+        "ParserSelectWindow" or
+        "YouTubeVideoOptionsWindow" or
         "QuickTaskMenuEditorWindow" or
         "ActionsToolbarEditorWindow" or
         "StartScreenWindow";
@@ -448,6 +545,11 @@ internal static partial class IdleMemoryCoordinator
     {
         try
         {
+            if (ScrollingWindowCaptureOpField?.GetValue(window) is true)
+            {
+                return true;
+            }
+
             if (ScrollingWindowServiceField?.GetValue(window) is ScrollingCaptureService service)
             {
                 return service.IsCapturing;
@@ -459,4 +561,39 @@ internal static partial class IdleMemoryCoordinator
 
         return false;
     }
+
+    private static bool IsWindowOrViewModelBusy(Window window)
+    {
+        return HasActiveBusyFlag(window) || (window.DataContext != null && HasActiveBusyFlag(window.DataContext));
+    }
+
+    private static bool HasActiveBusyFlag(object target)
+    {
+        PropertyInfo[] props = BusyBoolPropertyCache.GetOrAdd(target.GetType(), static t =>
+            BusyBoolPropertyNames
+                .Select(name => t.GetProperty(name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+                .Where(p => p != null && p.PropertyType == typeof(bool) && p.GetIndexParameters().Length == 0)
+                .Cast<PropertyInfo>()
+                .ToArray());
+
+        for (int i = 0; i < props.Length; i++)
+        {
+            try
+            {
+                if (props[i].GetValue(target) is true)
+                {
+                    return true;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        return false;
+    }
+
+    [DllImport("user32.dll", EntryPoint = "IsWindowEnabled")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsWindowEnabledNative(IntPtr hWnd);
 }

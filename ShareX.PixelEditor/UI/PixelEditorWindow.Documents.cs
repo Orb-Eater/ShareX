@@ -226,7 +226,7 @@ public sealed partial class PixelEditorWindow
         Activate();
     }
 
-    public bool HasUnsavedChanges => IsBusy || _views.Any(v => v.Sprite.IsDirty);
+    public bool HasUnsavedChanges => IsBusy || Floating != null || Tools.Active.HasPendingEdit || _views.Any(v => v.Sprite.IsDirty);
 
     private async void OnClosing(object? sender, WindowClosingEventArgs e)
     {
