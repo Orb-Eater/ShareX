@@ -123,6 +123,13 @@ public partial class TaskSettingsWindow : Window
             () => RegionCaptureToolbar.CreateItems());
     }
 
+    /// <summary>An in-window editor is open (its edits are kept only on Save): the idle auto-hide leaves the window open.</summary>
+    internal bool HasOpenEditor =>
+        ToolbarEditorOverlay.IsVisible ||
+        ActionEditorOverlay.IsVisible ||
+        WatchFolderEditorOverlay.IsVisible ||
+        NotificationButtonsEditorOverlay.IsVisible;
+
     private void ShowToolbarEditor(
         IReadOnlyList<ToolbarCustomizationItemViewModel> sourceItems,
         Action<List<ImageEditorToolbarItemOptions>> saved,
