@@ -49,15 +49,28 @@ internal static partial class IdleMemoryCoordinator
     internal static int UnfocusedWindowReleaseDelayMilliseconds { get; set; } = DefaultUnfocusedWindowReleaseDelayMilliseconds;
     internal static int UnfocusedWindowPageOutCount => Volatile.Read(ref _unfocusedWindowPageOutCount);
     internal static bool HasPagedOutMemory => Volatile.Read(ref _pagedOut) != null;
+    // Test seam: posts the unfocused-window check instead of the UI dispatcher (null in use).
+    internal static Action<Action>? UnfocusedWindowCheckPostOverride { get; set; }
 
     private static readonly ConditionalWeakTable<Window, WindowFocusSubscription> WindowFocusSubscriptions = new();
+    private static readonly ConditionalWeakTable<Window, object> HelperWindows = new();
+    private static readonly object HelperWindowMarker = new();
     private static CancellationTokenSource? _unfocusedReleaseCts;
     private static long _unfocusedReleaseTicket;
+    // The idle release that comes back once the last ShareX window has gone, after the settle after a fullscreen window.
+    private static CancellationTokenSource? _releaseAfterSettleCts;
+    private static long _releaseAfterSettleTicket;
     private static long _lastPagedOutTicket;
+    // The idle period in which a ShareX window took focus (and maybe stopped the release): when the last one goes, the
+    // release comes back by itself. -1: none (idle periods count from 0).
+    private static long _windowFocusTicket = -1;
+    // The idle period in which the unfocused-window release stopped looking because a mouse hook stayed installed past
+    // its retry limit: removing the hooks looks again. -1: none.
+    private static long _unfocusedHookGaveUpTicket = -1;
+    // A context loss in this idle period started no new one because a window wait held a fullscreen wait (under Sync).
+    private static bool _contextLossHeldByWindowWait;
     private static int _unfocusedCheckQueued;
     private static int _unfocusedWindowPageOutCount;
-    private static bool _unfocusedFullscreenSeen;
-    private static long? _unfocusedFullscreenGoneAt;
     private static int _unfocusedMouseHookRetryAttempt;
 
     private sealed class WindowFocusSubscription
@@ -66,14 +79,54 @@ internal static partial class IdleMemoryCoordinator
         public EventHandler? DeactivatedHandler;
     }
 
+    // The timers that watch open ShareX windows (and the quiet GPU recheck for image windows, which a new idle period ends
+    // with them), taken under Sync and cancelled after it.
+    private readonly struct WindowWatchTimers
+    {
+        public CancellationTokenSource? UnfocusedRelease { get; init; }
+        public CancellationTokenSource? AutoHide { get; init; }
+        public CancellationTokenSource? ReleaseAfterSettle { get; init; }
+        public CancellationTokenSource? QuietRecheck { get; init; }
+
+        public void Cancel()
+        {
+            CancelQuietly(UnfocusedRelease);
+            CancelQuietly(AutoHide);
+            CancelQuietly(ReleaseAfterSettle);
+            CancelQuietly(QuietRecheck);
+        }
+    }
+
     private static bool IsCaptureOverlayOrToast(Window window) => window.GetType().Name is
         "RegionCaptureWindow" or "RegionCaptureTransparentWindow" or "ScrollingCaptureRegionWindow" or "NotificationWindow";
 
+    /// <summary>
+    /// Leaves a helper window ShareX opens for itself (the tray menu's invisible anchor) out of the watch on open ShareX
+    /// windows: its focus is not the user opening a window, so it neither stops the idle release nor waits for one.
+    /// Call before the window is shown.
+    /// </summary>
+    internal static void IgnoreHelperWindow(Window window) => HelperWindows.AddOrUpdate(window, HelperWindowMarker);
+
+    private static bool IsHelperWindow(Window window) => HelperWindows.TryGetValue(window, out _);
+
+    // Windows the watch on open ShareX windows leaves out.
+    private static bool IsOutsideWindowWatch(Window window) =>
+        ReferenceEquals(window, _activeJanitorWindow) ||
+        RegionCaptureIntegration.IsParkedOrMaintenanceWindow(window) ||
+        IsCaptureOverlayOrToast(window) ||
+        IsHelperWindow(window);
+
+    // Busy ShareX work that schedules its own release when it ends (a scrolling capture session included).
+    private static bool IsBusyForWindowWatch() =>
+        RegionCaptureIntegration.IsCaptureInFlight ||
+        RegionCaptureIntegration.ActiveWindowCount > 0 ||
+        ScrollingCaptureWindowIntegration.IsSessionActive ||
+        TaskManager.IsBusy ||
+        ScreenRecordManager.IsRecording;
+
     private static void AttachWindowFocusHandlers(Window window)
     {
-        if (ReferenceEquals(window, _activeJanitorWindow) ||
-            RegionCaptureIntegration.IsParkedOrMaintenanceWindow(window) ||
-            IsCaptureOverlayOrToast(window))
+        if (IsOutsideWindowWatch(window))
         {
             return;
         }
@@ -103,37 +156,49 @@ internal static partial class IdleMemoryCoordinator
 
     private static void OnTrackedWindowActivated(Window window)
     {
-        if (ReferenceEquals(window, _activeJanitorWindow) ||
-            RegionCaptureIntegration.IsParkedOrMaintenanceWindow(window) ||
-            IsCaptureOverlayOrToast(window) ||
+        if (IsOutsideWindowWatch(window) ||
             Volatile.Read(ref _shutdown) != 0 ||
             ApplicationLifecycle.IsClosing)
+        {
+            return;
+        }
+
+        // Nothing of the window watch runs during a scrolling capture (it schedules its own release when it ends).
+        if (ScrollingCaptureWindowIntegration.IsSessionActive)
         {
             return;
         }
 
         CancelUnfocusedWindowMonitors();
-        OnWindowActivityForAutoHide();
+
+        if (IsFullscreenWaitRunningOnActivation())
+        {
+            // A fullscreen wait (or the settle after one) is running, and Windows activates a ShareX window left open when
+            // a game closes: that does not end the wait, nor read the paged-out pages back in bulk while the game exits.
+            // The pages this window touches are still not learned as capture pages. Leaving the window looks again.
+            Volatile.Write(ref _otherSinceRelease, 1);
+            Volatile.Write(ref _windowFocusTicket, Volatile.Read(ref _ticket));
+            return;
+        }
 
         // Always mark non-capture activity when a normal ShareX window takes focus (even if MainWindowIntegration.Activate
         // already called Wake() and cleared _pagedOut beforehand), cancelling any pending deferred tidy or drift monitor
         // and prefetching any paged-out pages back into standby RAM in bulk.
         NotifyOtherActivity();
+        Volatile.Write(ref _windowFocusTicket, Volatile.Read(ref _ticket));
     }
 
     private static void OnTrackedWindowDeactivated(Window window)
     {
-        if (ReferenceEquals(window, _activeJanitorWindow) ||
-            RegionCaptureIntegration.IsParkedOrMaintenanceWindow(window) ||
-            IsCaptureOverlayOrToast(window) ||
+        if (IsOutsideWindowWatch(window) ||
             Volatile.Read(ref _shutdown) != 0 ||
             ApplicationLifecycle.IsClosing)
         {
             return;
         }
 
-        // Only consider unfocused-window timers when a visible non-maintenance ShareX window remains open.
-        // Hiding/closing the last window must NOT bump _ticket or interfere with CaptureBase's HideToTray + NotifyActivity.
+        // Hiding/closing the last window must NOT bump _ticket or interfere with CaptureBase's HideToTray + NotifyActivity:
+        // the check only brings the release back when the window's own focus stopped it.
         QueueUnfocusedWindowCheck();
     }
 
@@ -149,11 +214,29 @@ internal static partial class IdleMemoryCoordinator
             return;
         }
 
-        Dispatcher.UIThread.Post(() =>
+        Action check = static () =>
         {
             Volatile.Write(ref _unfocusedCheckQueued, 0);
             EvaluateUnfocusedWindowsOnUi();
-        }, DispatcherPriority.Background);
+        };
+
+        try
+        {
+            if (UnfocusedWindowCheckPostOverride is { } post)
+            {
+                post(check);
+            }
+            else
+            {
+                Dispatcher.UIThread.Post(check, DispatcherPriority.Background);
+            }
+        }
+        catch (Exception ex)
+        {
+            // Not queued: the next window event queues it again.
+            Volatile.Write(ref _unfocusedCheckQueued, 0);
+            DebugHelper.WriteException(ex, "Unfocused-window idle check could not be queued.");
+        }
     }
 
     private static void EvaluateUnfocusedWindowsOnUi()
@@ -163,24 +246,31 @@ internal static partial class IdleMemoryCoordinator
             return;
         }
 
-        if (AnyWindowActive() ||
-            !HasVisibleNonMaintenanceWindow() ||
-            RegionCaptureIntegration.IsCaptureInFlight ||
-            RegionCaptureIntegration.ActiveWindowCount > 0 ||
-            TaskManager.IsBusy ||
-            ScreenRecordManager.IsRecording)
+        if (AnyWindowActive() || IsBusyForWindowWatch())
         {
             CancelUnfocusedWindowMonitors();
             return;
         }
 
         long ticket = Volatile.Read(ref _ticket);
+        if (!HasVisibleNonMaintenanceWindow())
+        {
+            if (!ResumeReleaseAfterLastWindow(ticket))
+            {
+                CancelUnfocusedWindowMonitors();
+            }
+
+            return;
+        }
+
+        // A window is open again: its own release takes over from the one waiting for the last window to go.
+        CancelReleaseAfterSettle();
 
         // If the primary release already deferred for fullscreen/mouse-hook on this ticket, let that deferral
         // own the 45 s post-fullscreen settle and page-out rather than arming a competing unfocused timer.
         if (!Volatile.Read(ref _tidyDeferred) && !IsAlreadyPagedOutForTicket(ticket))
         {
-            ArmUnfocusedReleaseTimer(ticket, Math.Max(0, UnfocusedWindowReleaseDelayMilliseconds), resetState: true);
+            ArmUnfocusedReleaseTimer(ticket, Math.Max(0, UnfocusedWindowReleaseDelayMilliseconds), keepIfArmed: true);
         }
 
         EvaluateAutoHideTimerOnUi(ticket);
@@ -198,16 +288,173 @@ internal static partial class IdleMemoryCoordinator
 
         foreach (Window window in desktop.Windows)
         {
-            if (ReferenceEquals(window, _activeJanitorWindow)) continue;
-            if (!window.IsVisible || RegionCaptureIntegration.IsParkedOrMaintenanceWindow(window)) continue;
-            if (IsCaptureOverlayOrToast(window)) continue;
+            if (!window.IsVisible || IsOutsideWindowWatch(window)) continue;
             return true;
         }
 
         return false;
     }
 
-    private static void ArmUnfocusedReleaseTimer(long ticket, int delayMs, bool resetState)
+    // The last open ShareX window (or the tray menu) went, with nothing busy and none active. When this idle period's
+    // release was stopped or read back by it (a window took focus; the tray menu read the paged-out pages back) or a
+    // window's own release was waiting on a fullscreen window, and nothing else will release (no release pending or
+    // deferred, nothing paged out now), the idle release comes back: now, or once the settle after a fullscreen window is
+    // over. Returns whether it did (or already waits to).
+    private static bool ResumeReleaseAfterLastWindow(long ticket)
+    {
+        bool resume;
+        bool waitForSettle;
+        WindowWatchTimers previous = default;
+        lock (Sync)
+        {
+            if (ticket != Volatile.Read(ref _ticket) || Volatile.Read(ref _shutdown) != 0 || ApplicationLifecycle.IsClosing)
+            {
+                return false;
+            }
+
+            if (_releaseAfterSettleCts != null && _releaseAfterSettleTicket == ticket)
+            {
+                return true;
+            }
+
+            bool windowWaitHeld = _fullscreenWatchSeen &&
+                ((_unfocusedReleaseCts != null && _unfocusedReleaseTicket == ticket) ||
+                 (_autoHideCtsField != null && _autoHideTicket == ticket));
+            bool stoppedByWindow = Volatile.Read(ref _windowFocusTicket) == ticket;
+            // (Idle period 0 is before any release: nothing of it was paged out.)
+            bool readBack = ticket != 0 && Volatile.Read(ref _pagedOut) == null && Volatile.Read(ref _lastPagedOutTicket) == ticket;
+            resume = (stoppedByWindow || windowWaitHeld || readBack) &&
+                _delayCts == null &&
+                !Volatile.Read(ref _tidyDeferred) &&
+                !IsAlreadyPagedOutForTicket(ticket);
+            waitForSettle = resume && _fullscreenWatchSeen;
+            if (waitForSettle)
+            {
+                // No window is left for these.
+                previous = TakeWindowTimersLocked();
+            }
+        }
+
+        if (!resume)
+        {
+            return false;
+        }
+
+        if (waitForSettle)
+        {
+            previous.Cancel();
+            ArmReleaseAfterSettle(ticket, Math.Max(1, FullscreenSettleCheckMilliseconds));
+            return true;
+        }
+
+        Schedule();
+        return true;
+    }
+
+    private static void ArmReleaseAfterSettle(long ticket, int delayMs)
+    {
+        CancellationTokenSource cts;
+        CancellationTokenSource? previous;
+        lock (Sync)
+        {
+            if (Volatile.Read(ref _shutdown) != 0 ||
+                ApplicationLifecycle.IsClosing ||
+                ticket != Volatile.Read(ref _ticket))
+            {
+                return;
+            }
+
+            cts = new CancellationTokenSource();
+            previous = _releaseAfterSettleCts;
+            _releaseAfterSettleCts = cts;
+            _releaseAfterSettleTicket = ticket;
+        }
+
+        CancelQuietly(previous);
+        _ = RunReleaseAfterSettleAsync(ticket, cts, delayMs);
+    }
+
+    private static void CancelReleaseAfterSettle()
+    {
+        CancellationTokenSource? previous;
+        lock (Sync)
+        {
+            previous = _releaseAfterSettleCts;
+            _releaseAfterSettleCts = null;
+            _releaseAfterSettleTicket = 0;
+        }
+
+        CancelQuietly(previous);
+    }
+
+    private static async Task RunReleaseAfterSettleAsync(long ticket, CancellationTokenSource cts, int delayMs)
+    {
+        CancellationToken token = cts.Token;
+        try
+        {
+            while (delayMs >= 0)
+            {
+                await Task.Delay(Math.Max(1, delayMs), token).ConfigureAwait(false);
+                if (token.IsCancellationRequested ||
+                    Volatile.Read(ref _shutdown) != 0 ||
+                    ApplicationLifecycle.IsClosing ||
+                    ticket != Volatile.Read(ref _ticket))
+                {
+                    return;
+                }
+
+                delayMs = await Dispatcher.UIThread.InvokeAsync(() => LookBeforeReleaseAfterSettleOnUi(ticket, token));
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            DebugHelper.WriteException(ex, "Idle memory release after the last window failed.");
+        }
+        finally
+        {
+            lock (Sync)
+            {
+                if (ReferenceEquals(_releaseAfterSettleCts, cts))
+                {
+                    _releaseAfterSettleCts = null;
+                    _releaseAfterSettleTicket = 0;
+                }
+            }
+
+            cts.Dispose();
+        }
+    }
+
+    // The ms until the next look, or -1 once released (or something else took over: busy ShareX work schedules its own
+    // release, a window open again has its own, a deferred release owns the wait).
+    private static int LookBeforeReleaseAfterSettleOnUi(long ticket, CancellationToken token)
+    {
+        if (token.IsCancellationRequested ||
+            Volatile.Read(ref _shutdown) != 0 ||
+            ApplicationLifecycle.IsClosing ||
+            ticket != Volatile.Read(ref _ticket) ||
+            IsBusyForWindowWatch() ||
+            HasVisibleNonMaintenanceWindow() ||
+            Volatile.Read(ref _tidyDeferred))
+        {
+            return -1;
+        }
+
+        if (IsHeldByFullscreenWatch(writeLine: true, out bool inFront, out long settleLeftMs))
+        {
+            return inFront
+                ? Math.Max(1, TidyRetryDelayMilliseconds)
+                : (int)Math.Min(settleLeftMs, Math.Max(1, FullscreenSettleCheckMilliseconds));
+        }
+
+        Schedule();
+        return -1;
+    }
+
+    private static void ArmUnfocusedReleaseTimer(long ticket, int delayMs, bool keepIfArmed)
     {
         CancellationTokenSource? previous = null;
         CancellationTokenSource cts;
@@ -220,15 +467,15 @@ internal static partial class IdleMemoryCoordinator
                 return;
             }
 
-            if (resetState && _unfocusedReleaseCts != null && _unfocusedReleaseTicket == ticket)
+            if (keepIfArmed && _unfocusedReleaseCts != null && _unfocusedReleaseTicket == ticket)
             {
                 return;
             }
 
-            if (resetState)
+            // A fresh wait (not a retry): its mouse-hook retries count from zero. What a fullscreen window left behind is
+            // kept in the fullscreen watch.
+            if (keepIfArmed)
             {
-                _unfocusedFullscreenSeen = false;
-                _unfocusedFullscreenGoneAt = null;
                 _unfocusedMouseHookRetryAttempt = 0;
             }
 
@@ -313,14 +560,23 @@ internal static partial class IdleMemoryCoordinator
                 return;
             }
 
-            // If a fullscreen app was previously in front, honor the same post-fullscreen settle cooldown before paging out.
-            long settleLeftMs = UnfocusedFullscreenSettleLeftMilliseconds(ticket);
+            // If a fullscreen window was in front (seen by this wait or any other in this idle period), wait until none has
+            // been for the settle time before paging out, looking at the settle check's spacing.
+            long settleLeftMs = FullscreenWatchSettleLeftMilliseconds();
             if (settleLeftMs > 0)
             {
                 ArmUnfocusedReleaseTimer(
                     ticket,
                     (int)Math.Min(settleLeftMs, Math.Max(1, FullscreenSettleCheckMilliseconds)),
-                    resetState: false);
+                    keepIfArmed: false);
+                return;
+            }
+
+            // A context loss a window wait held back (see OnCompositorContextDisposed): now that the settle is over, a new
+            // idle release sweeps for it (with an image window open, its quiet maintenance does), and this wait starts again
+            // after that release.
+            if (ScheduleForHeldContextLoss(ticket))
+            {
                 return;
             }
 
@@ -405,6 +661,27 @@ internal static partial class IdleMemoryCoordinator
         }
     }
 
+    // A context loss came while a window wait (the release while windows stay open, the auto-hide sweep, the release after
+    // the last window) held a fullscreen wait or its settle, so it started no new idle period (OnCompositorContextDisposed).
+    // Once that wait is over, the idle release sweeps for it. Returns whether it was scheduled.
+    private static bool ScheduleForHeldContextLoss(long ticket)
+    {
+        bool held;
+        lock (Sync)
+        {
+            held = _contextLossHeldByWindowWait &&
+                ticket == Volatile.Read(ref _ticket) &&
+                Volatile.Read(ref _pendingContextLossFinalizerSweeps) > 0;
+        }
+
+        if (held)
+        {
+            Schedule();
+        }
+
+        return held;
+    }
+
     private static void RetryUnfocusedAfterWait(long ticket, string? waitReason, bool byMouseHook)
     {
         bool fullscreen = waitReason == FullscreenWaitReason;
@@ -419,30 +696,33 @@ internal static partial class IdleMemoryCoordinator
                 return;
             }
 
-            if (fullscreen)
+            if (!fullscreen && byMouseHook)
             {
-                _unfocusedFullscreenSeen = true;
-                _unfocusedFullscreenGoneAt = null;
-            }
-            else
-            {
-                _unfocusedFullscreenGoneAt = null;
-                if (byMouseHook)
+                _unfocusedMouseHookRetryAttempt++;
+                if (_unfocusedMouseHookRetryAttempt > maxMouseAttempts)
                 {
-                    _unfocusedMouseHookRetryAttempt++;
-                    if (_unfocusedMouseHookRetryAttempt > maxMouseAttempts)
-                    {
-                        shouldRetry = false;
-                        exhaustedCts = _unfocusedReleaseCts;
-                        _unfocusedReleaseCts = null;
-                    }
+                    shouldRetry = false;
+                    exhaustedCts = _unfocusedReleaseCts;
+                    _unfocusedReleaseCts = null;
+                    Volatile.Write(ref _unfocusedHookGaveUpTicket, ticket);
                 }
             }
         }
 
+        // A fullscreen window in front: no limit, and the settle after it starts over. Held back by a mouse hook alone: the
+        // next look comes only after the retry delay, so the settle after a fullscreen window starts over too.
+        if (fullscreen)
+        {
+            NoteFullscreenWatchInFront(writeLine: true);
+        }
+        else
+        {
+            RestartFullscreenWatch();
+        }
+
         if (shouldRetry)
         {
-            ArmUnfocusedReleaseTimer(ticket, Math.Max(0, TidyRetryDelayMilliseconds), resetState: false);
+            ArmUnfocusedReleaseTimer(ticket, Math.Max(0, TidyRetryDelayMilliseconds), keepIfArmed: false);
         }
         else
         {
@@ -450,61 +730,65 @@ internal static partial class IdleMemoryCoordinator
         }
     }
 
-    private static long UnfocusedFullscreenSettleLeftMilliseconds(long ticket)
-    {
-        lock (Sync)
-        {
-            if (ticket != Volatile.Read(ref _ticket) || !_unfocusedFullscreenSeen)
-            {
-                return 0;
-            }
-
-            long now = Environment.TickCount64;
-            _unfocusedFullscreenGoneAt ??= now;
-            long left = FullscreenSettleMilliseconds - (now - _unfocusedFullscreenGoneAt.Value);
-            return left > 0 ? left : 0;
-        }
-    }
-
+    // The watch's timers stop (a window is active, ShareX is busy, or no window is left); the fullscreen watch itself goes
+    // on until a new idle period.
     private static void CancelUnfocusedWindowMonitors()
     {
-        CancellationTokenSource? previousRelease;
-        CancellationTokenSource? previousAutoHide;
+        WindowWatchTimers previous;
         lock (Sync)
         {
-            (previousRelease, previousAutoHide) = ClearUnfocusedWindowMonitorsLocked();
+            previous = TakeWindowTimersLocked();
         }
 
-        CancelQuietly(previousRelease);
-        CancelQuietly(previousAutoHide);
+        previous.Cancel();
     }
 
     // Must be called while holding Sync.
-    private static (CancellationTokenSource? Release, CancellationTokenSource? AutoHide) ClearUnfocusedWindowMonitorsLocked()
+    private static WindowWatchTimers TakeWindowTimersLocked()
     {
         CancellationTokenSource? previousRelease = _unfocusedReleaseCts;
         _unfocusedReleaseCts = null;
         _unfocusedReleaseTicket = 0;
-        _unfocusedFullscreenSeen = false;
-        _unfocusedFullscreenGoneAt = null;
         _unfocusedMouseHookRetryAttempt = 0;
+        CancellationTokenSource? previousAfterSettle = _releaseAfterSettleCts;
+        _releaseAfterSettleCts = null;
+        _releaseAfterSettleTicket = 0;
         CancellationTokenSource? previousAutoHide = ClearAutoHideTimerLocked();
-        return (previousRelease, previousAutoHide);
+        return new WindowWatchTimers
+        {
+            UnfocusedRelease = previousRelease,
+            AutoHide = previousAutoHide,
+            ReleaseAfterSettle = previousAfterSettle
+        };
+    }
+
+    // Must be called while holding Sync. A new idle period (activity, a new release, shutdown): every watch of the old one
+    // ends, the fullscreen watch and the quiet GPU recheck for image windows included.
+    private static WindowWatchTimers EndWindowWatchesLocked()
+    {
+        WindowWatchTimers timers = TakeWindowTimersLocked();
+        CancellationTokenSource? previousRecheck = _quietRecheckCts;
+        _quietRecheckCts = null;
+        _contextLossHeldByWindowWait = false;
+        EndFullscreenWatchLocked();
+        return timers with { QuietRecheck = previousRecheck };
     }
 
     private static void ResetUnfocusedWindowsForTesting()
     {
         UnfocusedWindowReleaseDelayMilliseconds = DefaultUnfocusedWindowReleaseDelayMilliseconds;
+        UnfocusedWindowCheckPostOverride = null;
         Volatile.Write(ref _unfocusedWindowPageOutCount, 0);
         Volatile.Write(ref _unfocusedCheckQueued, 0);
         Volatile.Write(ref _lastPagedOutTicket, 0);
+        Volatile.Write(ref _windowFocusTicket, -1);
+        Volatile.Write(ref _unfocusedHookGaveUpTicket, -1);
         ResetAutoHideForTesting();
     }
 
     // Stubs filled in by the opt-in auto-hide feature (separate commit).
     private static int _autoHideSweepInProgress;
     private static bool IsAutoHideSweepInProgress => Volatile.Read(ref _autoHideSweepInProgress) != 0;
-    static partial void OnWindowActivityForAutoHide();
     static partial void EvaluateAutoHideTimerOnUi(long ticket);
     static partial void ResetAutoHideForTesting();
     private static CancellationTokenSource? ClearAutoHideTimerLocked() => _autoHideCtsField == null ? null : TakeAutoHideCtsLocked();
