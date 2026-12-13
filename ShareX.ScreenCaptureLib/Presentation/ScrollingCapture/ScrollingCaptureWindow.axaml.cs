@@ -71,6 +71,9 @@ public partial class ScrollingCaptureWindow : Window
     internal static long NextCaptureGeneration() => Interlocked.Increment(ref _globalCaptureGeneration);
     internal static long CurrentGlobalCaptureGeneration => Volatile.Read(ref _globalCaptureGeneration);
     internal ScrollingCaptureService Service => _service;
+    internal ScrollingCaptureOptions Options => _service.Options;
+    internal bool IsBusy => _captureOperation || _service.IsCapturing;
+    internal Action? OptionsSavedCallback { get; set; }
     internal bool IsOptionsOverlayOpen => OptionsOverlay.IsVisible;
     internal bool SkipPreviewWindowChecked
     {
@@ -257,17 +260,18 @@ public partial class ScrollingCaptureWindow : Window
     private async Task SelectWindowAsync()
     {
         _captureOperation = true;
+        ScrollingCaptureWindowIntegration.NoteWindowCaptureStarted();
         OptionsOverlay.IsVisible = false;
         WindowState = Avalonia.Controls.WindowState.Minimized;
 
         try
         {
-            bool canceledDuringDelay = false;
+            int canceledDuringDelay = 0;
             using (CancellationTokenSource delayCts = new())
             {
-                WindowsRegionEscapeHook? delayEscapeHook = ScrollingCaptureManager.StartEscapeHookInternal(() =>
+                ScrollingCaptureManager.EscapeHookHandle? delayEscapeHook = ScrollingCaptureManager.StartEscapeHookInternal(() =>
                 {
-                    canceledDuringDelay = true;
+                    Interlocked.Exchange(ref canceledDuringDelay, 1);
                     try { delayCts.Cancel(); } catch (ObjectDisposedException) { }
                 });
                 try
@@ -279,11 +283,13 @@ public partial class ScrollingCaptureWindow : Window
                 }
                 finally
                 {
-                    ScrollingCaptureManager.StopEscapeHookInternal(delayEscapeHook, triggeredByEscape: canceledDuringDelay);
+                    // Disarm before reading canceledDuringDelay so an Escape right at the 250 ms boundary cannot be dropped.
+                    delayEscapeHook?.Disarm();
+                    ScrollingCaptureManager.StopEscapeHookInternal(delayEscapeHook, triggeredByEscape: Volatile.Read(ref canceledDuringDelay) != 0);
                 }
             }
 
-            if (canceledDuringDelay || _isClosed)
+            if (Volatile.Read(ref canceledDuringDelay) != 0 || _isClosed)
             {
                 if (!_isClosed)
                 {
@@ -294,6 +300,11 @@ public partial class ScrollingCaptureWindow : Window
 
             if (await _service.SelectWindowAsync())
             {
+                if (_isClosed)
+                {
+                    return;
+                }
+
                 await CaptureSelectedWindowAsync();
             }
             else
@@ -307,14 +318,18 @@ public partial class ScrollingCaptureWindow : Window
         catch (Exception ex)
         {
             DebugHelper.WriteException(ex);
-            StatusText.Text = ex.Message;
-            SetStatus(ScrollingCaptureStatus.Failed);
-            RestoreAndActivate();
+            if (!_isClosed)
+            {
+                SetStatus(ScrollingCaptureStatus.Failed);
+                StatusText.Text = ex.Message;
+                RestoreAndActivate();
+            }
             ex.ShowError();
         }
         finally
         {
             _captureOperation = false;
+            ScrollingCaptureWindowIntegration.NoteWindowCaptureEnded();
         }
     }
 
@@ -332,7 +347,7 @@ public partial class ScrollingCaptureWindow : Window
         try
         {
             status = await _service.StartCaptureAsync();
-            if (status != ScrollingCaptureStatus.Canceled)
+            if (status != ScrollingCaptureStatus.Canceled && !_isClosed)
             {
                 SetStatus(status);
                 _playNotificationSound?.Invoke();
@@ -342,17 +357,22 @@ public partial class ScrollingCaptureWindow : Window
         {
             hadException = true;
             DebugHelper.WriteException(ex);
-            StatusText.Text = ex.Message;
-            SetStatus(ScrollingCaptureStatus.Failed);
+            if (!_isClosed)
+            {
+                SetStatus(ScrollingCaptureStatus.Failed);
+                StatusText.Text = ex.Message;
+            }
             ex.ShowError();
+        }
+
+        if (_isClosed)
+        {
+            return;
         }
 
         if (status == ScrollingCaptureStatus.Canceled && !hadException)
         {
-            if (!_isClosed)
-            {
-                Close();
-            }
+            Close();
             return;
         }
 
@@ -537,9 +557,13 @@ public partial class ScrollingCaptureWindow : Window
                 DebugHelper.WriteException(ex, "ScrollingCapture: Failed to start upload/save task.");
             }
         }
+        else if (_uploadRequested != null)
+        {
+            _uploadRequested.Invoke(copy);
+        }
         else
         {
-            _uploadRequested?.Invoke(copy);
+            copy.Dispose();
         }
     }
 
@@ -737,6 +761,7 @@ public partial class ScrollingCaptureWindow : Window
         options.TallTiffMinHeight = Math.Clamp(Value(TallTiffMinHeightInput), 0, 100000);
         options.TallTiffMinAspectRatio = Math.Clamp(TallTiffMinAspectRatioInput.Value ?? 0m, 0m, 100m);
         OptionsOverlay.IsVisible = false;
+        OptionsSavedCallback?.Invoke();
     }
 
     private void LoadOptions()

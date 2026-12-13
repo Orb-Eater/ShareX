@@ -495,7 +495,8 @@ internal static partial class IdleMemoryCoordinator
     private static void KeepScreenLink()
     {
         if (Volatile.Read(ref _shutdown) != 0 || !OperatingSystem.IsWindows() ||
-            RegionCaptureIntegration.IsCaptureInFlight || RegionCaptureIntegration.ActiveWindowCount > 0)
+            RegionCaptureIntegration.IsCaptureInFlight || RegionCaptureIntegration.ActiveWindowCount > 0 ||
+            ScrollingCaptureWindowIntegration.IsSessionActive)
         {
             return;
         }
@@ -2100,6 +2101,7 @@ internal static partial class IdleMemoryCoordinator
             ticket != Volatile.Read(ref _ticket) ||
             RegionCaptureIntegration.IsCaptureInFlight ||
             RegionCaptureIntegration.ActiveWindowCount > 0 ||
+            ScrollingCaptureWindowIntegration.IsSessionActive ||
             TaskManager.IsBusy ||
             ScreenRecordManager.IsRecording)
         {

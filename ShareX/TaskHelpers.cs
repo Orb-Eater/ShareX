@@ -1040,19 +1040,24 @@ namespace ShareX
                 () => IdleMemoryCoordinator.Schedule());
         }
 
-        public static async Task OpenScrollingCaptureOptions(TaskSettings taskSettings = null)
+        public static async Task OpenScrollingCaptureOptions(TaskSettings taskSettings = null, Action onOptionsSaved = null)
         {
             if (taskSettings == null) taskSettings = TaskSettings.GetDefaultTaskSettings();
 
-            ScrollingCaptureOptions scrollingOptions = taskSettings.CaptureSettingsReference.ScrollingCaptureOptions;
+            TaskSettingsCapture captureSettings = taskSettings.IsSafeTaskSettings
+                ? taskSettings.CaptureSettingsReference
+                : (taskSettings.CaptureSettings ??= new TaskSettingsCapture());
+            ScrollingCaptureOptions scrollingOptions = captureSettings.ScrollingCaptureOptions ??= new ScrollingCaptureOptions();
+            RegionCaptureOptions regionOptions = captureSettings.RegionCaptureOptions ??= new RegionCaptureOptions();
 
             await ScrollingCaptureWindowIntegration.ShowOptionsAsync(
                 scrollingOptions,
                 img => RunScrollingCaptureTask(img, taskSettings, scrollingOptions, null, null),
                 () => PlayNotificationSoundAsync(NotificationSound.ActionCompleted, taskSettings),
-                taskSettings.CaptureSettingsReference.RegionCaptureOptions,
+                regionOptions,
                 (img, isCurrent, onSaved) => RunScrollingCaptureTask(img, taskSettings, scrollingOptions, isCurrent, onSaved),
-                (img, isCurrent) => SaveTallScrollingCaptureAsTiffAsync(img, taskSettings, isCurrent));
+                (img, isCurrent) => SaveTallScrollingCaptureAsTiffAsync(img, taskSettings, isCurrent),
+                onOptionsSaved);
         }
 
         internal static void RunScrollingCaptureTask(Bitmap img, TaskSettings sourceTaskSettings, ScrollingCaptureOptions scrollingOptions, Func<bool> isCurrent, Action<ScrollingCaptureTiffSaveResult> onSaved)

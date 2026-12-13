@@ -29,6 +29,7 @@ using Avalonia.Threading;
 using ShareX.AvaloniaUI.Integration;
 using ShareX.HelpersLib;
 using System;
+using System.Threading;
 using System.Threading.Tasks;
 using Bitmap = SkiaSharp.SKBitmap;
 
@@ -43,7 +44,15 @@ public static class ScrollingCaptureWindowIntegration
 
     private static ScrollingCaptureWindow? _window;
     private static ActiveFreshSession? _activeSession;
+    private static int _activeSessionCount;
     private static int _windowCreatedCount;
+
+    public static bool IsSessionActive => Volatile.Read(ref _activeSessionCount) > 0;
+
+    public static void ShutdownEscapeHooks() => ScrollingCaptureManager.ShutdownEscapeHooks();
+
+    internal static void NoteWindowCaptureStarted() => Interlocked.Increment(ref _activeSessionCount);
+    internal static void NoteWindowCaptureEnded() => Interlocked.Decrement(ref _activeSessionCount);
 
     // Test seams (null in production).
     internal static Func<ScrollingCaptureOptions, RegionCaptureOptions?, ScrollingCaptureService>? CreateServiceOverride { get; set; }
@@ -58,6 +67,7 @@ public static class ScrollingCaptureWindowIntegration
         _window = null;
         _activeSession?.Service.Dispose();
         _activeSession = null;
+        Volatile.Write(ref _activeSessionCount, 0);
         _windowCreatedCount = 0;
         CreateServiceOverride = null;
     }
@@ -119,7 +129,8 @@ public static class ScrollingCaptureWindowIntegration
         Action? playNotificationSound = null,
         RegionCaptureOptions? regionCaptureOptions = null,
         Action<Bitmap, Func<bool>, Action<ScrollingCaptureTiffSaveResult>?>? uploadWithSavedPathRequested = null,
-        Func<Bitmap, Func<bool>, Task<ScrollingCaptureTiffSaveResult>>? saveTallTiffRequested = null)
+        Func<Bitmap, Func<bool>, Task<ScrollingCaptureTiffSaveResult>>? saveTallTiffRequested = null,
+        Action? onOptionsSaved = null)
     {
         AvaloniaBootstrapper.EnsureInitialized();
         TaskCompletionSource completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -128,14 +139,22 @@ public static class ScrollingCaptureWindowIntegration
         {
             try
             {
-                if (_activeSession != null)
+                if (_activeSession != null || _window?.IsBusy == true)
                 {
                     completion.TrySetResult();
                     return;
                 }
 
+                if (_window != null && !ReferenceEquals(_window.Options, options))
+                {
+                    ScrollingCaptureWindow previous = _window;
+                    _window = null;
+                    previous.Close();
+                }
+
                 if (_window != null)
                 {
+                    _window.OptionsSavedCallback = onOptionsSaved;
                     _window.OpenOptionsOverlay();
                     if (_window.WindowState == Avalonia.Controls.WindowState.Minimized)
                     {
@@ -157,6 +176,7 @@ public static class ScrollingCaptureWindowIntegration
                         uploadWithSavedPathRequested,
                         saveTallTiffRequested,
                         openOptionsOnShow: true);
+                    window.OptionsSavedCallback = onOptionsSaved;
                     window.Show();
                     window.Activate();
                 }
@@ -219,7 +239,23 @@ public static class ScrollingCaptureWindowIntegration
         ScrollingCaptureService service = CreateService(options, regionCaptureOptions);
         ActiveFreshSession session = new(service);
         _activeSession = session;
+        Interlocked.Increment(ref _activeSessionCount);
+        bool activeSessionEnded = false;
         bool serviceTransferredToWindow = false;
+
+        void EndActiveSession()
+        {
+            if (activeSessionEnded)
+            {
+                return;
+            }
+            activeSessionEnded = true;
+            if (ReferenceEquals(_activeSession, session))
+            {
+                _activeSession = null;
+            }
+            Interlocked.Decrement(ref _activeSessionCount);
+        }
 
         try
         {
@@ -272,6 +308,8 @@ public static class ScrollingCaptureWindowIntegration
                 saveTallTiffRequested,
                 openOptionsOnShow: false);
             serviceTransferredToWindow = true;
+            // Clear the active fresh session before showing the window or any modal error dialog.
+            EndActiveSession();
 
             window.ShowCompletedCapture(status, error?.Message, runPostCaptureActions: error == null);
             window.Show();
@@ -284,10 +322,7 @@ public static class ScrollingCaptureWindowIntegration
         }
         finally
         {
-            if (ReferenceEquals(_activeSession, session))
-            {
-                _activeSession = null;
-            }
+            EndActiveSession();
 
             if (!serviceTransferredToWindow)
             {
