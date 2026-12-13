@@ -59,7 +59,18 @@ internal static partial class IdleMemoryCoordinator
 {
     private const int DefaultQuietMilliseconds = 8000;
     private const int DefaultTidyRetryDelayMilliseconds = 30_000;
+    // Limits the retries while a mouse hook is installed (or after a context loss). A fullscreen window in front has no
+    // limit, a mouse hook installed at the same time included: the retries go on every TidyRetryDelayMilliseconds for as
+    // long as one is in front.
     internal const int DefaultMaxTidyRetryAttempts = 20;
+    // Once no fullscreen window is in front any more, the release held back by one waits until none has been for this
+    // long (the user, 2026-12-12: 30-60 s), so it does not land on a game's exit, a display-mode switch, or a quick switch
+    // out of a game and back; one back in front within that time starts it over. 45 s: the middle of the user's range.
+    internal const int DefaultFullscreenSettleMilliseconds = 45_000;
+    // How often that wait looks for a fullscreen window back in front: short, so a quick switch back into a game is seen
+    // (the user asked for an unbroken stretch with none in front).
+    internal const int DefaultFullscreenSettleCheckMilliseconds = 2_000;
+    private const string FullscreenWaitReason = "fullscreen window";
     private const int QunsRunningD3DFullScreen = 3;
     private const uint MonitorDefaultToNearest = 2;
 
@@ -189,6 +200,16 @@ internal static partial class IdleMemoryCoordinator
     private static long _tidyDeferredTicket;
     private static int _tidyRetryAttempt;
     private static bool _tidyDeferLogged;
+    // For the deferral now waiting (written under Sync; all but the last cleared with it): the release left its page-out
+    // to it because a fullscreen window was in front (also cleared once that page-out runs); a fullscreen window was seen
+    // in front; when a look first found none in front after that (null: one was in front at the last look, or a look was
+    // held back by something else); the "after other work" the release that left it decided its heap tidy with (null: no
+    // release left it); when a fullscreen window was first seen (for the log).
+    private static bool _pageOutWaitsForFullscreen;
+    private static bool _fullscreenSeenInDeferral;
+    private static long? _fullscreenGoneAt;
+    private static bool? _releaseTidyAfterOtherWork;
+    private static long _fullscreenDeferredAt;
 
     private static int _releaseCompletedCount;
     // Set by ScheduleStartupRelease, cleared when that release completes or once the user has captured: the first release
@@ -224,6 +245,11 @@ internal static partial class IdleMemoryCoordinator
     internal static int QuietDelayMilliseconds { get; set; } = DefaultQuietMilliseconds;
     internal static int TidyRetryDelayMilliseconds { get; set; } = DefaultTidyRetryDelayMilliseconds;
     internal static int MaxTidyRetryAttempts { get; set; } = DefaultMaxTidyRetryAttempts;
+    internal static int FullscreenSettleMilliseconds { get; set; } = DefaultFullscreenSettleMilliseconds;
+    internal static int FullscreenSettleCheckMilliseconds { get; set; } = DefaultFullscreenSettleCheckMilliseconds;
+    // Idle releases whose page-out a fullscreen window held back and that paged out later, once it was gone.
+    internal static int FullscreenDeferredPageOutCount => Volatile.Read(ref _fullscreenDeferredPageOutCount);
+    private static int _fullscreenDeferredPageOutCount;
     internal static long TidyAllocationThresholdBytes { get; set; } = DefaultTidyAllocationThresholdBytes;
     internal static long TidyCommitThresholdBytes { get; set; } = DefaultTidyCommitThresholdBytes;
     internal static long TidyExcessCommitThresholdBytes { get; set; } = DefaultTidyExcessCommitThresholdBytes;
@@ -342,12 +368,13 @@ internal static partial class IdleMemoryCoordinator
         CancellationTokenSource? previousRetry;
         CancellationTokenSource? previousDrift;
         Timer? previousGuard;
+        bool pageOutDropped;
         lock (Sync)
         {
             Interlocked.Increment(ref _ticket);
             previous = _delayCts;
             _delayCts = null;
-            previousRetry = ClearDeferredTidyLocked();
+            previousRetry = ClearDeferredTidyLocked(out pageOutDropped);
             previousDrift = _driftCts;
             _driftCts = null;
             previousGuard = TakeCapturePageGuardLocked();
@@ -360,6 +387,10 @@ internal static partial class IdleMemoryCoordinator
         CancelQuietly(previousRetry);
         CancelQuietly(previousDrift);
         previousGuard?.Dispose();
+        if (pageOutDropped)
+        {
+            LogHeldPageOutDropped(forCapture ? "a capture started" : "ShareX was used again");
+        }
     }
 
     internal static void Schedule() => ScheduleAfter(QuietDelayMilliseconds);
@@ -393,6 +424,7 @@ internal static partial class IdleMemoryCoordinator
         CancellationTokenSource? previousDrift;
         Timer? previousGuard;
         long ticket;
+        bool pageOutDropped;
         lock (Sync)
         {
             if (Volatile.Read(ref _shutdown) != 0 || ApplicationLifecycle.IsClosing)
@@ -404,7 +436,7 @@ internal static partial class IdleMemoryCoordinator
             ticket = Interlocked.Increment(ref _ticket);
             previous = _delayCts;
             _delayCts = cts;
-            previousRetry = ClearDeferredTidyLocked();
+            previousRetry = ClearDeferredTidyLocked(out pageOutDropped);
             previousDrift = _driftCts;
             _driftCts = null;
             previousGuard = TakeCapturePageGuardLocked();
@@ -414,6 +446,11 @@ internal static partial class IdleMemoryCoordinator
         CancelQuietly(previousRetry);
         CancelQuietly(previousDrift);
         previousGuard?.Dispose();
+        if (pageOutDropped)
+        {
+            LogHeldPageOutDropped("a new idle period began");
+        }
+
         _ = RunWhenQuietAsync(ticket, cts, Math.Max(0, quietDelayMs));
     }
 
@@ -587,6 +624,9 @@ internal static partial class IdleMemoryCoordinator
         QuietDelayMilliseconds = DefaultQuietMilliseconds;
         TidyRetryDelayMilliseconds = DefaultTidyRetryDelayMilliseconds;
         MaxTidyRetryAttempts = DefaultMaxTidyRetryAttempts;
+        FullscreenSettleMilliseconds = DefaultFullscreenSettleMilliseconds;
+        FullscreenSettleCheckMilliseconds = DefaultFullscreenSettleCheckMilliseconds;
+        Volatile.Write(ref _fullscreenDeferredPageOutCount, 0);
         TidyAllocationThresholdBytes = DefaultTidyAllocationThresholdBytes;
         TidyCommitThresholdBytes = DefaultTidyCommitThresholdBytes;
         TidyExcessCommitThresholdBytes = DefaultTidyExcessCommitThresholdBytes;
@@ -601,16 +641,32 @@ internal static partial class IdleMemoryCoordinator
     }
 
     // Must be called while holding Sync.
-    private static CancellationTokenSource? ClearDeferredTidyLocked()
+    private static CancellationTokenSource? ClearDeferredTidyLocked() => ClearDeferredTidyLocked(out _);
+
+    // Must be called while holding Sync. pageOutWasWaiting: the deferral still held a page-out back for a fullscreen window,
+    // which is dropped now without running (the caller logs why, see LogHeldPageOutDropped).
+    private static CancellationTokenSource? ClearDeferredTidyLocked(out bool pageOutWasWaiting)
     {
+        pageOutWasWaiting = _pageOutWaitsForFullscreen;
         Volatile.Write(ref _tidyDeferred, false);
         Volatile.Write(ref _tidyDeferredByMouseHook, false);
         _tidyDeferredTicket = 0;
         _tidyRetryAttempt = 0;
         _tidyDeferLogged = false;
+        _pageOutWaitsForFullscreen = false;
+        _fullscreenSeenInDeferral = false;
+        _fullscreenGoneAt = null;
+        _releaseTidyAfterOtherWork = null;
         CancellationTokenSource? previous = _tidyRetryCts;
         _tidyRetryCts = null;
         return previous;
+    }
+
+    // One line whenever a page-out a fullscreen window held back is dropped without running (none when ShareX closes).
+    private static void LogHeldPageOutDropped(string why)
+    {
+        if (Volatile.Read(ref _shutdown) != 0 || ApplicationLifecycle.IsClosing) return;
+        DebugHelper.WriteLine($"Idle memory page-out held back by a fullscreen window dropped: {why}; left to the next idle release.");
     }
 
     private static void CancelQuietly(CancellationTokenSource? cts)
@@ -819,7 +875,7 @@ internal static partial class IdleMemoryCoordinator
             bool deferredByMouseHook = false;
             if (Volatile.Read(ref _pendingContextLossFinalizerSweeps) > 0)
             {
-                if (TryGetTidyWaitReason(out string? lossWaitReason, out bool lossByMouseHook))
+                if (TryGetDeferredWaitReason(out string? lossWaitReason, out bool lossByMouseHook))
                 {
                     deferTidy = true;
                     deferReason = lossWaitReason;
@@ -882,9 +938,13 @@ internal static partial class IdleMemoryCoordinator
             // several 0.1-16 MB arrays), and the GC frees those only in a full collection. When the runtime stops
             // running those on its own they pile up (a copy running 17 h held 580 MB of them plus 280 MB of gaps).
             // Then one full collection here frees them, closes the gaps and gives the freed memory back to Windows.
-            if (!EnableAggressiveGc && ShouldTidyHeap(Volatile.Read(ref _otherSinceRelease) != 0))
+            // Kept for a deferred retry: it decides on the tidy as this release did (see DeferredTidyAfterOtherWork).
+            // A fullscreen window seen at the context loss above holds the tidy back with the page-out, until none has
+            // been in front for FullscreenSettleMilliseconds, also when it went during the trim since.
+            bool tidyAfterOtherWork = Volatile.Read(ref _otherSinceRelease) != 0;
+            if (!EnableAggressiveGc && deferReason != FullscreenWaitReason && ShouldTidyHeap(tidyAfterOtherWork))
             {
-                if (TryGetTidyWaitReason(out string? waitReason, out bool byMouseHook))
+                if (TryGetDeferredWaitReason(out string? waitReason, out bool byMouseHook))
                 {
                     deferTidy = true;
                     deferReason = waitReason;
@@ -945,41 +1005,34 @@ internal static partial class IdleMemoryCoordinator
             // Unlock every resident non-shareable private page (the pages captures use too) into Windows standby/compressed
             // RAM while leaving R2R shared DLL mappings, so idle PrivateWS drops to a few MB; Wake() reads the pages back
             // in bulk (a capture: only the listed capture pages), and the capture page guard keeps those in RAM.
+            // A fullscreen window in front holds the page-out back like the heap tidy: the deferred retry below pages out
+            // once none has been in front for FullscreenSettleMilliseconds. That holds whatever else holds the release
+            // back at the same time (a mouse hook, a context loss).
+            bool pageOutWaitsForFullscreen = false;
             if (OperatingSystem.IsWindows() &&
-                !deferTidy &&
                 CanReleaseOnUi(ticket, token) &&
                 !AnyWindowActive() &&
-                !ShareX.Tools.MouseHighlighterManager.IsManuallyActive &&
-                !TryGetTidyWaitReason(out _, out _))
+                !ShareX.Tools.MouseHighlighterManager.IsManuallyActive)
             {
-                // Learn only from a period with a capture and nothing else (never from start-up). The flags are read again
-                // here: a window opened since the snapshot sets "other" without stopping this release.
-                bool capture = Interlocked.Exchange(ref _captureSinceRelease, 0) != 0;
-                bool other = Interlocked.Exchange(ref _otherSinceRelease, 0) != 0;
-                var pagedRanges = PagePrivateDataOut(FindResidentPrivateRuns(), capture && !other ? usedByCapture : null, snapshotMs);
-                pagedOut = true;
-                bool stillQuiet;
-                lock (Sync)
+                if (deferTidy)
                 {
-                    stillQuiet = ticket == Volatile.Read(ref _ticket) &&
-                        !token.IsCancellationRequested &&
-                        Volatile.Read(ref _shutdown) == 0;
-                    if (stillQuiet)
+                    pageOutWaitsForFullscreen = deferReason == FullscreenWaitReason || IsForegroundFullscreenForTidy();
+                }
+                else if (TryGetDeferredWaitReason(out string? pageOutWaitReason, out bool pageOutByMouseHook))
+                {
+                    pageOutWaitsForFullscreen = pageOutWaitReason == FullscreenWaitReason;
+                    if (pageOutWaitsForFullscreen)
                     {
-                        PublishForWake();
+                        // A mouse hook installed too is recorded as with a tidy due: removing it wakes the retry.
+                        deferredByMouseHook = pageOutByMouseHook;
                     }
                 }
-
-                // After the start-up release, the follow-up release below starts its own drift monitor and guard.
-                if (stillQuiet && !startupRelease)
+                else
                 {
-                    int gen0AtTrim = GC.CollectionCount(0);
-                    StartIdleDriftMonitor(ticket, gen0AtTrim);
-                    StartCapturePageGuard(ticket);
-                }
-                else if (!stillQuiet && pagedRanges != null && Volatile.Read(ref _shutdown) == 0)
-                {
-                    Prefetch(pagedRanges);
+                    // Learn only from a period with a capture and nothing else (never from start-up). After the start-up
+                    // release, the follow-up release below starts its own drift monitor and guard.
+                    PageOutIdle(ticket, token, usedByCapture, snapshotMs, startWatch: !startupRelease);
+                    pagedOut = true;
                 }
             }
 
@@ -996,13 +1049,16 @@ internal static partial class IdleMemoryCoordinator
                     Schedule();
                 }
             }
-            else if ((deferTidy || Volatile.Read(ref _pendingContextLossFinalizerSweeps) > 0) && !token.IsCancellationRequested)
+            else if ((deferTidy || pageOutWaitsForFullscreen || Volatile.Read(ref _pendingContextLossFinalizerSweeps) > 0) &&
+                !token.IsCancellationRequested)
             {
+                bool fullscreenWait = pageOutWaitsForFullscreen || deferReason == FullscreenWaitReason;
+                NoteReleaseDeferral(ticket, tidyAfterOtherWork, fullscreenWait, pageOutWaitsForFullscreen);
                 ScheduleDeferredTidyRetry(
                     ticket,
                     nextAttempt: 1,
                     Math.Max(0, TidyRetryDelayMilliseconds),
-                    deferReason ?? "context loss during idle release",
+                    fullscreenWait ? FullscreenWaitReason : deferReason ?? "context loss during idle release",
                     deferredByMouseHook);
             }
         }
@@ -1025,6 +1081,202 @@ internal static partial class IdleMemoryCoordinator
             {
                 ReleaseGate.Release();
             }
+        }
+    }
+
+    // The idle release's page-out: pages out every resident private page (learning usedByCapture as capture pages when
+    // the period since the last release had a capture and nothing else), then, while still quiet, publishes what is out
+    // for Wake() and (with startWatch) starts the drift check and the capture page guard. Returns false when activity came
+    // in meanwhile and the pages were read back. UI thread only.
+    private static bool PageOutIdle(long ticket, CancellationToken token, MemoryRange[]? usedByCapture, double snapshotMs, bool startWatch)
+    {
+        // The flags are read again here: a window opened since the snapshot sets "other" without stopping the release.
+        bool capture = Interlocked.Exchange(ref _captureSinceRelease, 0) != 0;
+        bool other = Interlocked.Exchange(ref _otherSinceRelease, 0) != 0;
+        var pagedRanges = PagePrivateDataOut(FindResidentPrivateRuns(), capture && !other ? usedByCapture : null, snapshotMs);
+        bool stillQuiet;
+        lock (Sync)
+        {
+            stillQuiet = ticket == Volatile.Read(ref _ticket) &&
+                !token.IsCancellationRequested &&
+                Volatile.Read(ref _shutdown) == 0;
+            if (stillQuiet)
+            {
+                PublishForWake();
+            }
+        }
+
+        if (stillQuiet && startWatch)
+        {
+            int gen0AtTrim = GC.CollectionCount(0);
+            StartIdleDriftMonitor(ticket, gen0AtTrim);
+            StartCapturePageGuard(ticket);
+        }
+        else if (!stillQuiet && pagedRanges != null && Volatile.Read(ref _shutdown) == 0)
+        {
+            Prefetch(pagedRanges);
+        }
+
+        return stillQuiet;
+    }
+
+    // The deferral a release of this ticket leaves behind: the "after other work" it decided its heap tidy with, and
+    // whether a fullscreen window was in front (and held its page-out back).
+    private static void NoteReleaseDeferral(long ticket, bool tidyAfterOtherWork, bool fullscreenInFront, bool pageOutWaits)
+    {
+        lock (Sync)
+        {
+            if (ticket != Volatile.Read(ref _ticket)) return;
+            _releaseTidyAfterOtherWork = tidyAfterOtherWork;
+        }
+
+        if (fullscreenInFront)
+        {
+            NoteFullscreenInFront(ticket, pageOutWaits);
+        }
+    }
+
+    // The deferral of this ticket: a fullscreen window is in front now (from the release: and it held the page-out back).
+    // The first one seen in a deferral is logged, whatever held the release back before it.
+    private static void NoteFullscreenInFront(long ticket, bool pageOutWaits = false)
+    {
+        bool firstSeen;
+        lock (Sync)
+        {
+            // Nothing is logged while ShareX closes (the retry it would announce is not scheduled then).
+            if (ticket != Volatile.Read(ref _ticket) || Volatile.Read(ref _shutdown) != 0 || ApplicationLifecycle.IsClosing) return;
+            firstSeen = !_fullscreenSeenInDeferral;
+            if (firstSeen)
+            {
+                _fullscreenDeferredAt = Environment.TickCount64;
+            }
+
+            _fullscreenSeenInDeferral = true;
+            _fullscreenGoneAt = null;
+            _pageOutWaitsForFullscreen |= pageOutWaits;
+        }
+
+        if (firstSeen)
+        {
+            // With no limit, a window wrongly taken for fullscreen would hold the release for good: the log names the
+            // program in front (its file name only).
+            DebugHelper.WriteLine(
+                $"Idle memory release deferred ({FullscreenWaitReason}; in front: {ForegroundProcessNameForLog()}); looking again " +
+                $"every {Math.Max(0, TidyRetryDelayMilliseconds)} ms while one is in front, released once none has been for " +
+                $"{FullscreenSettleMilliseconds} ms.");
+        }
+    }
+
+    // The deferral of this ticket was held back by something other than a fullscreen window (a mouse hook): no look for one
+    // in front happens until the next retry, so the wait after a fullscreen window, if one is running, starts over from
+    // the next look that finds none (the stretch with none in front must be seen unbroken).
+    private static void RestartFullscreenSettle(long ticket)
+    {
+        lock (Sync)
+        {
+            if (ticket == Volatile.Read(ref _ticket))
+            {
+                _fullscreenGoneAt = null;
+            }
+        }
+    }
+
+    // The "after other work" a deferred retry decides on the heap tidy with. A deferral that waited for a fullscreen
+    // window decides as the release it continues did: that release did not page out, so its finally marked other work,
+    // which alone would turn on the commit rule (a blocking full collection) the release itself did not apply after a
+    // period with only captures. Other deferrals read the mark as it stands.
+    private static bool DeferredTidyAfterOtherWork()
+    {
+        lock (Sync)
+        {
+            if (_fullscreenSeenInDeferral && _releaseTidyAfterOtherWork is bool fromRelease)
+            {
+                return fromRelease;
+            }
+        }
+
+        return Volatile.Read(ref _otherSinceRelease) != 0;
+    }
+
+    // How much longer the deferral of this ticket waits after a fullscreen window, now that the retry's look found none in
+    // front and no mouse hook (0: no fullscreen window held it back, or none has been in front for
+    // FullscreenSettleMilliseconds). Counted from the first look that found none in front, so the wait is never shorter
+    // than that, whatever the time between looks.
+    // -1: the retry (retryCts) is no longer the current one: OnMouseHooksCleared, maybe on the hook thread after the look,
+    // replaced it, and the deferral, the wait and a page-out held back included, is the replacement's (it looks only
+    // QuietDelayMilliseconds later, time no look covered). Decided under Sync, where OnMouseHooksCleared swaps the retry; a
+    // current retry is no longer marked as waiting for a mouse hook from here, so it cannot be replaced after this.
+    private static long FullscreenSettleLeftMilliseconds(long ticket, CancellationTokenSource retryCts)
+    {
+        lock (Sync)
+        {
+            if (ticket != Volatile.Read(ref _ticket) || !ReferenceEquals(_tidyRetryCts, retryCts)) return -1;
+            Volatile.Write(ref _tidyDeferredByMouseHook, false);
+            if (!_fullscreenSeenInDeferral) return 0;
+            long now = Environment.TickCount64;
+            _fullscreenGoneAt ??= now;
+            return Math.Max(0, FullscreenSettleMilliseconds - (now - _fullscreenGoneAt.Value));
+        }
+    }
+
+    // Why the idle release cannot run now when the ticket is still current (see CanReleaseOnUi), for the log.
+    private const string BusyReasonForLog = "ShareX is busy (a capture, a task, a recording or an image window)";
+
+    // The page-out a fullscreen window held back, run by the deferred retry once none has been in front for
+    // FullscreenSettleMilliseconds, under the release's own conditions (the caller has just asked
+    // TryGetDeferredWaitReason). It learns no capture pages (the release that follows the next capture does). UI thread only.
+    private static void PageOutAfterFullscreen(long ticket, CancellationToken token)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        // Activity, a capture or a new idle period ended the wait (and logged the drop there), or ShareX is closing.
+        if (token.IsCancellationRequested || ticket != Volatile.Read(ref _ticket) ||
+            Volatile.Read(ref _shutdown) != 0 || ApplicationLifecycle.IsClosing)
+        {
+            return;
+        }
+
+        string? skippedBecause =
+            !CanReleaseOnUi(ticket, token) ? BusyReasonForLog :
+            AnyWindowActive() ? "a ShareX window is active" :
+            ShareX.Tools.MouseHighlighterManager.IsManuallyActive ? "the mouse highlighter is on" :
+            null;
+        if (skippedBecause != null)
+        {
+            // No longer waiting before the line is written: activity meanwhile finds no page-out waiting to log as dropped.
+            bool dropped;
+            lock (Sync)
+            {
+                dropped = ticket == Volatile.Read(ref _ticket) && _pageOutWaitsForFullscreen;
+                if (dropped)
+                {
+                    _pageOutWaitsForFullscreen = false;
+                }
+            }
+
+            if (dropped)
+            {
+                LogHeldPageOutDropped(skippedBecause);
+            }
+
+            return;
+        }
+
+        long heldMs;
+        lock (Sync)
+        {
+            if (ticket != Volatile.Read(ref _ticket)) return;
+            heldMs = Environment.TickCount64 - _fullscreenDeferredAt;
+            // It runs now: activity from here on reads the pages back (it is not counted then), it does not drop it.
+            _pageOutWaitsForFullscreen = false;
+        }
+
+        // Counted and logged only when the pages stayed out (activity meanwhile reads them back).
+        if (PageOutIdle(ticket, token, usedByCapture: null, snapshotMs: 0, startWatch: true))
+        {
+            Interlocked.Increment(ref _fullscreenDeferredPageOutCount);
+            DebugHelper.WriteLine(
+                $"Idle memory paged out after a fullscreen window: held back {heldMs / 60_000.0:0.0} min, " +
+                $"released once none had been in front for {FullscreenSettleMilliseconds / 1000.0:0} s.");
         }
     }
 
@@ -1102,10 +1354,13 @@ internal static partial class IdleMemoryCoordinator
         }
 
         int maxAttempts = Math.Max(0, MaxTidyRetryAttempts);
+        // No limit while waiting for a fullscreen window to go (see DefaultMaxTidyRetryAttempts).
+        bool fullscreenWait = reason == FullscreenWaitReason;
         CancellationTokenSource? cts = null;
         CancellationTokenSource? previous = null;
         bool shouldLogFirstDefer = false;
         bool shouldLogExhausted = false;
+        bool pageOutDropped = false;
         bool shortenImmediately = false;
         int effectiveDelayMs = delayMs;
 
@@ -1125,14 +1380,16 @@ internal static partial class IdleMemoryCoordinator
                 return;
             }
 
-            if (nextAttempt == 1)
+            // A new deferral (from a release), not a retry rescheduling itself (one waiting for a fullscreen window keeps
+            // its attempt number, so it can be 1 again).
+            if (nextAttempt == 1 && activeRetryCts == null)
             {
                 Interlocked.Increment(ref _tidyDeferredCount);
             }
 
-            if (nextAttempt > maxAttempts)
+            if (!fullscreenWait && nextAttempt > maxAttempts)
             {
-                previous = ClearDeferredTidyLocked();
+                previous = ClearDeferredTidyLocked(out pageOutDropped);
                 shouldLogExhausted = maxAttempts > 0;
             }
             else
@@ -1155,10 +1412,12 @@ internal static partial class IdleMemoryCoordinator
                     }
                 }
 
+                // One line per deferral. A wait for a fullscreen window has its own line, written when one is first seen
+                // (NoteFullscreenInFront).
                 if (!_tidyDeferLogged)
                 {
                     _tidyDeferLogged = true;
-                    shouldLogFirstDefer = true;
+                    shouldLogFirstDefer = !fullscreenWait;
                 }
 
                 cts = new CancellationTokenSource();
@@ -1181,7 +1440,12 @@ internal static partial class IdleMemoryCoordinator
         else if (shouldLogExhausted)
         {
             DebugHelper.WriteLine(
-                $"Idle heap tidy retry limit ({maxAttempts}) reached; waiting for next idle pass.");
+                $"Idle heap tidy retry limit ({maxAttempts}) reached; waiting for next idle pass" +
+                (pageOutDropped ? "; the page-out a fullscreen window held back is dropped too (left to the next idle release)." : "."));
+        }
+        else if (pageOutDropped)
+        {
+            LogHeldPageOutDropped("no retries allowed");
         }
 
         if (cts != null)
@@ -1245,14 +1509,21 @@ internal static partial class IdleMemoryCoordinator
 
     // Clears deferred state only if activeRetryCts is still the active retry CTS for this ticket.
     // Prevents a superseded retry (cancelled by OnMouseHooksCleared) from killing its replacement.
-    private static void ClearDeferredTidyIfActive(long ticket, CancellationTokenSource activeRetryCts)
+    // A page-out still held back for a fullscreen window is logged as dropped, with why.
+    private static void ClearDeferredTidyIfActive(long ticket, CancellationTokenSource activeRetryCts, string why)
     {
+        bool pageOutDropped = false;
         lock (Sync)
         {
             if (_tidyDeferredTicket == ticket && ReferenceEquals(_tidyRetryCts, activeRetryCts))
             {
-                ClearDeferredTidyLocked();
+                ClearDeferredTidyLocked(out pageOutDropped);
             }
+        }
+
+        if (pageOutDropped)
+        {
+            LogHeldPageOutDropped(why);
         }
     }
 
@@ -1261,10 +1532,15 @@ internal static partial class IdleMemoryCoordinator
     private static void ClearDeferredTidyOnComplete(long ticket, CancellationTokenSource activeRetryCts)
     {
         CancellationTokenSource? previous = null;
+        bool lossLeftOver = false;
         lock (Sync)
         {
             if (_tidyDeferredTicket == ticket)
             {
+                // A context loss a deferral that saw a fullscreen window took over (see OnCompositorContextDisposed) after
+                // its last look for one: a new idle release sweeps for it, as for a loss with no deferral waiting.
+                lossLeftOver = _fullscreenSeenInDeferral && Volatile.Read(ref _pendingContextLossFinalizerSweeps) > 0 &&
+                    _initialized && Volatile.Read(ref _shutdown) == 0 && _delayCts == null;
                 previous = ClearDeferredTidyLocked();
             }
         }
@@ -1272,6 +1548,11 @@ internal static partial class IdleMemoryCoordinator
         if (previous != null && !ReferenceEquals(previous, activeRetryCts))
         {
             CancelQuietly(previous);
+        }
+
+        if (lossLeftOver)
+        {
+            Schedule();
         }
     }
 
@@ -1305,7 +1586,7 @@ internal static partial class IdleMemoryCoordinator
         }
         catch (Exception ex)
         {
-            ClearDeferredTidyIfActive(ticket, cts);
+            ClearDeferredTidyIfActive(ticket, cts, "the retry failed");
             DebugHelper.WriteException(ex, "Deferred idle heap tidy failed.");
         }
         finally
@@ -1334,39 +1615,75 @@ internal static partial class IdleMemoryCoordinator
 
             if (!CanReleaseOnUi(ticket, token))
             {
-                ClearDeferredTidyIfActive(ticket, cts);
+                ClearDeferredTidyIfActive(ticket, cts, BusyReasonForLog);
                 return;
             }
 
             Interlocked.Increment(ref _tidyRetryAttemptCount);
 
-            bool needsHeapTidy = !EnableAggressiveGc && ShouldTidyHeap(Volatile.Read(ref _otherSinceRelease) != 0);
             bool needsLossSweep = Volatile.Read(ref _pendingContextLossFinalizerSweeps) > 0;
-            if (!needsHeapTidy && !needsLossSweep)
+            bool needsPageOut = Volatile.Read(ref _pageOutWaitsForFullscreen);
+            // While a page-out waits, whether a heap tidy is due cannot end the wait: that is decided once nothing holds
+            // the release back any more (no garbage-collector query on the UI thread at every look meanwhile).
+            bool needsHeapTidy = false;
+            if (!needsPageOut)
             {
-                ClearDeferredTidyOnComplete(ticket, cts);
+                needsHeapTidy = !EnableAggressiveGc && ShouldTidyHeap(DeferredTidyAfterOtherWork());
+                if (!needsHeapTidy && !needsLossSweep)
+                {
+                    ClearDeferredTidyOnComplete(ticket, cts);
+                    return;
+                }
+            }
+
+            if (TryGetDeferredWaitReason(out string? waitReason, out bool byMouseHook))
+            {
+                RetryAfterWait(ticket, attempt, waitReason, byMouseHook, cts);
                 return;
             }
 
-            if (TryGetTidyWaitReason(out string? waitReason, out bool byMouseHook))
+            // Asked again before the wait after a fullscreen window counts this look (ShareX may have become busy during
+            // the look above).
+            if (!CanReleaseOnUi(ticket, token))
+            {
+                ClearDeferredTidyIfActive(ticket, cts, BusyReasonForLog);
+                return;
+            }
+
+            // After a fullscreen window: wait until none has been in front for FullscreenSettleMilliseconds, looking every
+            // FullscreenSettleCheckMilliseconds (one back in front sends the next look above and starts the wait over).
+            long settleLeftMs = FullscreenSettleLeftMilliseconds(ticket, cts);
+            if (settleLeftMs < 0)
+            {
+                // Replaced (see FullscreenSettleLeftMilliseconds): the replacement carries the deferral on.
+                return;
+            }
+
+            if (settleLeftMs > 0)
             {
                 ScheduleDeferredTidyRetry(
                     ticket,
-                    attempt + 1,
-                    Math.Max(0, TidyRetryDelayMilliseconds),
-                    waitReason,
-                    byMouseHook,
+                    attempt,
+                    (int)Math.Min(settleLeftMs, Math.Max(1, FullscreenSettleCheckMilliseconds)),
+                    FullscreenWaitReason,
+                    deferredByMouseHook: false,
                     cts);
                 return;
             }
 
-            if (!CanReleaseOnUi(ticket, token))
+            if (needsPageOut)
             {
-                ClearDeferredTidyIfActive(ticket, cts);
+                needsHeapTidy = !EnableAggressiveGc && ShouldTidyHeap(DeferredTidyAfterOtherWork());
+            }
+
+            if (!needsHeapTidy && !needsLossSweep)
+            {
+                PageOutAfterFullscreen(ticket, token);
+                ClearDeferredTidyOnComplete(ticket, cts);
                 return;
             }
 
-            Volatile.Write(ref _tidyDeferredByMouseHook, false);
+            // (No longer marked as waiting for a mouse hook: FullscreenSettleLeftMilliseconds cleared that.)
             // A full collection touches the whole live heap: those pages must not be learned as the next capture's.
             Volatile.Write(ref _otherSinceRelease, 1);
 
@@ -1399,28 +1716,27 @@ internal static partial class IdleMemoryCoordinator
                 }
                 if (!token.IsCancellationRequested && Volatile.Read(ref _pendingContextLossFinalizerSweeps) > 0)
                 {
-                    ScheduleDeferredTidyRetry(
-                        ticket,
-                        attempt + 1,
-                        Math.Max(0, TidyRetryDelayMilliseconds),
-                        "context loss during deferred GPU trim",
-                        deferredByMouseHook: false,
-                        cts);
+                    RetryAfterWork(ticket, attempt, "context loss during deferred GPU trim", byMouseHook: false, cts);
+                }
+                else if (needsPageOut && !token.IsCancellationRequested &&
+                    TryGetDeferredWaitReason(out string? afterTidyWaitReason, out bool afterTidyByMouseHook))
+                {
+                    // Something came back in front (or a hook was installed) during the tidy: the page-out waits again.
+                    RetryAfterWait(ticket, attempt, afterTidyWaitReason, afterTidyByMouseHook, cts);
                 }
                 else
                 {
+                    if (needsPageOut)
+                    {
+                        PageOutAfterFullscreen(ticket, token);
+                    }
+
                     ClearDeferredTidyOnComplete(ticket, cts);
                 }
             }
             else if (!token.IsCancellationRequested)
             {
-                ScheduleDeferredTidyRetry(
-                    ticket,
-                    attempt + 1,
-                    Math.Max(0, TidyRetryDelayMilliseconds),
-                    "mouse hook installed",
-                    deferredByMouseHook: true,
-                    cts);
+                RetryAfterWork(ticket, attempt, "mouse hook installed", byMouseHook: true, cts);
             }
         }
         catch (OperationCanceledException)
@@ -1428,7 +1744,7 @@ internal static partial class IdleMemoryCoordinator
         }
         catch (Exception ex)
         {
-            ClearDeferredTidyIfActive(ticket, cts);
+            ClearDeferredTidyIfActive(ticket, cts, "the retry failed");
             DebugHelper.WriteException(ex, "Deferred idle heap tidy pass failed.");
         }
         finally
@@ -1439,6 +1755,35 @@ internal static partial class IdleMemoryCoordinator
             }
         }
     }
+
+    // Looks again once what holds this retry back (waitReason) may be gone. Waiting for a fullscreen window to go uses up
+    // no attempts: it has no limit. Either way the wait after a fullscreen window starts over.
+    private static void RetryAfterWait(long ticket, int attempt, string? waitReason, bool byMouseHook, CancellationTokenSource cts)
+    {
+        bool fullscreen = waitReason == FullscreenWaitReason;
+        if (fullscreen)
+        {
+            NoteFullscreenInFront(ticket);
+        }
+        else
+        {
+            RestartFullscreenSettle(ticket);
+        }
+
+        ScheduleDeferredTidyRetry(
+            ticket,
+            fullscreen ? attempt : attempt + 1,
+            Math.Max(0, TidyRetryDelayMilliseconds),
+            waitReason,
+            byMouseHook,
+            cts);
+    }
+
+    // Looks again once this retry's own work could not finish (reason: a context loss or a mouse hook came during it).
+    // Like the look before the work: a fullscreen window in front now makes it the wait for one (no limit), and either
+    // way the wait after a fullscreen window starts over.
+    private static void RetryAfterWork(long ticket, int attempt, string reason, bool byMouseHook, CancellationTokenSource cts) =>
+        RetryAfterWait(ticket, attempt, IsForegroundFullscreenForTidy() ? FullscreenWaitReason : reason, byMouseHook, cts);
 
     // Finished large buffers pile up only when the runtime stops running full collections on its own (in a copy
     // whose big font cache made the GC wait for hours). So: tidy after the allocation threshold has passed with no
@@ -1484,7 +1829,9 @@ internal static partial class IdleMemoryCoordinator
     // A blocking collection pauses every managed thread, ShareX's low-level mouse hooks too (mouse hotkeys, the mouse
     // highlighter), and while one is installed Windows holds every mouse event on the PC until it answers. So the tidy
     // waits while one is installed, or while a real fullscreen app (a game or fullscreen video) is in front, then
-    // retries on a bounded cooldown without running another janitor frame.
+    // retries every TidyRetryDelayMilliseconds without running another janitor frame: at most MaxTidyRetryAttempts times
+    // for a mouse hook; with no limit for a fullscreen window (a hook installed while one is in front too), and once none
+    // is in front, only after none has been for FullscreenSettleMilliseconds (the page-out it held back runs then too).
     internal static bool IsBusyForStartupTidy() => TryGetTidyWaitReason(out _, out _);
 
     private static bool TryGetTidyWaitReason(out string? reason, out bool byMouseHook)
@@ -1498,7 +1845,7 @@ internal static partial class IdleMemoryCoordinator
 
         if (IsForegroundFullscreenForTidy())
         {
-            reason = "fullscreen window";
+            reason = FullscreenWaitReason;
             byMouseHook = false;
             return true;
         }
@@ -1506,6 +1853,39 @@ internal static partial class IdleMemoryCoordinator
         reason = null;
         byMouseHook = false;
         return false;
+    }
+
+    // TryGetTidyWaitReason for the idle release and its deferred retry: a mouse hook installed while a fullscreen window
+    // is in front gives the fullscreen reason (byMouseHook stays true, so removing the hook still wakes the retry), so the
+    // wait keeps no limit and the page-out held back for the window is kept.
+    private static bool TryGetDeferredWaitReason(out string? reason, out bool byMouseHook)
+    {
+        if (!TryGetTidyWaitReason(out reason, out byMouseHook)) return false;
+        if (byMouseHook && IsForegroundFullscreenForTidy())
+        {
+            reason = FullscreenWaitReason;
+        }
+
+        return true;
+    }
+
+    // The file name of the program whose window is in front, for the log (never its window title or path). Where Windows
+    // gives no path (a protected process), its process name, which has no extension.
+    private static string ForegroundProcessNameForLog()
+    {
+        if (!OperatingSystem.IsWindows()) return "unknown";
+        try
+        {
+            IntPtr handle = NativeMethods.GetForegroundWindow();
+            if (handle == IntPtr.Zero) return "no window";
+            string? path = NativeMethods.GetProcessFilePathByWindowHandle(handle);
+            string? name = !string.IsNullOrEmpty(path) ? System.IO.Path.GetFileName(path) : NativeMethods.GetProcessNameByWindowHandle(handle);
+            return string.IsNullOrEmpty(name) ? "unknown" : name;
+        }
+        catch
+        {
+            return "unknown";
+        }
     }
 
     /// <summary>A game or other fullscreen app is in front (the same check the idle tidy waits on).</summary>
@@ -3053,7 +3433,11 @@ internal static partial class IdleMemoryCoordinator
         bool shouldSchedule;
         lock (Sync)
         {
-            shouldSchedule = _initialized && Volatile.Read(ref _shutdown) == 0 && _delayCts == null;
+            // A game exit or a display mode switch disposes the context. A deferral that has seen a fullscreen window
+            // sweeps for the loss itself, once none has been in front for FullscreenSettleMilliseconds; a new idle period
+            // would drop it and release QuietDelayMilliseconds after the loss, with no wait after the window.
+            shouldSchedule = _initialized && Volatile.Read(ref _shutdown) == 0 && _delayCts == null &&
+                !(Volatile.Read(ref _tidyDeferred) && _fullscreenSeenInDeferral);
         }
 
         if (shouldSchedule)
