@@ -553,6 +553,7 @@ internal static partial class IdleMemoryCoordinator
             _screenLinkKeeper = null;
             Volatile.Write(ref _shutdown, 1);
             Interlocked.Increment(ref _ticket);
+            Volatile.Write(ref _lastPagedOutTicket, 0);
             previous = _delayCts;
             _delayCts = null;
             previousRetry = ClearDeferredTidyLocked();
@@ -598,6 +599,7 @@ internal static partial class IdleMemoryCoordinator
         {
             Volatile.Write(ref _shutdown, 0);
             Interlocked.Increment(ref _ticket);
+            Volatile.Write(ref _lastPagedOutTicket, 0);
             previous = _delayCts;
             _delayCts = null;
             previousRetry = ClearDeferredTidyLocked();
@@ -636,6 +638,7 @@ internal static partial class IdleMemoryCoordinator
         Volatile.Write(ref _quietMaintenanceCompletedCount, 0);
         Volatile.Write(ref _pendingContextLossFinalizerSweeps, 0);
         Volatile.Write(ref _pendingImageWindowGpuTrim, 0);
+        ResetUnfocusedWindowsForTesting();
         lock (LiveWindows)
         {
             LiveWindows.Clear();
@@ -659,7 +662,6 @@ internal static partial class IdleMemoryCoordinator
         IdleGarbageCollectBytes = DefaultIdleGarbageCollectBytes;
         Volatile.Write(ref _idleGarbageCollectionCount, 0);
         Volatile.Write(ref _driftPageOutCount, 0);
-        ResetUnfocusedWindowsForTesting();
     }
 
     // Must be called while holding Sync.
@@ -719,7 +721,7 @@ internal static partial class IdleMemoryCoordinator
             else NotifyActivity();
         }
 
-        if (window.GetType().Name is not ("RegionCaptureWindow" or "ScrollingCaptureRegionWindow"))
+        if (!IsCaptureOverlayOrToast(window))
         {
             QueueUnfocusedWindowCheck();
         }
@@ -1067,11 +1069,6 @@ internal static partial class IdleMemoryCoordinator
 
             Interlocked.Increment(ref _releaseCompletedCount);
 
-            if (!startupRelease && HasVisibleNonMaintenanceWindow())
-            {
-                QueueUnfocusedWindowCheck();
-            }
-
             if (startupRelease)
             {
                 // The start-up release runs while the rest of start-up may still be finishing; that work touches pages
@@ -1094,6 +1091,11 @@ internal static partial class IdleMemoryCoordinator
                     Math.Max(0, TidyRetryDelayMilliseconds),
                     fullscreenWait ? FullscreenWaitReason : deferReason ?? "context loss during idle release",
                     deferredByMouseHook);
+            }
+
+            if (!startupRelease && HasVisibleNonMaintenanceWindow())
+            {
+                QueueUnfocusedWindowCheck();
             }
         }
         catch (OperationCanceledException)
@@ -1136,6 +1138,7 @@ internal static partial class IdleMemoryCoordinator
                 Volatile.Read(ref _shutdown) == 0;
             if (stillQuiet)
             {
+                Volatile.Write(ref _lastPagedOutTicket, ticket);
                 PublishForWake();
             }
         }
@@ -1490,6 +1493,7 @@ internal static partial class IdleMemoryCoordinator
 
     private static void OnMouseHooksCleared()
     {
+        QueueUnfocusedWindowCheck();
         if (!Volatile.Read(ref _tidyDeferredByMouseHook))
         {
             return;
@@ -1587,6 +1591,11 @@ internal static partial class IdleMemoryCoordinator
         if (lossLeftOver)
         {
             Schedule();
+        }
+
+        if (HasVisibleNonMaintenanceWindow())
+        {
+            QueueUnfocusedWindowCheck();
         }
     }
 

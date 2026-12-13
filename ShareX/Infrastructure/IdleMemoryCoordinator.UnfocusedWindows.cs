@@ -53,10 +53,12 @@ internal static partial class IdleMemoryCoordinator
     private static readonly ConditionalWeakTable<Window, WindowFocusSubscription> WindowFocusSubscriptions = new();
     private static CancellationTokenSource? _unfocusedReleaseCts;
     private static long _unfocusedReleaseTicket;
+    private static long _lastPagedOutTicket;
     private static int _unfocusedCheckQueued;
     private static int _unfocusedWindowPageOutCount;
     private static bool _unfocusedFullscreenSeen;
     private static long? _unfocusedFullscreenGoneAt;
+    private static int _unfocusedMouseHookRetryAttempt;
 
     private sealed class WindowFocusSubscription
     {
@@ -64,9 +66,14 @@ internal static partial class IdleMemoryCoordinator
         public EventHandler? DeactivatedHandler;
     }
 
+    private static bool IsCaptureOverlayOrToast(Window window) => window.GetType().Name is
+        "RegionCaptureWindow" or "ScrollingCaptureRegionWindow" or "NotificationWindow";
+
     private static void AttachWindowFocusHandlers(Window window)
     {
-        if (ReferenceEquals(window, _activeJanitorWindow) || RegionCaptureIntegration.IsParkedOrMaintenanceWindow(window))
+        if (ReferenceEquals(window, _activeJanitorWindow) ||
+            RegionCaptureIntegration.IsParkedOrMaintenanceWindow(window) ||
+            IsCaptureOverlayOrToast(window))
         {
             return;
         }
@@ -98,6 +105,7 @@ internal static partial class IdleMemoryCoordinator
     {
         if (ReferenceEquals(window, _activeJanitorWindow) ||
             RegionCaptureIntegration.IsParkedOrMaintenanceWindow(window) ||
+            IsCaptureOverlayOrToast(window) ||
             Volatile.Read(ref _shutdown) != 0 ||
             ApplicationLifecycle.IsClosing)
         {
@@ -107,31 +115,25 @@ internal static partial class IdleMemoryCoordinator
         CancelUnfocusedWindowMonitors();
         OnWindowActivityForAutoHide();
 
-        // Prefetch any paged-out pages back into standby RAM immediately on focus return. If pages were paged out
-        // (drift monitor running), also bump the ticket so background drift page-outs stop while the user works.
-        if (Volatile.Read(ref _pagedOut) != null)
-        {
-            NotifyOtherActivity();
-        }
-        else
-        {
-            Wake(forCapture: false);
-        }
+        // Always mark non-capture activity when a normal ShareX window takes focus (even if MainWindowIntegration.Activate
+        // already called Wake() and cleared _pagedOut beforehand), cancelling any pending deferred tidy or drift monitor
+        // and prefetching any paged-out pages back into standby RAM in bulk.
+        NotifyOtherActivity();
     }
 
     private static void OnTrackedWindowDeactivated(Window window)
     {
         if (ReferenceEquals(window, _activeJanitorWindow) ||
             RegionCaptureIntegration.IsParkedOrMaintenanceWindow(window) ||
+            IsCaptureOverlayOrToast(window) ||
             Volatile.Read(ref _shutdown) != 0 ||
             ApplicationLifecycle.IsClosing)
         {
             return;
         }
 
-        // Only consider unfocused-window timers when the deactivated window is still visible (or another visible
-        // ShareX window remains open). Hiding/closing the last window must NOT bump _ticket or interfere with
-        // CaptureBase's HideToTray + NotifyActivity sequence.
+        // Only consider unfocused-window timers when a visible non-maintenance ShareX window remains open.
+        // Hiding/closing the last window must NOT bump _ticket or interfere with CaptureBase's HideToTray + NotifyActivity.
         QueueUnfocusedWindowCheck();
     }
 
@@ -173,13 +175,19 @@ internal static partial class IdleMemoryCoordinator
         }
 
         long ticket = Volatile.Read(ref _ticket);
-        if (Volatile.Read(ref _pagedOut) == null)
+
+        // If the primary release already deferred for fullscreen/mouse-hook on this ticket, let that deferral
+        // own the 45 s post-fullscreen settle and page-out rather than arming a competing unfocused timer.
+        if (!Volatile.Read(ref _tidyDeferred) && !IsAlreadyPagedOutForTicket(ticket))
         {
-            ArmUnfocusedReleaseTimer(ticket, Math.Max(0, UnfocusedWindowReleaseDelayMilliseconds), resetFullscreenState: true);
+            ArmUnfocusedReleaseTimer(ticket, Math.Max(0, UnfocusedWindowReleaseDelayMilliseconds), resetState: true);
         }
 
         EvaluateAutoHideTimerOnUi(ticket);
     }
+
+    private static bool IsAlreadyPagedOutForTicket(long ticket) =>
+        Volatile.Read(ref _pagedOut) != null && Volatile.Read(ref _lastPagedOutTicket) == ticket;
 
     private static bool HasVisibleNonMaintenanceWindow()
     {
@@ -192,14 +200,14 @@ internal static partial class IdleMemoryCoordinator
         {
             if (ReferenceEquals(window, _activeJanitorWindow)) continue;
             if (!window.IsVisible || RegionCaptureIntegration.IsParkedOrMaintenanceWindow(window)) continue;
-            if (window.GetType().Name is "RegionCaptureWindow" or "ScrollingCaptureRegionWindow") continue;
+            if (IsCaptureOverlayOrToast(window)) continue;
             return true;
         }
 
         return false;
     }
 
-    private static void ArmUnfocusedReleaseTimer(long ticket, int delayMs, bool resetFullscreenState)
+    private static void ArmUnfocusedReleaseTimer(long ticket, int delayMs, bool resetState)
     {
         CancellationTokenSource? previous = null;
         CancellationTokenSource cts;
@@ -212,15 +220,16 @@ internal static partial class IdleMemoryCoordinator
                 return;
             }
 
-            if (resetFullscreenState && _unfocusedReleaseCts != null && _unfocusedReleaseTicket == ticket)
+            if (resetState && _unfocusedReleaseCts != null && _unfocusedReleaseTicket == ticket)
             {
                 return;
             }
 
-            if (resetFullscreenState)
+            if (resetState)
             {
                 _unfocusedFullscreenSeen = false;
                 _unfocusedFullscreenGoneAt = null;
+                _unfocusedMouseHookRetryAttempt = 0;
             }
 
             cts = new CancellationTokenSource();
@@ -251,7 +260,7 @@ internal static partial class IdleMemoryCoordinator
                 return;
             }
 
-            await Dispatcher.UIThread.InvokeAsync(() => ExecuteUnfocusedWindowReleaseOnUiAsync(ticket, cts, token));
+            await Dispatcher.UIThread.InvokeAsync(() => ExecuteUnfocusedWindowReleaseOnUiAsync(ticket, token));
         }
         catch (OperationCanceledException)
         {
@@ -274,7 +283,7 @@ internal static partial class IdleMemoryCoordinator
         }
     }
 
-    private static async Task ExecuteUnfocusedWindowReleaseOnUiAsync(long ticket, CancellationTokenSource activeCts, CancellationToken token)
+    private static async Task ExecuteUnfocusedWindowReleaseOnUiAsync(long ticket, CancellationToken token)
     {
         Dispatcher.UIThread.VerifyAccess();
 
@@ -287,7 +296,8 @@ internal static partial class IdleMemoryCoordinator
             if (!CanRunQuietGpuMaintenanceOnUi(ticket, token) ||
                 AnyWindowActive() ||
                 !HasVisibleNonMaintenanceWindow() ||
-                Volatile.Read(ref _pagedOut) != null)
+                Volatile.Read(ref _tidyDeferred) ||
+                IsAlreadyPagedOutForTicket(ticket))
             {
                 return;
             }
@@ -297,22 +307,9 @@ internal static partial class IdleMemoryCoordinator
                 return;
             }
 
-            if (TryGetDeferredWaitReason(out string? waitReason, out _))
+            if (TryGetDeferredWaitReason(out string? waitReason, out bool byMouseHook))
             {
-                bool fullscreen = waitReason == FullscreenWaitReason;
-                lock (Sync)
-                {
-                    if (ticket == Volatile.Read(ref _ticket))
-                    {
-                        if (fullscreen)
-                        {
-                            _unfocusedFullscreenSeen = true;
-                        }
-                        _unfocusedFullscreenGoneAt = null;
-                    }
-                }
-
-                ArmUnfocusedReleaseTimer(ticket, Math.Max(0, TidyRetryDelayMilliseconds), resetFullscreenState: false);
+                RetryUnfocusedAfterWait(ticket, waitReason, byMouseHook);
                 return;
             }
 
@@ -323,7 +320,7 @@ internal static partial class IdleMemoryCoordinator
                 ArmUnfocusedReleaseTimer(
                     ticket,
                     (int)Math.Min(settleLeftMs, Math.Max(1, FullscreenSettleCheckMilliseconds)),
-                    resetFullscreenState: false);
+                    resetState: false);
                 return;
             }
 
@@ -368,9 +365,15 @@ internal static partial class IdleMemoryCoordinator
             if (!CanRunQuietGpuMaintenanceOnUi(ticket, token) ||
                 AnyWindowActive() ||
                 !HasVisibleNonMaintenanceWindow() ||
-                ShareX.Tools.MouseHighlighterManager.IsManuallyActive ||
-                TryGetDeferredWaitReason(out _, out _))
+                Volatile.Read(ref _tidyDeferred) ||
+                ShareX.Tools.MouseHighlighterManager.IsManuallyActive)
             {
+                return;
+            }
+
+            if (TryGetDeferredWaitReason(out string? lateWaitReason, out bool lateByMouseHook))
+            {
+                RetryUnfocusedAfterWait(ticket, lateWaitReason, lateByMouseHook);
                 return;
             }
 
@@ -399,6 +402,44 @@ internal static partial class IdleMemoryCoordinator
             {
                 ReleaseGate.Release();
             }
+        }
+    }
+
+    private static void RetryUnfocusedAfterWait(long ticket, string? waitReason, bool byMouseHook)
+    {
+        bool fullscreen = waitReason == FullscreenWaitReason;
+        int maxMouseAttempts = Math.Max(0, MaxTidyRetryAttempts);
+        bool shouldRetry = true;
+
+        lock (Sync)
+        {
+            if (ticket != Volatile.Read(ref _ticket))
+            {
+                return;
+            }
+
+            if (fullscreen)
+            {
+                _unfocusedFullscreenSeen = true;
+                _unfocusedFullscreenGoneAt = null;
+            }
+            else
+            {
+                _unfocusedFullscreenGoneAt = null;
+                if (byMouseHook)
+                {
+                    _unfocusedMouseHookRetryAttempt++;
+                    if (_unfocusedMouseHookRetryAttempt > maxMouseAttempts)
+                    {
+                        shouldRetry = false;
+                    }
+                }
+            }
+        }
+
+        if (shouldRetry)
+        {
+            ArmUnfocusedReleaseTimer(ticket, Math.Max(0, TidyRetryDelayMilliseconds), resetState: false);
         }
     }
 
@@ -439,6 +480,7 @@ internal static partial class IdleMemoryCoordinator
         _unfocusedReleaseTicket = 0;
         _unfocusedFullscreenSeen = false;
         _unfocusedFullscreenGoneAt = null;
+        _unfocusedMouseHookRetryAttempt = 0;
         CancellationTokenSource? previousAutoHide = ClearAutoHideTimerLocked();
         return (previousRelease, previousAutoHide);
     }
@@ -448,6 +490,7 @@ internal static partial class IdleMemoryCoordinator
         UnfocusedWindowReleaseDelayMilliseconds = DefaultUnfocusedWindowReleaseDelayMilliseconds;
         Volatile.Write(ref _unfocusedWindowPageOutCount, 0);
         Volatile.Write(ref _unfocusedCheckQueued, 0);
+        Volatile.Write(ref _lastPagedOutTicket, 0);
         ResetAutoHideForTesting();
     }
 

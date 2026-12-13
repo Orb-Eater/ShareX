@@ -50,7 +50,15 @@ namespace ShareX.ImageEditor.Presentation.Views
             _viewModel.IsDirty ||
             _viewModel.HasUnsavedClipboardChanges ||
             _viewModel.IsModalOpen ||
-            _viewModel.UseContinueWorkflow;
+            _viewModel.UseContinueWorkflow ||
+            _viewModel.IsEffectPreviewActive ||
+            HasActiveCanvasTextEditor();
+
+        private bool HasActiveCanvasTextEditor()
+        {
+            Canvas? canvas = this.FindControl<EditorView>("EditorViewControl")?.FindControl<Canvas>("AnnotationCanvas");
+            return canvas != null && canvas.Children.OfType<TextBox>().Any();
+        }
 
         public EditorWindow() : this(null)
         {

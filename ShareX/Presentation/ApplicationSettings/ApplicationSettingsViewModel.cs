@@ -960,6 +960,7 @@ public sealed class ApplicationSettingsViewModel : INotifyPropertyChanged, IDisp
             {
                 LanguageHelper.ChangeLanguage(Settings.Language);
                 Reload();
+                IdleMemoryCoordinator.NotifyAutoHideSettingsChanged();
                 await UpdateApplicationAsync();
                 StatusMessage = string.Format(Strings.ApplicationSettingsWindow_BackupImportedFrom, path);
             }
@@ -1003,6 +1004,7 @@ public sealed class ApplicationSettingsViewModel : INotifyPropertyChanged, IDisp
             });
             LanguageHelper.ChangeLanguage(Settings.Language);
             Reload();
+            IdleMemoryCoordinator.NotifyAutoHideSettingsChanged();
             await UpdateApplicationAsync();
             StatusMessage = Strings.ApplicationSettingsWindow_SettingsReset;
         }
