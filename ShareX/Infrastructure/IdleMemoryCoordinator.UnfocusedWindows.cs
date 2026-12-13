@@ -67,7 +67,7 @@ internal static partial class IdleMemoryCoordinator
     }
 
     private static bool IsCaptureOverlayOrToast(Window window) => window.GetType().Name is
-        "RegionCaptureWindow" or "ScrollingCaptureRegionWindow" or "NotificationWindow";
+        "RegionCaptureWindow" or "RegionCaptureTransparentWindow" or "ScrollingCaptureRegionWindow" or "NotificationWindow";
 
     private static void AttachWindowFocusHandlers(Window window)
     {
@@ -410,6 +410,7 @@ internal static partial class IdleMemoryCoordinator
         bool fullscreen = waitReason == FullscreenWaitReason;
         int maxMouseAttempts = Math.Max(0, MaxTidyRetryAttempts);
         bool shouldRetry = true;
+        CancellationTokenSource? exhaustedCts = null;
 
         lock (Sync)
         {
@@ -432,6 +433,8 @@ internal static partial class IdleMemoryCoordinator
                     if (_unfocusedMouseHookRetryAttempt > maxMouseAttempts)
                     {
                         shouldRetry = false;
+                        exhaustedCts = _unfocusedReleaseCts;
+                        _unfocusedReleaseCts = null;
                     }
                 }
             }
@@ -440,6 +443,10 @@ internal static partial class IdleMemoryCoordinator
         if (shouldRetry)
         {
             ArmUnfocusedReleaseTimer(ticket, Math.Max(0, TidyRetryDelayMilliseconds), resetState: false);
+        }
+        else
+        {
+            CancelQuietly(exhaustedCts);
         }
     }
 

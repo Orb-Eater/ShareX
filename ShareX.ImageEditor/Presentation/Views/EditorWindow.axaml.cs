@@ -55,8 +55,20 @@ namespace ShareX.ImageEditor.Presentation.Views
 
         private bool HasActiveCanvasTextEditor()
         {
-            Canvas? canvas = this.FindControl<EditorView>("EditorViewControl")?.FindControl<Canvas>("AnnotationCanvas");
-            return canvas != null && canvas.Children.OfType<TextBox>().Any();
+            EditorView? editorView = this.FindControl<EditorView>("EditorViewControl");
+            if (editorView == null)
+            {
+                return false;
+            }
+
+            Canvas? annotationCanvas = editorView.FindControl<Canvas>("AnnotationCanvas");
+            if (annotationCanvas != null && annotationCanvas.Children.OfType<TextBox>().Any())
+            {
+                return true;
+            }
+
+            Canvas? overlayCanvas = editorView.FindControl<Canvas>("OverlayCanvas");
+            return overlayCanvas != null && overlayCanvas.Children.OfType<TextBox>().Any();
         }
 
         public EditorWindow() : this(null)
