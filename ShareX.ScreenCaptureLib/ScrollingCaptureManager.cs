@@ -27,6 +27,7 @@ using ShareX.AvaloniaUI.Integration;
 using ShareX.HelpersLib;
 using ShareX.ScreenCaptureLib.Presentation.RegionCapture;
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Runtime.InteropServices;
@@ -44,6 +45,7 @@ namespace ShareX.ScreenCaptureLib
         public bool WasCanceled => cancelRequested;
 
         private static readonly object EscapeHookLock = new();
+        private static readonly HashSet<WindowsRegionEscapeHook> ActiveEscapeHooks = new();
         private static WindowsRegionEscapeHook _lingeringEscapeHook;
 
         private volatile bool isCapturing;
@@ -934,12 +936,12 @@ namespace ShareX.ScreenCaptureLib
 
         internal sealed class EscapeHookHandle
         {
-            public WindowsRegionEscapeHook Hook { get; }
             private Action _callback;
 
-            public EscapeHookHandle(WindowsRegionEscapeHook hook, Action callback)
+            public WindowsRegionEscapeHook Hook { get; internal set; }
+
+            public EscapeHookHandle(Action callback)
             {
-                Hook = hook;
                 _callback = callback;
             }
 
@@ -976,17 +978,20 @@ namespace ShareX.ScreenCaptureLib
                 DisposeHookOffUi(previousLingering);
             }
 
-            // Use a weak-free indirection cell whose callback is cleared on Disarm() so a lingering Escape hook
-            // never pins the canceled ScrollingCaptureManager or ScrollingCaptureWindow instance in memory.
-            Action callbackBox = onEscapePressed;
+            // Construct the handle before starting the hook thread so Disarm() cleanly clears _callback
+            // with zero shared-variable race and never pins a canceled manager or window in memory.
+            EscapeHookHandle handle = new(onEscapePressed);
             WindowsRegionEscapeHook hook = WindowsRegionEscapeHook.Start(
-                () => Volatile.Read(ref callbackBox)?.Invoke(),
+                handle.Fire,
                 initialHwnd: 0,
                 initialArmed: true);
+            handle.Hook = hook;
 
-            EscapeHookHandle handle = new(hook, onEscapePressed);
-            // Replace hook callback reference with handle.Fire so Disarm() clears the target cleanly.
-            callbackBox = handle.Fire;
+            lock (EscapeHookLock)
+            {
+                ActiveEscapeHooks.Add(hook);
+            }
+
             return handle;
         }
 
@@ -1011,6 +1016,7 @@ namespace ShareX.ScreenCaptureLib
                 WindowsRegionEscapeHook oldLingering;
                 lock (EscapeHookLock)
                 {
+                    ActiveEscapeHooks.Remove(hook);
                     oldLingering = _lingeringEscapeHook;
                     _lingeringEscapeHook = hook;
                 }
@@ -1018,10 +1024,14 @@ namespace ShareX.ScreenCaptureLib
                 {
                     DisposeHookOffUi(oldLingering);
                 }
-                hook.BeginLingerStop(triggeredByEscape: true);
+                BeginLingerStopOffUi(hook);
             }
             else
             {
+                lock (EscapeHookLock)
+                {
+                    ActiveEscapeHooks.Remove(hook);
+                }
                 DisposeHookOffUi(hook);
             }
         }
@@ -1029,13 +1039,35 @@ namespace ShareX.ScreenCaptureLib
         internal static void ShutdownEscapeHooks()
         {
             WindowsRegionEscapeHook lingering;
+            List<WindowsRegionEscapeHook> active;
             lock (EscapeHookLock)
             {
                 lingering = _lingeringEscapeHook;
                 _lingeringEscapeHook = null;
+                active = ActiveEscapeHooks.Count > 0 ? new List<WindowsRegionEscapeHook>(ActiveEscapeHooks) : null;
+                ActiveEscapeHooks.Clear();
             }
 
-            lingering?.Dispose();
+            if (active != null)
+            {
+                foreach (WindowsRegionEscapeHook hook in active)
+                {
+                    try { hook.Dispose(); } catch { }
+                }
+            }
+
+            if (lingering != null)
+            {
+                try { lingering.Dispose(); } catch { }
+            }
+        }
+
+        private static void BeginLingerStopOffUi(WindowsRegionEscapeHook hook)
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(static h =>
+            {
+                try { h.BeginLingerStop(triggeredByEscape: true); } catch { }
+            }, hook, preferLocal: false);
         }
 
         private static void DisposeHookOffUi(WindowsRegionEscapeHook hook)

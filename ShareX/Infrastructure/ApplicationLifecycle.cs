@@ -157,6 +157,7 @@ internal static class ApplicationLifecycle
             else
             {
                 ShareX.ScreenCaptureLib.Presentation.RegionCapture.RegionCaptureIntegration.Shutdown();
+                ShareX.ScreenCaptureLib.ScrollingCaptureWindowIntegration.ShutdownEscapeHooks();
                 AvaloniaBootstrapper.Shutdown();
                 ShareX.ScreenCaptureLib.DxgiDesktopCapturer.Shutdown();
             }

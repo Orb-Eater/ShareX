@@ -1053,7 +1053,7 @@ namespace ShareX
             await ScrollingCaptureWindowIntegration.ShowOptionsAsync(
                 scrollingOptions,
                 img => RunScrollingCaptureTask(img, taskSettings, scrollingOptions, null, null),
-                () => PlayNotificationSoundAsync(NotificationSound.ActionCompleted, taskSettings),
+                () => PlayNotificationSoundAsync(NotificationSound.ActionCompleted, TaskSettings.GetSafeTaskSettings(taskSettings)),
                 regionOptions,
                 (img, isCurrent, onSaved) => RunScrollingCaptureTask(img, taskSettings, scrollingOptions, isCurrent, onSaved),
                 (img, isCurrent) => SaveTallScrollingCaptureAsTiffAsync(img, taskSettings, isCurrent),
