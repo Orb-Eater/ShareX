@@ -61,8 +61,6 @@ internal static partial class IdleMemoryCoordinator
     internal static int AutoClosedWindowCount => Volatile.Read(ref _autoClosedWindowCount);
 
     private static long _autoHideTicket;
-    private static bool _autoHideFullscreenSeen;
-    private static long? _autoHideFullscreenGoneAt;
     private static int _autoHiddenWindowCount;
     private static int _autoClosedWindowCount;
 
@@ -82,20 +80,9 @@ internal static partial class IdleMemoryCoordinator
         {
             previous = TakeAutoHideCtsLocked();
             _autoHideTicket = 0;
-            _autoHideFullscreenSeen = false;
-            _autoHideFullscreenGoneAt = null;
         }
         CancelQuietly(previous);
         QueueUnfocusedWindowCheck();
-    }
-
-    static partial void OnWindowActivityForAutoHide()
-    {
-        lock (Sync)
-        {
-            _autoHideFullscreenSeen = false;
-            _autoHideFullscreenGoneAt = null;
-        }
     }
 
     static partial void ResetAutoHideForTesting()
@@ -107,8 +94,6 @@ internal static partial class IdleMemoryCoordinator
         lock (Sync)
         {
             _autoHideTicket = 0;
-            _autoHideFullscreenSeen = false;
-            _autoHideFullscreenGoneAt = null;
         }
     }
 
@@ -121,8 +106,6 @@ internal static partial class IdleMemoryCoordinator
             {
                 previous = TakeAutoHideCtsLocked();
                 _autoHideTicket = 0;
-                _autoHideFullscreenSeen = false;
-                _autoHideFullscreenGoneAt = null;
             }
             CancelQuietly(previous);
             return;
@@ -133,7 +116,7 @@ internal static partial class IdleMemoryCoordinator
             return;
         }
 
-        ArmAutoHideTimer(ticket, GetAutoHideDelayMilliseconds(), resetFullscreenState: true);
+        ArmAutoHideTimer(ticket, GetAutoHideDelayMilliseconds(), keepIfArmed: true);
     }
 
     private static bool IsAutoHideEnabled()
@@ -184,7 +167,7 @@ internal static partial class IdleMemoryCoordinator
         }
     }
 
-    private static void ArmAutoHideTimer(long ticket, int delayMs, bool resetFullscreenState)
+    private static void ArmAutoHideTimer(long ticket, int delayMs, bool keepIfArmed)
     {
         CancellationTokenSource? previous;
         CancellationTokenSource cts;
@@ -197,15 +180,9 @@ internal static partial class IdleMemoryCoordinator
                 return;
             }
 
-            if (resetFullscreenState && _autoHideCtsField != null && _autoHideTicket == ticket)
+            if (keepIfArmed && _autoHideCtsField != null && _autoHideTicket == ticket)
             {
                 return;
-            }
-
-            if (resetFullscreenState)
-            {
-                _autoHideFullscreenSeen = false;
-                _autoHideFullscreenGoneAt = null;
             }
 
             cts = new CancellationTokenSource();
@@ -273,37 +250,42 @@ internal static partial class IdleMemoryCoordinator
             return;
         }
 
-        if (AnyWindowActive() ||
-            RegionCaptureIntegration.IsCaptureInFlight ||
-            RegionCaptureIntegration.ActiveWindowCount > 0 ||
-            TaskManager.IsBusy ||
-            ScreenRecordManager.IsRecording)
+        if (AnyWindowActive() || IsBusyForWindowWatch())
         {
             return;
         }
 
-        if (IsForegroundFullscreenForTidy())
+        // The mouse highlighter is on (the idle release holds back for it too): look again later.
+        if (ShareX.Tools.MouseHighlighterManager.IsManuallyActive)
         {
-            lock (Sync)
-            {
-                if (ticket == Volatile.Read(ref _ticket))
-                {
-                    _autoHideFullscreenSeen = true;
-                    _autoHideFullscreenGoneAt = null;
-                }
-            }
-
-            ArmAutoHideTimer(ticket, Math.Max(0, TidyRetryDelayMilliseconds), resetFullscreenState: false);
+            ArmAutoHideTimer(ticket, Math.Max(0, TidyRetryDelayMilliseconds), keepIfArmed: false);
             return;
         }
 
-        long settleLeftMs = AutoHideFullscreenSettleLeftMilliseconds(ticket);
-        if (settleLeftMs > 0)
+        // The deferred release holds its page-out (or tidy) back for a fullscreen window: closing windows and starting a
+        // new release now would end that wait. Its end queues the window check again, which keeps this timer.
+        bool deferredReleaseWaits;
+        lock (Sync)
+        {
+            deferredReleaseWaits = Volatile.Read(ref _tidyDeferred) && _fullscreenSeenInDeferral;
+        }
+
+        if (deferredReleaseWaits)
+        {
+            ArmAutoHideTimer(ticket, Math.Max(0, TidyRetryDelayMilliseconds), keepIfArmed: false);
+            return;
+        }
+
+        // Nothing is hidden or closed while a fullscreen window is in front, or until none has been for the settle time
+        // (seen by this sweep or by any other wait in this idle period).
+        if (IsHeldByFullscreenWatch(writeLine: true, out bool inFront, out long settleLeftMs))
         {
             ArmAutoHideTimer(
                 ticket,
-                (int)Math.Min(settleLeftMs, Math.Max(1, FullscreenSettleCheckMilliseconds)),
-                resetFullscreenState: false);
+                inFront
+                    ? Math.Max(0, TidyRetryDelayMilliseconds)
+                    : (int)Math.Min(settleLeftMs, Math.Max(1, FullscreenSettleCheckMilliseconds)),
+                keepIfArmed: false);
             return;
         }
 
@@ -327,10 +309,7 @@ internal static partial class IdleMemoryCoordinator
                     Volatile.Read(ref _shutdown) != 0 ||
                     ApplicationLifecycle.IsClosing ||
                     AnyWindowActive() ||
-                    TaskManager.IsBusy ||
-                    RegionCaptureIntegration.IsCaptureInFlight ||
-                    RegionCaptureIntegration.ActiveWindowCount > 0 ||
-                    ScreenRecordManager.IsRecording)
+                    IsBusyForWindowWatch())
                 {
                     break;
                 }
@@ -380,21 +359,11 @@ internal static partial class IdleMemoryCoordinator
             DebugHelper.WriteLine($"Idle window cleanup: hid {hiddenCount} main window(s) to tray, closed {closedCount} clean unfocused window(s).");
             Schedule();
         }
-    }
-
-    private static long AutoHideFullscreenSettleLeftMilliseconds(long ticket)
-    {
-        lock (Sync)
+        else
         {
-            if (ticket != Volatile.Read(ref _ticket) || !_autoHideFullscreenSeen)
-            {
-                return 0;
-            }
-
-            long now = Environment.TickCount64;
-            _autoHideFullscreenGoneAt ??= now;
-            long left = FullscreenSettleMilliseconds - (now - _autoHideFullscreenGoneAt.Value);
-            return left > 0 ? left : 0;
+            // A context loss a window wait held back (see OnCompositorContextDisposed): the settle is over, so a new idle
+            // release sweeps for it.
+            ScheduleForHeldContextLoss(ticket);
         }
     }
 
@@ -426,7 +395,8 @@ internal static partial class IdleMemoryCoordinator
         if (!window.IsVisible ||
             window.IsActive ||
             ReferenceEquals(window, _activeJanitorWindow) ||
-            RegionCaptureIntegration.IsParkedOrMaintenanceWindow(window))
+            RegionCaptureIntegration.IsParkedOrMaintenanceWindow(window) ||
+            IsHelperWindow(window))
         {
             return IdleWindowAutoHideAction.Skip;
         }
@@ -480,7 +450,9 @@ internal static partial class IdleMemoryCoordinator
             return pixelEditorWindow.HasUnsavedChanges ? IdleWindowAutoHideAction.Skip : IdleWindowAutoHideAction.Close;
         }
 
-        if (window is ScrollingCaptureWindow scrollingWindow && IsScrollingCaptureWindowActive(scrollingWindow))
+        // A running capture, or its options open (edits there are kept only on Save).
+        if (window is ScrollingCaptureWindow scrollingWindow &&
+            (IsScrollingCaptureWindowActive(scrollingWindow) || scrollingWindow.IsOptionsOverlayOpen))
         {
             return IdleWindowAutoHideAction.Skip;
         }

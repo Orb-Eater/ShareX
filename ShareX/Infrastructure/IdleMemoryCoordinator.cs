@@ -89,7 +89,8 @@ internal static partial class IdleMemoryCoordinator
     internal const long DefaultTidyExcessCommitThresholdBytes = 6L * 1024 * 1024;
     private const int IdleRetireTrimDelayMs = 300;
     private const int IdleRetireTrimRetryDelayMs = 50;
-    private const int IdleRecheckMilliseconds = 5 * 60 * 1000;
+    // How often the quiet GPU maintenance looks again while an image window stays open.
+    internal const int DefaultImageWindowRecheckMilliseconds = 5 * 60 * 1000;
     // How often the drift check looks at the working set while pages are paged out (one system call). Pages keep coming
     // back in steps: thread-pool, garbage-collector and Windows worker threads end 20-40 s after their last work, and
     // each ending thread brings a few hundred KB back (13 pool threads: 2.9 MB); the runtime also compiles code that
@@ -247,6 +248,7 @@ internal static partial class IdleMemoryCoordinator
     internal static int MaxTidyRetryAttempts { get; set; } = DefaultMaxTidyRetryAttempts;
     internal static int FullscreenSettleMilliseconds { get; set; } = DefaultFullscreenSettleMilliseconds;
     internal static int FullscreenSettleCheckMilliseconds { get; set; } = DefaultFullscreenSettleCheckMilliseconds;
+    internal static int ImageWindowRecheckMilliseconds { get; set; } = DefaultImageWindowRecheckMilliseconds;
     // Idle releases whose page-out a fullscreen window held back and that paged out later, once it was gone.
     internal static int FullscreenDeferredPageOutCount => Volatile.Read(ref _fullscreenDeferredPageOutCount);
     private static int _fullscreenDeferredPageOutCount;
@@ -367,8 +369,7 @@ internal static partial class IdleMemoryCoordinator
         CancellationTokenSource? previous;
         CancellationTokenSource? previousRetry;
         CancellationTokenSource? previousDrift;
-        CancellationTokenSource? previousUnfocusedRelease;
-        CancellationTokenSource? previousAutoHide;
+        WindowWatchTimers previousWatches;
         Timer? previousGuard;
         bool pageOutDropped;
         lock (Sync)
@@ -379,7 +380,7 @@ internal static partial class IdleMemoryCoordinator
             previousRetry = ClearDeferredTidyLocked(out pageOutDropped);
             previousDrift = _driftCts;
             _driftCts = null;
-            (previousUnfocusedRelease, previousAutoHide) = ClearUnfocusedWindowMonitorsLocked();
+            previousWatches = EndWindowWatchesLocked();
             previousGuard = TakeCapturePageGuardLocked();
         }
 
@@ -389,8 +390,7 @@ internal static partial class IdleMemoryCoordinator
         CancelQuietly(previous);
         CancelQuietly(previousRetry);
         CancelQuietly(previousDrift);
-        CancelQuietly(previousUnfocusedRelease);
-        CancelQuietly(previousAutoHide);
+        previousWatches.Cancel();
         previousGuard?.Dispose();
         if (pageOutDropped)
         {
@@ -427,8 +427,7 @@ internal static partial class IdleMemoryCoordinator
         CancellationTokenSource? previous;
         CancellationTokenSource? previousRetry;
         CancellationTokenSource? previousDrift;
-        CancellationTokenSource? previousUnfocusedRelease;
-        CancellationTokenSource? previousAutoHide;
+        WindowWatchTimers previousWatches;
         Timer? previousGuard;
         long ticket;
         bool pageOutDropped;
@@ -446,15 +445,14 @@ internal static partial class IdleMemoryCoordinator
             previousRetry = ClearDeferredTidyLocked(out pageOutDropped);
             previousDrift = _driftCts;
             _driftCts = null;
-            (previousUnfocusedRelease, previousAutoHide) = ClearUnfocusedWindowMonitorsLocked();
+            previousWatches = EndWindowWatchesLocked();
             previousGuard = TakeCapturePageGuardLocked();
         }
 
         CancelQuietly(previous);
         CancelQuietly(previousRetry);
         CancelQuietly(previousDrift);
-        CancelQuietly(previousUnfocusedRelease);
-        CancelQuietly(previousAutoHide);
+        previousWatches.Cancel();
         previousGuard?.Dispose();
         if (pageOutDropped)
         {
@@ -543,8 +541,7 @@ internal static partial class IdleMemoryCoordinator
         CancellationTokenSource? previous;
         CancellationTokenSource? previousRetry;
         CancellationTokenSource? previousDrift;
-        CancellationTokenSource? previousUnfocusedRelease;
-        CancellationTokenSource? previousAutoHide;
+        WindowWatchTimers previousWatches;
         Timer? linkKeeper;
         Timer? previousGuard;
         lock (Sync)
@@ -559,15 +556,14 @@ internal static partial class IdleMemoryCoordinator
             previousRetry = ClearDeferredTidyLocked();
             previousDrift = _driftCts;
             _driftCts = null;
-            (previousUnfocusedRelease, previousAutoHide) = ClearUnfocusedWindowMonitorsLocked();
+            previousWatches = EndWindowWatchesLocked();
             previousGuard = TakeCapturePageGuardLocked();
         }
 
         CancelQuietly(previous);
         CancelQuietly(previousRetry);
         CancelQuietly(previousDrift);
-        CancelQuietly(previousUnfocusedRelease);
-        CancelQuietly(previousAutoHide);
+        previousWatches.Cancel();
         previousGuard?.Dispose();
         linkKeeper?.Dispose();
         Interlocked.Exchange(ref _pagedOut, null);
@@ -592,8 +588,7 @@ internal static partial class IdleMemoryCoordinator
         CancellationTokenSource? previous;
         CancellationTokenSource? previousRetry;
         CancellationTokenSource? previousDrift;
-        CancellationTokenSource? previousUnfocusedRelease;
-        CancellationTokenSource? previousAutoHide;
+        WindowWatchTimers previousWatches;
         Timer? previousGuard;
         lock (Sync)
         {
@@ -605,15 +600,14 @@ internal static partial class IdleMemoryCoordinator
             previousRetry = ClearDeferredTidyLocked();
             previousDrift = _driftCts;
             _driftCts = null;
-            (previousUnfocusedRelease, previousAutoHide) = ClearUnfocusedWindowMonitorsLocked();
+            previousWatches = EndWindowWatchesLocked();
             previousGuard = TakeCapturePageGuardLocked();
         }
 
         CancelQuietly(previous);
         CancelQuietly(previousRetry);
         CancelQuietly(previousDrift);
-        CancelQuietly(previousUnfocusedRelease);
-        CancelQuietly(previousAutoHide);
+        previousWatches.Cancel();
         previousGuard?.Dispose();
         Interlocked.Exchange(ref _pagedOut, null);
         Interlocked.Exchange(ref _capturePagesForWake, null);
@@ -650,6 +644,7 @@ internal static partial class IdleMemoryCoordinator
         MaxTidyRetryAttempts = DefaultMaxTidyRetryAttempts;
         FullscreenSettleMilliseconds = DefaultFullscreenSettleMilliseconds;
         FullscreenSettleCheckMilliseconds = DefaultFullscreenSettleCheckMilliseconds;
+        ImageWindowRecheckMilliseconds = DefaultImageWindowRecheckMilliseconds;
         Volatile.Write(ref _fullscreenDeferredPageOutCount, 0);
         TidyAllocationThresholdBytes = DefaultTidyAllocationThresholdBytes;
         TidyCommitThresholdBytes = DefaultTidyCommitThresholdBytes;
@@ -721,7 +716,7 @@ internal static partial class IdleMemoryCoordinator
             else NotifyActivity();
         }
 
-        if (!IsCaptureOverlayOrToast(window))
+        if (!IsCaptureOverlayOrToast(window) && !IsHelperWindow(window))
         {
             QueueUnfocusedWindowCheck();
         }
@@ -734,9 +729,17 @@ internal static partial class IdleMemoryCoordinator
     {
         if (ReferenceEquals(window, _activeJanitorWindow)) return;
         UntrackLiveWindow(window);
-        if (HoldsImage(window) && !IsAutoHideSweepInProgress)
+        if (HoldsImage(window))
         {
-            Schedule();
+            if (!IsAutoHideSweepInProgress)
+            {
+                Schedule();
+            }
+        }
+        else if (!IsCaptureOverlayOrToast(window))
+        {
+            // The last window (or the tray menu) going may have to bring back the idle release it stopped.
+            QueueUnfocusedWindowCheck();
         }
     }
 
@@ -1193,6 +1196,9 @@ internal static partial class IdleMemoryCoordinator
             _pageOutWaitsForFullscreen |= pageOutWaits;
         }
 
+        // The other waits learn of it through the fullscreen watch (this deferral writes its own line).
+        NoteFullscreenWatchInFront(writeLine: false, lineWrittenElsewhere: true);
+
         if (firstSeen)
         {
             // With no limit, a window wrongly taken for fullscreen would hold the release for good: the log names the
@@ -1214,6 +1220,10 @@ internal static partial class IdleMemoryCoordinator
             if (ticket == Volatile.Read(ref _ticket))
             {
                 _fullscreenGoneAt = null;
+                if (_fullscreenWatchSeen)
+                {
+                    _fullscreenWatchGoneAt = null;
+                }
             }
         }
     }
@@ -1252,6 +1262,10 @@ internal static partial class IdleMemoryCoordinator
             if (!_fullscreenSeenInDeferral) return 0;
             long now = Environment.TickCount64;
             _fullscreenGoneAt ??= now;
+            if (_fullscreenWatchSeen)
+            {
+                _fullscreenWatchGoneAt ??= now;
+            }
             return Math.Max(0, FullscreenSettleMilliseconds - (now - _fullscreenGoneAt.Value));
         }
     }
@@ -1493,7 +1507,13 @@ internal static partial class IdleMemoryCoordinator
 
     private static void OnMouseHooksCleared()
     {
-        QueueUnfocusedWindowCheck();
+        // The release while ShareX windows stay open stopped looking because a hook stayed installed: look again. (Its
+        // other waits look again on their own; with no window open there is nothing to look at.)
+        if (Volatile.Read(ref _unfocusedHookGaveUpTicket) == Volatile.Read(ref _ticket))
+        {
+            QueueUnfocusedWindowCheck();
+        }
+
         if (!Volatile.Read(ref _tidyDeferredByMouseHook))
         {
             return;
@@ -1590,11 +1610,13 @@ internal static partial class IdleMemoryCoordinator
 
         if (lossLeftOver)
         {
+            // The new release queues the unfocused-window check itself when it ends.
             Schedule();
         }
-
-        if (HasVisibleNonMaintenanceWindow())
+        else if (HasVisibleNonMaintenanceWindow())
         {
+            // The release while windows stay open takes over; what this deferral saw of a fullscreen window carries over in
+            // the fullscreen watch, so that release still waits out the settle after it.
             QueueUnfocusedWindowCheck();
         }
     }
@@ -2188,8 +2210,10 @@ internal static partial class IdleMemoryCoordinator
             DxgiDesktopCapturer.ReleasePooledTilesForIdle();
         }
 
+        // Held back by the fullscreen watch: a fullscreen window in front, or the settle after one any wait in this idle
+        // period saw (a look 1-44 s after a game exit must not find the coast clear just because none is in front now).
         bool trimmedOverlay = false;
-        if (RegionCaptureIntegration.HasUntrimmedParkedWindow && !IsForegroundFullscreen())
+        if (RegionCaptureIntegration.HasUntrimmedParkedWindow && !IsHeldByFullscreenWatch())
         {
             Volatile.Write(ref _otherSinceRelease, 1);
             await RegionCaptureIntegration.TrimParkedWindowForIdleAsync();
@@ -2202,7 +2226,8 @@ internal static partial class IdleMemoryCoordinator
 
         bool ranFinalizerSweep = false;
         if (Volatile.Read(ref _pendingContextLossFinalizerSweeps) > 0 &&
-            !TryGetTidyWaitReason(out _, out _))
+            !TryGetTidyWaitReason(out _, out _) &&
+            !IsHeldByFullscreenWatch())
         {
             Volatile.Write(ref _otherSinceRelease, 1);
             int seenLossCount = Interlocked.Exchange(ref _pendingContextLossFinalizerSweeps, 0);
@@ -2231,7 +2256,7 @@ internal static partial class IdleMemoryCoordinator
         bool ranGpuTrim = false;
         if (needsGpuTrim)
         {
-            if (!IsForegroundFullscreen())
+            if (!IsHeldByFullscreenWatch())
             {
                 Volatile.Write(ref _pendingImageWindowGpuTrim, 0);
                 Volatile.Write(ref _otherSinceRelease, 1);
@@ -2288,6 +2313,11 @@ internal static partial class IdleMemoryCoordinator
         return true;
     }
 
+    // The quiet GPU recheck while an image window stays open. Its own timer, not the drift check's: a page-out while the
+    // window stays open (see ExecuteUnfocusedWindowReleaseOnUiAsync) starts the drift check, which must not end the
+    // recheck that still owes a GPU trim held back by a fullscreen window. A new idle period ends both.
+    private static CancellationTokenSource? _quietRecheckCts;
+
     private static void StartImageWindowQuietRecheck(long ticket)
     {
         CancellationTokenSource recheckCts = new();
@@ -2299,8 +2329,8 @@ internal static partial class IdleMemoryCoordinator
                 recheckCts.Dispose();
                 return;
             }
-            previous = _driftCts;
-            _driftCts = recheckCts;
+            previous = _quietRecheckCts;
+            _quietRecheckCts = recheckCts;
         }
 
         CancelQuietly(previous);
@@ -2317,7 +2347,7 @@ internal static partial class IdleMemoryCoordinator
                    !ApplicationLifecycle.IsClosing &&
                    ticket == Volatile.Read(ref _ticket))
             {
-                await Task.Delay(IdleRecheckMilliseconds, token).ConfigureAwait(false);
+                await Task.Delay(Math.Max(1, ImageWindowRecheckMilliseconds), token).ConfigureAwait(false);
                 if (token.IsCancellationRequested ||
                     Volatile.Read(ref _shutdown) != 0 ||
                     ApplicationLifecycle.IsClosing ||
@@ -2363,9 +2393,9 @@ internal static partial class IdleMemoryCoordinator
         {
             lock (Sync)
             {
-                if (ReferenceEquals(_driftCts, cts))
+                if (ReferenceEquals(_quietRecheckCts, cts))
                 {
-                    _driftCts = null;
+                    _quietRecheckCts = null;
                 }
             }
             cts.Dispose();
@@ -3484,8 +3514,17 @@ internal static partial class IdleMemoryCoordinator
             // A game exit or a display mode switch disposes the context. A deferral that has seen a fullscreen window
             // sweeps for the loss itself, once none has been in front for FullscreenSettleMilliseconds; a new idle period
             // would drop it and release QuietDelayMilliseconds after the loss, with no wait after the window.
+            // The same holds for a wait while ShareX windows stay open (or for the last one to go) that the fullscreen watch
+            // holds: it starts the release that sweeps for the loss once the settle is over (ScheduleForHeldContextLoss).
+            bool windowWaitHolds = _fullscreenWatchSeen &&
+                (_unfocusedReleaseCts != null || _autoHideCtsField != null || _releaseAfterSettleCts != null);
             shouldSchedule = _initialized && Volatile.Read(ref _shutdown) == 0 && _delayCts == null &&
-                !(Volatile.Read(ref _tidyDeferred) && _fullscreenSeenInDeferral);
+                !(Volatile.Read(ref _tidyDeferred) && _fullscreenSeenInDeferral) &&
+                !windowWaitHolds;
+            if (windowWaitHolds)
+            {
+                _contextLossHeldByWindowWait = true;
+            }
         }
 
         if (shouldSchedule)

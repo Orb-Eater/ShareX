@@ -344,22 +344,29 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         }
     }
 
-    private static Window CreateTrayMenuAnchor(PixelPoint position) => new()
+    private static Window CreateTrayMenuAnchor(PixelPoint position)
     {
-        Width = 1,
-        Height = 1,
-        MinWidth = 1,
-        MinHeight = 1,
-        Position = position,
-        WindowStartupLocation = WindowStartupLocation.Manual,
-        WindowDecorations = Avalonia.Controls.WindowDecorations.None,
-        ShowInTaskbar = false,
-        CanResize = false,
-        Topmost = true,
-        Opacity = 0,
-        Background = Brushes.Transparent,
-        RequestedThemeVariant = ThemeManager.GetCurrentTheme()
-    };
+        Window anchor = new()
+        {
+            Width = 1,
+            Height = 1,
+            MinWidth = 1,
+            MinHeight = 1,
+            Position = position,
+            WindowStartupLocation = WindowStartupLocation.Manual,
+            WindowDecorations = Avalonia.Controls.WindowDecorations.None,
+            ShowInTaskbar = false,
+            CanResize = false,
+            Topmost = true,
+            Opacity = 0,
+            Background = Brushes.Transparent,
+            RequestedThemeVariant = ThemeManager.GetCurrentTheme()
+        };
+
+        // Not a window the user opened: the idle memory release leaves it out of its watch on open ShareX windows.
+        IdleMemoryCoordinator.IgnoreHelperWindow(anchor);
+        return anchor;
+    }
 
     public void RefreshMenus()
     {
