@@ -479,6 +479,10 @@ internal sealed class TaskSettingsPageBuilder
         AddGridControl(regionGrid, Number(regionHeight, 0, 100000), 1, 3);
 
         ScrollingCaptureOptions scrollingOptions = capture.ScrollingCaptureOptions ??= new ScrollingCaptureOptions();
+        CheckBox skipPreviewCheck = Check(Strings.TaskSettingsWindow_ScrollingCaptureSkipPreviewWindow,
+            () => scrollingOptions.SkipPreviewWindow,
+            value => scrollingOptions.SkipPreviewWindow = value);
+
         return Page("capture", Strings.TaskSettingsWindow_Capture, AppIcons.Camera,
             OverrideCard(_captureOverride, Strings.TaskSettingsWindow_OverrideCaptureSettings),
             EnabledCard(_captureOverride, Strings.TaskSettingsWindow_Screenshots,
@@ -494,11 +498,24 @@ internal sealed class TaskSettingsPageBuilder
             EnabledCard(_captureOverride, Strings.TaskSettingsWindow_PreconfiguredWindow,
                 Row(Strings.TaskSettingsWindow_WindowTitle, Text(() => capture.CaptureCustomWindow, value => capture.CaptureCustomWindow = value))),
             EnabledCard(_captureOverride, Strings.TaskSettingsWindow_ScrollingCapture,
-                Check(Strings.TaskSettingsWindow_ScrollingCaptureSkipPreviewWindow,
-                    () => scrollingOptions.SkipPreviewWindow,
-                    value => scrollingOptions.SkipPreviewWindow = value),
+                skipPreviewCheck,
                 Button(Strings.TaskSettingsWindow_ScrollingCaptureOptionsWithEllipsis,
-                    () => _ = TaskHelpers.OpenScrollingCaptureOptions(_settings))));
+                    () => _ = OpenScrollingCaptureOptionsSafeAsync(scrollingOptions, skipPreviewCheck))));
+    }
+
+    private async Task OpenScrollingCaptureOptionsSafeAsync(ScrollingCaptureOptions scrollingOptions, CheckBox skipPreviewCheck)
+    {
+        try
+        {
+            await TaskHelpers.OpenScrollingCaptureOptions(_settings, () =>
+            {
+                skipPreviewCheck.IsChecked = scrollingOptions.SkipPreviewWindow;
+            });
+        }
+        catch (Exception ex)
+        {
+            DebugHelper.WriteException(ex, "Failed to open scrolling capture options.");
+        }
     }
 
     private Control BuildRegionCapturePage()

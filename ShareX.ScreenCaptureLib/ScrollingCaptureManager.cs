@@ -40,12 +40,13 @@ namespace ShareX.ScreenCaptureLib
     {
         public ScrollingCaptureOptions Options { get; private set; }
         public Bitmap Result { get; private set; }
-        public bool IsCapturing { get; private set; }
+        public bool IsCapturing => isCapturing;
         public bool WasCanceled => cancelRequested;
 
         private static readonly object EscapeHookLock = new();
         private static WindowsRegionEscapeHook _lingeringEscapeHook;
 
+        private volatile bool isCapturing;
         private volatile bool stopRequested;
         private volatile bool cancelRequested;
         private volatile bool canceledByEscape;
@@ -100,9 +101,9 @@ namespace ShareX.ScreenCaptureLib
 
         public async Task<ScrollingCaptureStatus> StartCapture()
         {
-            if (!IsCapturing && selectedWindow != null && !selectedRectangle.IsEmpty)
+            if (!isCapturing && selectedWindow != null && !selectedRectangle.IsEmpty)
             {
-                IsCapturing = true;
+                isCapturing = true;
                 stopRequested = false;
                 cancelRequested = false;
                 canceledByEscape = false;
@@ -115,7 +116,7 @@ namespace ShareX.ScreenCaptureLib
                 int capturedFrames = 0;
 
                 ScrollingCaptureRegionWindow regionWindow = null;
-                WindowsRegionEscapeHook escapeHook = null;
+                EscapeHookHandle escapeHook = null;
                 (POINT From, POINT To)? movedCursor = null;
                 ScrollingWheelInputMode wheelInputMode = NormalizeWheelInputMode(Options.WheelInputMode);
                 using ScrollingCaptureStitcher stitcher = new();
@@ -593,6 +594,9 @@ namespace ShareX.ScreenCaptureLib
                                 Result = await Task.Run(() => stitcher.BuildResult());
                             }
 
+                            // Disarm Escape before finalizing status/result so a late press cannot race with teardown.
+                            escapeHook?.Disarm();
+
                             if (cancelRequested)
                             {
                                 stopReason = canceledByEscape ? "CanceledByEscape" : "CanceledByUser";
@@ -614,11 +618,12 @@ namespace ShareX.ScreenCaptureLib
                 finally
                 {
                     captureCts = null;
+                    escapeHook?.Disarm();
                     StopEscapeHook(escapeHook, triggeredByEscape: canceledByEscape);
                     regionWindow?.Close();
                     RestoreCursor(movedCursor);
 
-                    IsCapturing = false;
+                    isCapturing = false;
                     totalTimer.Stop();
 
                     string sizeText = Result != null ? $"{Result.Width}x{Result.Height}" : "none";
@@ -893,7 +898,7 @@ namespace ShareX.ScreenCaptureLib
 
         public void StopCapture()
         {
-            if (IsCapturing)
+            if (isCapturing)
             {
                 stopRequested = true;
                 try
@@ -908,7 +913,7 @@ namespace ShareX.ScreenCaptureLib
 
         public void CancelCapture(bool byEscape = false)
         {
-            if (IsCapturing)
+            if (isCapturing)
             {
                 if (byEscape)
                 {
@@ -927,7 +932,27 @@ namespace ShareX.ScreenCaptureLib
             }
         }
 
-        internal static WindowsRegionEscapeHook StartEscapeHookInternal(Action onEscapePressed, Action<bool> testLifecycleCallback = null)
+        internal sealed class EscapeHookHandle
+        {
+            public WindowsRegionEscapeHook Hook { get; }
+            private Action _callback;
+
+            public EscapeHookHandle(WindowsRegionEscapeHook hook, Action callback)
+            {
+                Hook = hook;
+                _callback = callback;
+            }
+
+            public void Fire() => Volatile.Read(ref _callback)?.Invoke();
+
+            public void Disarm()
+            {
+                Volatile.Write(ref _callback, null);
+                Hook?.UpdateState(0, isArmed: false);
+            }
+        }
+
+        internal static EscapeHookHandle StartEscapeHookInternal(Action onEscapePressed, Action<bool> testLifecycleCallback = null)
         {
             testLifecycleCallback?.Invoke(true);
 
@@ -946,16 +971,36 @@ namespace ShareX.ScreenCaptureLib
                 previousLingering = _lingeringEscapeHook;
                 _lingeringEscapeHook = null;
             }
-            previousLingering?.Dispose();
+            if (previousLingering != null)
+            {
+                DisposeHookOffUi(previousLingering);
+            }
 
-            // Passing hwnd=0 arms Escape interception regardless of foreground window (the target scrolling app has focus).
-            return WindowsRegionEscapeHook.Start(onEscapePressed, initialHwnd: 0, initialArmed: true);
+            // Use a weak-free indirection cell whose callback is cleared on Disarm() so a lingering Escape hook
+            // never pins the canceled ScrollingCaptureManager or ScrollingCaptureWindow instance in memory.
+            Action callbackBox = onEscapePressed;
+            WindowsRegionEscapeHook hook = WindowsRegionEscapeHook.Start(
+                () => Volatile.Read(ref callbackBox)?.Invoke(),
+                initialHwnd: 0,
+                initialArmed: true);
+
+            EscapeHookHandle handle = new(hook, onEscapePressed);
+            // Replace hook callback reference with handle.Fire so Disarm() clears the target cleanly.
+            callbackBox = handle.Fire;
+            return handle;
         }
 
-        internal static void StopEscapeHookInternal(WindowsRegionEscapeHook hook, bool triggeredByEscape, Action<bool> testLifecycleCallback = null)
+        internal static void StopEscapeHookInternal(EscapeHookHandle handle, bool triggeredByEscape, Action<bool> testLifecycleCallback = null)
         {
             testLifecycleCallback?.Invoke(false);
 
+            if (handle == null)
+            {
+                return;
+            }
+
+            handle.Disarm();
+            WindowsRegionEscapeHook hook = handle.Hook;
             if (hook == null)
             {
                 return;
@@ -969,16 +1014,39 @@ namespace ShareX.ScreenCaptureLib
                     oldLingering = _lingeringEscapeHook;
                     _lingeringEscapeHook = hook;
                 }
-                oldLingering?.Dispose();
+                if (oldLingering != null)
+                {
+                    DisposeHookOffUi(oldLingering);
+                }
                 hook.BeginLingerStop(triggeredByEscape: true);
             }
             else
             {
-                hook.Dispose();
+                DisposeHookOffUi(hook);
             }
         }
 
-        private WindowsRegionEscapeHook StartEscapeHook(Action onEscapePressed)
+        internal static void ShutdownEscapeHooks()
+        {
+            WindowsRegionEscapeHook lingering;
+            lock (EscapeHookLock)
+            {
+                lingering = _lingeringEscapeHook;
+                _lingeringEscapeHook = null;
+            }
+
+            lingering?.Dispose();
+        }
+
+        private static void DisposeHookOffUi(WindowsRegionEscapeHook hook)
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(static h =>
+            {
+                try { h.Dispose(); } catch { }
+            }, hook, preferLocal: false);
+        }
+
+        private EscapeHookHandle StartEscapeHook(Action onEscapePressed)
         {
             if (CaptureFrameOverride != null)
             {
@@ -989,7 +1057,7 @@ namespace ShareX.ScreenCaptureLib
             return StartEscapeHookInternal(onEscapePressed, OnEscapeHookLifecycleForTesting);
         }
 
-        private void StopEscapeHook(WindowsRegionEscapeHook hook, bool triggeredByEscape)
+        private void StopEscapeHook(EscapeHookHandle handle, bool triggeredByEscape)
         {
             if (CaptureFrameOverride != null)
             {
@@ -997,7 +1065,7 @@ namespace ShareX.ScreenCaptureLib
                 return;
             }
 
-            StopEscapeHookInternal(hook, triggeredByEscape, OnEscapeHookLifecycleForTesting);
+            StopEscapeHookInternal(handle, triggeredByEscape, OnEscapeHookLifecycleForTesting);
         }
 
         public async Task<bool> SelectWindowAsync()

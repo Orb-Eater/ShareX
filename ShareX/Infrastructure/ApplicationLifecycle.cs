@@ -75,6 +75,7 @@ internal static class ApplicationLifecycle
         MemoryGrowthLog.Stop();
         ShareX.Tools.MouseHighlighterManager.Shutdown();
         ShareX.ScreenCaptureLib.Presentation.RegionCapture.RegionCaptureIntegration.Shutdown();
+        ShareX.ScreenCaptureLib.ScrollingCaptureWindowIntegration.ShutdownEscapeHooks();
         MainWindowIntegration.Close();
         TaskManager.StopAllTasks();
         AvaloniaBootstrapper.Shutdown();
@@ -94,6 +95,7 @@ internal static class ApplicationLifecycle
         IdleMemoryCoordinator.Shutdown();
         MemoryGrowthLog.Stop();
         ShareX.ScreenCaptureLib.Presentation.RegionCapture.RegionCaptureIntegration.Shutdown();
+        ShareX.ScreenCaptureLib.ScrollingCaptureWindowIntegration.ShutdownEscapeHooks();
         ApplicationState.WatchFolderManager?.Dispose();
         ApplicationState.WatchFolderManager = null;
         SettingManager.HistoryClose();
