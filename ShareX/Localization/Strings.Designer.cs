@@ -3465,6 +3465,21 @@ namespace ShareX.Localization {
                 return ResourceManager.GetString("TaskSettingsWindow_PreconfiguredWindow", resourceCulture);
             }
         }
+        public static string TaskSettingsWindow_ScrollingCapture {
+            get {
+                return ResourceManager.GetString("TaskSettingsWindow_ScrollingCapture", resourceCulture);
+            }
+        }
+        public static string TaskSettingsWindow_ScrollingCaptureSkipPreviewWindow {
+            get {
+                return ResourceManager.GetString("TaskSettingsWindow_ScrollingCaptureSkipPreviewWindow", resourceCulture);
+            }
+        }
+        public static string TaskSettingsWindow_ScrollingCaptureOptionsWithEllipsis {
+            get {
+                return ResourceManager.GetString("TaskSettingsWindow_ScrollingCaptureOptionsWithEllipsis", resourceCulture);
+            }
+        }
         public static string TaskSettingsWindow_Selection {
             get {
                 return ResourceManager.GetString("TaskSettingsWindow_Selection", resourceCulture);

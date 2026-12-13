@@ -27,6 +27,7 @@
 
 using Avalonia.Threading;
 using ShareX.AvaloniaUI.Integration;
+using ShareX.HelpersLib;
 using System;
 using System.Threading.Tasks;
 using Bitmap = SkiaSharp.SKBitmap;
@@ -35,9 +36,84 @@ namespace ShareX.ScreenCaptureLib;
 
 public static class ScrollingCaptureWindowIntegration
 {
+    private sealed class ActiveFreshSession(ScrollingCaptureService service)
+    {
+        public ScrollingCaptureService Service { get; } = service;
+    }
+
     private static ScrollingCaptureWindow? _window;
+    private static ActiveFreshSession? _activeSession;
+    private static int _windowCreatedCount;
+
+    // Test seams (null in production).
+    internal static Func<ScrollingCaptureOptions, RegionCaptureOptions?, ScrollingCaptureService>? CreateServiceOverride { get; set; }
+    internal static bool HasOpenWindow => _window != null;
+    internal static bool HasActiveSession => _activeSession != null;
+    internal static ScrollingCaptureWindow? ActiveWindowForTesting => _window;
+    internal static int WindowCreatedCount => _windowCreatedCount;
+
+    internal static void ResetForTesting()
+    {
+        _window?.Close();
+        _window = null;
+        _activeSession?.Service.Dispose();
+        _activeSession = null;
+        _windowCreatedCount = 0;
+        CreateServiceOverride = null;
+    }
 
     public static Task StartStopAsync(
+        ScrollingCaptureOptions options,
+        Action<Bitmap>? uploadRequested = null,
+        Action? playNotificationSound = null,
+        RegionCaptureOptions? regionCaptureOptions = null,
+        Action<Bitmap, Func<bool>, Action<ScrollingCaptureTiffSaveResult>?>? uploadWithSavedPathRequested = null,
+        Func<Bitmap, Func<bool>, Task<ScrollingCaptureTiffSaveResult>>? saveTallTiffRequested = null,
+        Action? onHeadlessSessionEnded = null)
+    {
+        AvaloniaBootstrapper.EnsureInitialized();
+        TaskCompletionSource completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        Dispatcher.UIThread.Post(async () =>
+        {
+            try
+            {
+                if (_window != null)
+                {
+                    await _window.StartStopAsync();
+                }
+                else if (_activeSession != null)
+                {
+                    if (_activeSession.Service.IsCapturing)
+                    {
+                        DebugHelper.WriteLine("ScrollingCapture: Stopping capture via hotkey.");
+                        _activeSession.Service.StopCapture();
+                    }
+                }
+                else
+                {
+                    await RunFreshCaptureSessionAsync(
+                        options,
+                        uploadRequested,
+                        playNotificationSound,
+                        regionCaptureOptions,
+                        uploadWithSavedPathRequested,
+                        saveTallTiffRequested,
+                        onHeadlessSessionEnded);
+                }
+
+                completion.TrySetResult();
+            }
+            catch (Exception ex)
+            {
+                completion.TrySetException(ex);
+            }
+        });
+
+        return completion.Task;
+    }
+
+    public static Task ShowOptionsAsync(
         ScrollingCaptureOptions options,
         Action<Bitmap>? uploadRequested = null,
         Action? playNotificationSound = null,
@@ -48,35 +124,205 @@ public static class ScrollingCaptureWindowIntegration
         AvaloniaBootstrapper.EnsureInitialized();
         TaskCompletionSource completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        Dispatcher.UIThread.Post(async () =>
+        Dispatcher.UIThread.Post(() =>
         {
             try
             {
-                if (_window == null)
+                if (_activeSession != null)
                 {
-                    _window = new ScrollingCaptureWindow(
-                        options,
-                        uploadRequested,
-                        playNotificationSound,
-                        regionCaptureOptions,
-                        uploadWithSavedPathRequested,
-                        saveTallTiffRequested);
-                    _window.Closed += (_, _) => _window = null;
-                    _window.Show();
+                    completion.TrySetResult();
+                    return;
+                }
+
+                if (_window != null)
+                {
+                    _window.OpenOptionsOverlay();
+                    if (_window.WindowState == Avalonia.Controls.WindowState.Minimized)
+                    {
+                        _window.WindowState = Avalonia.Controls.WindowState.Normal;
+                    }
+                    if (!_window.IsVisible)
+                    {
+                        _window.Show();
+                    }
+                    _window.Activate();
                 }
                 else
                 {
-                    await _window.StartStopAsync();
+                    ScrollingCaptureService service = CreateService(options, regionCaptureOptions);
+                    ScrollingCaptureWindow window = CreateAndTrackWindow(
+                        service,
+                        uploadRequested,
+                        playNotificationSound,
+                        uploadWithSavedPathRequested,
+                        saveTallTiffRequested,
+                        openOptionsOnShow: true);
+                    window.Show();
+                    window.Activate();
                 }
 
-                completion.SetResult();
+                completion.TrySetResult();
             }
             catch (Exception ex)
             {
-                completion.SetException(ex);
+                completion.TrySetException(ex);
             }
         });
 
         return completion.Task;
+    }
+
+    private static ScrollingCaptureService CreateService(ScrollingCaptureOptions options, RegionCaptureOptions? regionCaptureOptions)
+    {
+        return CreateServiceOverride != null
+            ? CreateServiceOverride(options, regionCaptureOptions)
+            : new ScrollingCaptureService(options, regionCaptureOptions);
+    }
+
+    private static ScrollingCaptureWindow CreateAndTrackWindow(
+        ScrollingCaptureService service,
+        Action<Bitmap>? uploadRequested,
+        Action? playNotificationSound,
+        Action<Bitmap, Func<bool>, Action<ScrollingCaptureTiffSaveResult>?>? uploadWithSavedPathRequested,
+        Func<Bitmap, Func<bool>, Task<ScrollingCaptureTiffSaveResult>>? saveTallTiffRequested,
+        bool openOptionsOnShow)
+    {
+        _windowCreatedCount++;
+        ScrollingCaptureWindow window = new(
+            service,
+            uploadRequested,
+            playNotificationSound,
+            uploadWithSavedPathRequested,
+            saveTallTiffRequested,
+            autoStartCapture: false,
+            openOptionsOnShow: openOptionsOnShow);
+        window.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(_window, window))
+            {
+                _window = null;
+            }
+        };
+        _window = window;
+        return window;
+    }
+
+    private static async Task RunFreshCaptureSessionAsync(
+        ScrollingCaptureOptions options,
+        Action<Bitmap>? uploadRequested,
+        Action? playNotificationSound,
+        RegionCaptureOptions? regionCaptureOptions,
+        Action<Bitmap, Func<bool>, Action<ScrollingCaptureTiffSaveResult>?>? uploadWithSavedPathRequested,
+        Func<Bitmap, Func<bool>, Task<ScrollingCaptureTiffSaveResult>>? saveTallTiffRequested,
+        Action? onHeadlessSessionEnded)
+    {
+        ScrollingCaptureService service = CreateService(options, regionCaptureOptions);
+        ActiveFreshSession session = new(service);
+        _activeSession = session;
+        bool serviceTransferredToWindow = false;
+
+        try
+        {
+            bool selected = false;
+            Exception? error = null;
+            ScrollingCaptureStatus status = ScrollingCaptureStatus.Failed;
+
+            try
+            {
+                selected = await service.SelectWindowAsync();
+                if (!selected)
+                {
+                    return;
+                }
+
+                status = await service.StartCaptureAsync();
+            }
+            catch (Exception ex)
+            {
+                error = ex;
+                DebugHelper.WriteException(ex);
+            }
+
+            if (error == null && status == ScrollingCaptureStatus.Canceled)
+            {
+                return;
+            }
+
+            if (error == null)
+            {
+                playNotificationSound?.Invoke();
+            }
+
+            bool skipPreview = error == null
+                && status != ScrollingCaptureStatus.Failed
+                && service.Result != null
+                && options.SkipPreviewWindow;
+
+            if (skipPreview)
+            {
+                DispatchHeadlessAfterCapture(service.Result!, uploadRequested, uploadWithSavedPathRequested);
+                return;
+            }
+
+            ScrollingCaptureWindow window = CreateAndTrackWindow(
+                service,
+                uploadRequested,
+                playNotificationSound,
+                uploadWithSavedPathRequested,
+                saveTallTiffRequested,
+                openOptionsOnShow: false);
+            serviceTransferredToWindow = true;
+
+            window.ShowCompletedCapture(status, error?.Message, runPostCaptureActions: error == null);
+            window.Show();
+            window.Activate();
+
+            if (error != null)
+            {
+                error.ShowError();
+            }
+        }
+        finally
+        {
+            if (ReferenceEquals(_activeSession, session))
+            {
+                _activeSession = null;
+            }
+
+            if (!serviceTransferredToWindow)
+            {
+                service.Dispose();
+                onHeadlessSessionEnded?.Invoke();
+            }
+        }
+    }
+
+    private static void DispatchHeadlessAfterCapture(
+        Bitmap result,
+        Action<Bitmap>? uploadRequested,
+        Action<Bitmap, Func<bool>, Action<ScrollingCaptureTiffSaveResult>?>? uploadWithSavedPathRequested)
+    {
+        long generation = ScrollingCaptureWindow.NextCaptureGeneration();
+        Bitmap copy = (Bitmap)result.Copy();
+        try
+        {
+            if (uploadWithSavedPathRequested != null)
+            {
+                uploadWithSavedPathRequested.Invoke(copy, () => ScrollingCaptureWindow.CurrentGlobalCaptureGeneration == generation, null);
+            }
+            else if (uploadRequested != null)
+            {
+                uploadRequested.Invoke(copy);
+            }
+            else
+            {
+                copy.Dispose();
+            }
+        }
+        catch (Exception ex)
+        {
+            copy.Dispose();
+            DebugHelper.WriteException(ex, "ScrollingCapture: Failed to run after-capture tasks.");
+        }
     }
 }

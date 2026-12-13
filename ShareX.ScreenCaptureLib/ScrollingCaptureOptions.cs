@@ -37,6 +37,7 @@ namespace ShareX.ScreenCaptureLib
         public int ScrollAmount { get; set; } = 2;
         public bool AutoIgnoreBottomEdge { get; set; } = true;
         public bool AutoUpload { get; set; } = false;
+        public bool SkipPreviewWindow { get; set; } = false;
         public bool ShowRegion { get; set; } = true;
         public bool AutoSaveTallAsTiff { get; set; } = false;
         public int TallTiffMinHeight { get; set; } = 3500;

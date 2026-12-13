@@ -478,6 +478,7 @@ internal sealed class TaskSettingsPageBuilder
         AddGridLabel(regionGrid, Strings.TaskSettingsWindow_Height, 1, 2);
         AddGridControl(regionGrid, Number(regionHeight, 0, 100000), 1, 3);
 
+        ScrollingCaptureOptions scrollingOptions = capture.ScrollingCaptureOptions ??= new ScrollingCaptureOptions();
         return Page("capture", Strings.TaskSettingsWindow_Capture, AppIcons.Camera,
             OverrideCard(_captureOverride, Strings.TaskSettingsWindow_OverrideCaptureSettings),
             EnabledCard(_captureOverride, Strings.TaskSettingsWindow_Screenshots,
@@ -491,7 +492,13 @@ internal sealed class TaskSettingsPageBuilder
                 Check(Strings.TaskSettingsWindow_HDRScreenshotColorCorrector, () => capture.HDRScreenshotColorCorrection, value => capture.HDRScreenshotColorCorrection = value)),
             EnabledCard(_captureOverride, Strings.TaskSettingsWindow_PreconfiguredRegion, regionGrid, selectRegion),
             EnabledCard(_captureOverride, Strings.TaskSettingsWindow_PreconfiguredWindow,
-                Row(Strings.TaskSettingsWindow_WindowTitle, Text(() => capture.CaptureCustomWindow, value => capture.CaptureCustomWindow = value))));
+                Row(Strings.TaskSettingsWindow_WindowTitle, Text(() => capture.CaptureCustomWindow, value => capture.CaptureCustomWindow = value))),
+            EnabledCard(_captureOverride, Strings.TaskSettingsWindow_ScrollingCapture,
+                Check(Strings.TaskSettingsWindow_ScrollingCaptureSkipPreviewWindow,
+                    () => scrollingOptions.SkipPreviewWindow,
+                    value => scrollingOptions.SkipPreviewWindow = value),
+                Button(Strings.TaskSettingsWindow_ScrollingCaptureOptionsWithEllipsis,
+                    () => _ = TaskHelpers.OpenScrollingCaptureOptions(_settings))));
     }
 
     private Control BuildRegionCapturePage()

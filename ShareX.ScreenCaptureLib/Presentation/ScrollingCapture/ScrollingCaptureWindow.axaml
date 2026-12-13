@@ -215,6 +215,7 @@
                                 <CheckBox x:Name="AutoIgnoreBottomEdgeInput" Content="{x:Static localization:Strings.ScrollingCaptureWindow_Auto_ignore_bottom_edge}"/>
                                 <CheckBox x:Name="ShowRegionInput" Content="{x:Static localization:Strings.ScrollingCaptureWindow_Show_capture_region}"/>
                                 <CheckBox x:Name="AutoUploadInput" Content="{x:Static localization:Strings.ScrollingCaptureWindow_Automatically_upload_save}"/>
+                                <CheckBox x:Name="SkipPreviewWindowInput" Content="{x:Static localization:Strings.ScrollingCaptureWindow_Skip_preview_window}"/>
                                 <CheckBox x:Name="AutoSaveTallAsTiffInput"
                                           Content="{x:Static localization:Strings.ScrollingCaptureWindow_Auto_save_tall_as_tiff}"
                                           IsCheckedChanged="OnAutoSaveTallAsTiffChanged"/>
