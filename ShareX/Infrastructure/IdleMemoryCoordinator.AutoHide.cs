@@ -71,7 +71,8 @@ internal static partial class IdleMemoryCoordinator
     private static readonly FieldInfo? ScrollingWindowCaptureOpField =
         typeof(ScrollingCaptureWindow).GetField("_captureOperation", BindingFlags.Instance | BindingFlags.NonPublic);
 
-    private static readonly string[] BusyBoolPropertyNames = ["IsBusy", "IsEncoding", "IsWorking", "IsProcessing", "IsRunning"];
+    private static readonly string[] BusyBoolPropertyNames =
+        ["IsBusy", "IsEncoding", "IsWorking", "IsProcessing", "IsRunning", "IsMonitoring", "IsPlaying", "IsLoading", "IsSaving"];
     private static readonly ConcurrentDictionary<Type, PropertyInfo[]> BusyBoolPropertyCache = new();
 
     internal static void NotifyAutoHideSettingsChanged()
@@ -334,7 +335,7 @@ internal static partial class IdleMemoryCoordinator
                     break;
                 }
 
-                IdleWindowAutoHideAction action = ClassifyWindowForAutoHide(window, snapshot, showTray);
+                IdleWindowAutoHideAction action = ClassifyWindowForAutoHide(window, desktop.Windows, showTray);
                 if (action == IdleWindowAutoHideAction.HideToTray && window is MainWindow mainWindow)
                 {
                     try

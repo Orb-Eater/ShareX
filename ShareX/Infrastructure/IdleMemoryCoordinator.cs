@@ -728,7 +728,7 @@ internal static partial class IdleMemoryCoordinator
     }
 
     private static bool IsPartOfCapture(Window window) => window.GetType().Name is
-        "RegionCaptureWindow" or "ScrollingCaptureWindow" or "ScrollingCaptureRegionWindow" or "NotificationWindow";
+        "RegionCaptureWindow" or "RegionCaptureTransparentWindow" or "ScrollingCaptureWindow" or "ScrollingCaptureRegionWindow" or "NotificationWindow";
 
     private static void OnWindowClosed(Window window)
     {
@@ -2160,7 +2160,7 @@ internal static partial class IdleMemoryCoordinator
             if (ReferenceEquals(window, _activeJanitorWindow)) continue;
             if (window.IsVisible &&
                 !RegionCaptureIntegration.IsParkedOrMaintenanceWindow(window) &&
-                window.GetType().Name is "RegionCaptureWindow" or "ScrollingCaptureRegionWindow")
+                window.GetType().Name is "RegionCaptureWindow" or "RegionCaptureTransparentWindow" or "ScrollingCaptureRegionWindow")
             {
                 return false;
             }
