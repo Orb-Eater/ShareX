@@ -325,6 +325,13 @@ internal static partial class IdleMemoryCoordinator
             return NextFullscreenWatchLookMilliseconds(inFront, settleLeftMs);
         }
 
+        // The settle is over, but a ShareX window is in use (Windows activates one left open when a game closes): no release,
+        // with its blocking collections, while it is, as for the deferred release. Looked at again after the retry delay.
+        if (AnyWatchedWindowActive())
+        {
+            return Math.Max(1, TidyRetryDelayMilliseconds);
+        }
+
         Schedule();
         return -1;
     }
