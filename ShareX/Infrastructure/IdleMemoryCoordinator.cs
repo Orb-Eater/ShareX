@@ -367,6 +367,8 @@ internal static partial class IdleMemoryCoordinator
         CancellationTokenSource? previous;
         CancellationTokenSource? previousRetry;
         CancellationTokenSource? previousDrift;
+        CancellationTokenSource? previousUnfocusedRelease;
+        CancellationTokenSource? previousAutoHide;
         Timer? previousGuard;
         bool pageOutDropped;
         lock (Sync)
@@ -377,6 +379,7 @@ internal static partial class IdleMemoryCoordinator
             previousRetry = ClearDeferredTidyLocked(out pageOutDropped);
             previousDrift = _driftCts;
             _driftCts = null;
+            (previousUnfocusedRelease, previousAutoHide) = ClearUnfocusedWindowMonitorsLocked();
             previousGuard = TakeCapturePageGuardLocked();
         }
 
@@ -386,6 +389,8 @@ internal static partial class IdleMemoryCoordinator
         CancelQuietly(previous);
         CancelQuietly(previousRetry);
         CancelQuietly(previousDrift);
+        CancelQuietly(previousUnfocusedRelease);
+        CancelQuietly(previousAutoHide);
         previousGuard?.Dispose();
         if (pageOutDropped)
         {
@@ -422,6 +427,8 @@ internal static partial class IdleMemoryCoordinator
         CancellationTokenSource? previous;
         CancellationTokenSource? previousRetry;
         CancellationTokenSource? previousDrift;
+        CancellationTokenSource? previousUnfocusedRelease;
+        CancellationTokenSource? previousAutoHide;
         Timer? previousGuard;
         long ticket;
         bool pageOutDropped;
@@ -439,12 +446,15 @@ internal static partial class IdleMemoryCoordinator
             previousRetry = ClearDeferredTidyLocked(out pageOutDropped);
             previousDrift = _driftCts;
             _driftCts = null;
+            (previousUnfocusedRelease, previousAutoHide) = ClearUnfocusedWindowMonitorsLocked();
             previousGuard = TakeCapturePageGuardLocked();
         }
 
         CancelQuietly(previous);
         CancelQuietly(previousRetry);
         CancelQuietly(previousDrift);
+        CancelQuietly(previousUnfocusedRelease);
+        CancelQuietly(previousAutoHide);
         previousGuard?.Dispose();
         if (pageOutDropped)
         {
@@ -533,6 +543,8 @@ internal static partial class IdleMemoryCoordinator
         CancellationTokenSource? previous;
         CancellationTokenSource? previousRetry;
         CancellationTokenSource? previousDrift;
+        CancellationTokenSource? previousUnfocusedRelease;
+        CancellationTokenSource? previousAutoHide;
         Timer? linkKeeper;
         Timer? previousGuard;
         lock (Sync)
@@ -546,12 +558,15 @@ internal static partial class IdleMemoryCoordinator
             previousRetry = ClearDeferredTidyLocked();
             previousDrift = _driftCts;
             _driftCts = null;
+            (previousUnfocusedRelease, previousAutoHide) = ClearUnfocusedWindowMonitorsLocked();
             previousGuard = TakeCapturePageGuardLocked();
         }
 
         CancelQuietly(previous);
         CancelQuietly(previousRetry);
         CancelQuietly(previousDrift);
+        CancelQuietly(previousUnfocusedRelease);
+        CancelQuietly(previousAutoHide);
         previousGuard?.Dispose();
         linkKeeper?.Dispose();
         Interlocked.Exchange(ref _pagedOut, null);
@@ -576,6 +591,8 @@ internal static partial class IdleMemoryCoordinator
         CancellationTokenSource? previous;
         CancellationTokenSource? previousRetry;
         CancellationTokenSource? previousDrift;
+        CancellationTokenSource? previousUnfocusedRelease;
+        CancellationTokenSource? previousAutoHide;
         Timer? previousGuard;
         lock (Sync)
         {
@@ -586,12 +603,15 @@ internal static partial class IdleMemoryCoordinator
             previousRetry = ClearDeferredTidyLocked();
             previousDrift = _driftCts;
             _driftCts = null;
+            (previousUnfocusedRelease, previousAutoHide) = ClearUnfocusedWindowMonitorsLocked();
             previousGuard = TakeCapturePageGuardLocked();
         }
 
         CancelQuietly(previous);
         CancelQuietly(previousRetry);
         CancelQuietly(previousDrift);
+        CancelQuietly(previousUnfocusedRelease);
+        CancelQuietly(previousAutoHide);
         previousGuard?.Dispose();
         Interlocked.Exchange(ref _pagedOut, null);
         Interlocked.Exchange(ref _capturePagesForWake, null);
@@ -639,6 +659,7 @@ internal static partial class IdleMemoryCoordinator
         IdleGarbageCollectBytes = DefaultIdleGarbageCollectBytes;
         Volatile.Write(ref _idleGarbageCollectionCount, 0);
         Volatile.Write(ref _driftPageOutCount, 0);
+        ResetUnfocusedWindowsForTesting();
     }
 
     // Must be called while holding Sync.
@@ -696,6 +717,11 @@ internal static partial class IdleMemoryCoordinator
         {
             if (partOfCapture) NotifyCaptureActivity();
             else NotifyActivity();
+        }
+
+        if (window.GetType().Name is not ("RegionCaptureWindow" or "ScrollingCaptureRegionWindow"))
+        {
+            QueueUnfocusedWindowCheck();
         }
     }
 
@@ -812,10 +838,12 @@ internal static partial class IdleMemoryCoordinator
                     {
                         releaseWorked = true;
                         Interlocked.Increment(ref _quietMaintenanceCompletedCount);
+                        QueueUnfocusedWindowCheck();
                         return;
                     }
                 }
 
+                QueueUnfocusedWindowCheck();
                 Interlocked.Increment(ref _releaseSkippedCount);
                 return;
             }
@@ -1039,6 +1067,11 @@ internal static partial class IdleMemoryCoordinator
 
             Interlocked.Increment(ref _releaseCompletedCount);
 
+            if (!startupRelease && HasVisibleNonMaintenanceWindow())
+            {
+                QueueUnfocusedWindowCheck();
+            }
+
             if (startupRelease)
             {
                 // The start-up release runs while the rest of start-up may still be finishing; that work touches pages
@@ -1089,7 +1122,7 @@ internal static partial class IdleMemoryCoordinator
     // the period since the last release had a capture and nothing else), then, while still quiet, publishes what is out
     // for Wake() and (with startWatch) starts the drift check and the capture page guard. Returns false when activity came
     // in meanwhile and the pages were read back. UI thread only.
-    private static bool PageOutIdle(long ticket, CancellationToken token, MemoryRange[]? usedByCapture, double snapshotMs, bool startWatch)
+    private static bool PageOutIdle(long ticket, CancellationToken token, MemoryRange[]? usedByCapture, double snapshotMs, bool startWatch, bool allowUnfocusedImageWindows = false)
     {
         // The flags are read again here: a window opened since the snapshot sets "other" without stopping the release.
         bool capture = Interlocked.Exchange(ref _captureSinceRelease, 0) != 0;
@@ -1110,7 +1143,7 @@ internal static partial class IdleMemoryCoordinator
         if (stillQuiet && startWatch)
         {
             int gen0AtTrim = GC.CollectionCount(0);
-            StartIdleDriftMonitor(ticket, gen0AtTrim);
+            StartIdleDriftMonitor(ticket, gen0AtTrim, allowUnfocusedImageWindows);
             StartCapturePageGuard(ticket);
         }
         else if (!stillQuiet && pagedRanges != null && Volatile.Read(ref _shutdown) == 0)
@@ -2711,7 +2744,7 @@ internal static partial class IdleMemoryCoordinator
         return false;
     }
 
-    private static void StartIdleDriftMonitor(long ticket, int collectionsAtTrim)
+    private static void StartIdleDriftMonitor(long ticket, int collectionsAtTrim, bool allowUnfocusedImageWindows = false)
     {
         CancellationTokenSource driftCts = new();
         CancellationTokenSource? previous;
@@ -2727,10 +2760,10 @@ internal static partial class IdleMemoryCoordinator
         }
 
         CancelQuietly(previous);
-        _ = MonitorIdleDriftAsync(ticket, collectionsAtTrim, driftCts);
+        _ = MonitorIdleDriftAsync(ticket, collectionsAtTrim, driftCts, allowUnfocusedImageWindows);
     }
 
-    private static async Task MonitorIdleDriftAsync(long ticket, int collectionsAtTrim, CancellationTokenSource cts)
+    private static async Task MonitorIdleDriftAsync(long ticket, int collectionsAtTrim, CancellationTokenSource cts, bool allowUnfocusedImageWindows)
     {
         CancellationToken token = cts.Token;
         int collections = collectionsAtTrim;
@@ -2752,7 +2785,7 @@ internal static partial class IdleMemoryCoordinator
 
                     // While something holds the page-out back (a fullscreen app in front, an active window), the pages
                     // are not read either: the next check asks again.
-                    if (!await Dispatcher.UIThread.InvokeAsync(() => CanPageOutAgainOnUi(ticket, token))) continue;
+                    if (!await Dispatcher.UIThread.InvokeAsync(() => CanPageOutAgainOnUi(ticket, token, allowUnfocusedImageWindows))) continue;
 
                     // Reading every page's state takes about 20 ms: off the UI thread, so a capture hotkey that comes
                     // in meanwhile does not wait for it.
@@ -2765,7 +2798,7 @@ internal static partial class IdleMemoryCoordinator
 
                     await Dispatcher.UIThread.InvokeAsync(() =>
                     {
-                        if (!CanPageOutAgainOnUi(ticket, token)) return;
+                        if (!CanPageOutAgainOnUi(ticket, token, allowUnfocusedImageWindows)) return;
                         if (PageOutAgain(scan)) Interlocked.Increment(ref _driftPageOutCount);
                         collections = GC.CollectionCount(0);
                         pagedOutAgain = true;
@@ -2816,8 +2849,8 @@ internal static partial class IdleMemoryCoordinator
     }
 
     // The idle release's own conditions for paging out, asked again for each extra page-out. UI thread only.
-    private static bool CanPageOutAgainOnUi(long ticket, CancellationToken token) =>
-        CanReleaseOnUi(ticket, token) &&
+    private static bool CanPageOutAgainOnUi(long ticket, CancellationToken token, bool allowUnfocusedImageWindows = false) =>
+        (allowUnfocusedImageWindows ? CanRunQuietGpuMaintenanceOnUi(ticket, token) : CanReleaseOnUi(ticket, token)) &&
         !AnyWindowActive() &&
         !ShareX.Tools.MouseHighlighterManager.IsManuallyActive &&
         !TryGetTidyWaitReason(out _, out _);
@@ -3334,10 +3367,13 @@ internal static partial class IdleMemoryCoordinator
                 TrackLiveWindow(w);
             }
         }
+
+        QueueUnfocusedWindowCheck();
     }
 
     private static void TrackLiveWindow(Window window)
     {
+        AttachWindowFocusHandlers(window);
         lock (LiveWindows)
         {
             for (int i = LiveWindows.Count - 1; i >= 0; i--)
@@ -3357,6 +3393,7 @@ internal static partial class IdleMemoryCoordinator
 
     private static void UntrackLiveWindow(Window window)
     {
+        DetachWindowFocusHandlers(window);
         lock (LiveWindows)
         {
             for (int i = LiveWindows.Count - 1; i >= 0; i--)
