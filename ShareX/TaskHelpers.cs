@@ -1038,8 +1038,25 @@ namespace ShareX
             if (taskSettings == null) taskSettings = TaskSettings.GetDefaultTaskSettings();
 
             ScrollingCaptureOptions scrollingOptions = taskSettings.CaptureSettingsReference.ScrollingCaptureOptions;
+            IdleMemoryCoordinator.NotifyCaptureActivity();
 
             await ScrollingCaptureWindowIntegration.StartStopAsync(
+                scrollingOptions,
+                img => RunScrollingCaptureTask(img, taskSettings, scrollingOptions, null, null),
+                () => PlayNotificationSoundAsync(NotificationSound.ActionCompleted, taskSettings),
+                taskSettings.CaptureSettingsReference.RegionCaptureOptions,
+                (img, isCurrent, onSaved) => RunScrollingCaptureTask(img, taskSettings, scrollingOptions, isCurrent, onSaved),
+                (img, isCurrent) => SaveTallScrollingCaptureAsTiffAsync(img, taskSettings, isCurrent),
+                () => IdleMemoryCoordinator.Schedule());
+        }
+
+        public static async Task OpenScrollingCaptureOptions(TaskSettings taskSettings = null)
+        {
+            if (taskSettings == null) taskSettings = TaskSettings.GetDefaultTaskSettings();
+
+            ScrollingCaptureOptions scrollingOptions = taskSettings.CaptureSettingsReference.ScrollingCaptureOptions;
+
+            await ScrollingCaptureWindowIntegration.ShowOptionsAsync(
                 scrollingOptions,
                 img => RunScrollingCaptureTask(img, taskSettings, scrollingOptions, null, null),
                 () => PlayNotificationSoundAsync(NotificationSound.ActionCompleted, taskSettings),

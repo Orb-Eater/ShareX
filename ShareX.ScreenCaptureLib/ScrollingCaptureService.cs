@@ -36,6 +36,8 @@ public sealed class ScrollingCaptureService : IDisposable
     public ScrollingCaptureOptions Options { get; }
     public Bitmap Result => _manager.Result;
     public bool IsCapturing => _manager.IsCapturing;
+    public bool WasCanceled => _manager.WasCanceled;
+    internal ScrollingCaptureManager Manager => _manager;
 
     public ScrollingCaptureService(ScrollingCaptureOptions options, RegionCaptureOptions regionCaptureOptions = null)
     {
@@ -48,6 +50,8 @@ public sealed class ScrollingCaptureService : IDisposable
     public Task<ScrollingCaptureStatus> StartCaptureAsync() => _manager.StartCapture();
 
     public void StopCapture() => _manager.StopCapture();
+
+    public void CancelCapture(bool byEscape = false) => _manager.CancelCapture(byEscape);
 
     public void Dispose() => _manager.Dispose();
 }

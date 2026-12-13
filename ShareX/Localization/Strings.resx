@@ -3111,6 +3111,15 @@ Do you want to abort the active screen recording?</value>
   <data name="TaskSettingsWindow_ScreenshotsFolder" xml:space="preserve">
     <value>Screenshots folder</value>
   </data>
+  <data name="TaskSettingsWindow_ScrollingCapture" xml:space="preserve">
+    <value>Scrolling capture</value>
+  </data>
+  <data name="TaskSettingsWindow_ScrollingCaptureSkipPreviewWindow" xml:space="preserve">
+    <value>Skip preview window after capture</value>
+  </data>
+  <data name="TaskSettingsWindow_ScrollingCaptureOptionsWithEllipsis" xml:space="preserve">
+    <value>Scrolling capture options...</value>
+  </data>
   <data name="TaskSettingsWindow_SelectRegionWithEllipsis" xml:space="preserve">
     <value>Select region...</value>
   </data>

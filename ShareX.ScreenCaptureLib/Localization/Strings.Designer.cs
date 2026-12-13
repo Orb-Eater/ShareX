@@ -332,6 +332,12 @@ namespace ShareX.ScreenCaptureLib.Localization {
         public static string ScrollingCaptureWindow_Save_tiff_failed {
             get { return ResourceManager.GetString("ScrollingCaptureWindow_Save_tiff_failed", resourceCulture); }
         }
+        public static string ScrollingCaptureWindow_Skip_preview_window {
+            get { return ResourceManager.GetString("ScrollingCaptureWindow_Skip_preview_window", resourceCulture); }
+        }
+        public static string ScrollingCaptureWindow_Capture_cancelled {
+            get { return ResourceManager.GetString("ScrollingCaptureWindow_Capture_cancelled", resourceCulture); }
+        }
         public static string BaseRegionForm_InitializeComponent_Region_capture {
             get { return ResourceManager.GetString("BaseRegionForm_InitializeComponent_Region_capture", resourceCulture); }
         }

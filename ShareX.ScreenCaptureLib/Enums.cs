@@ -252,7 +252,8 @@ namespace ShareX.ScreenCaptureLib
     {
         Failed,
         PartiallySuccessful,
-        Successful
+        Successful,
+        Canceled
     }
 
     public enum ScrollMethod // Localized

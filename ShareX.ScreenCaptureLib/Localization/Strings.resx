@@ -611,4 +611,10 @@
   <data name="ScrollingCaptureWindow_Wheel_input_mode" xml:space="preserve">
     <value>Wheel cursor mode:</value>
   </data>
+  <data name="ScrollingCaptureWindow_Skip_preview_window" xml:space="preserve">
+    <value>Skip preview window after capture</value>
+  </data>
+  <data name="ScrollingCaptureWindow_Capture_cancelled" xml:space="preserve">
+    <value>Capture cancelled</value>
+  </data>
 </root>

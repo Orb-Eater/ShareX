@@ -23,7 +23,9 @@
 
 #endregion License Information (GPL v3)
 
+using ShareX.AvaloniaUI.Integration;
 using ShareX.HelpersLib;
+using ShareX.ScreenCaptureLib.Presentation.RegionCapture;
 using System;
 using System.Diagnostics;
 using System.Drawing;
@@ -39,13 +41,26 @@ namespace ShareX.ScreenCaptureLib
         public ScrollingCaptureOptions Options { get; private set; }
         public Bitmap Result { get; private set; }
         public bool IsCapturing { get; private set; }
+        public bool WasCanceled => cancelRequested;
+
+        private static readonly object EscapeHookLock = new();
+        private static WindowsRegionEscapeHook _lingeringEscapeHook;
 
         private volatile bool stopRequested;
+        private volatile bool cancelRequested;
+        private volatile bool canceledByEscape;
         private volatile CancellationTokenSource captureCts;
         private ScrollingCaptureStatus status;
         private WindowInfo selectedWindow;
         private Rectangle selectedRectangle;
         private readonly RegionCaptureOptions regionCaptureOptions;
+
+        // Test seams for headless/automated scrolling capture verification (null in production).
+        internal Func<RegionCaptureOptions, Task<(Rectangle Rectangle, WindowInfo WindowInfo)?>> SelectRegionOverride { get; set; }
+        internal Func<Rectangle, Bitmap> CaptureFrameOverride { get; set; }
+        internal Func<ScrollMethod, bool, int?, ScrollingWheelInputMode, bool, CancellationToken, Task<bool>> SendScrollOverride { get; set; }
+        internal bool SkipNativeWindowActivationForTesting { get; set; }
+        internal Action<bool> OnEscapeHookLifecycleForTesting { get; set; }
 
         private const uint GA_ROOT = 2;
         internal const int WheelDeltaPerNotch = 120;
@@ -89,6 +104,8 @@ namespace ShareX.ScreenCaptureLib
             {
                 IsCapturing = true;
                 stopRequested = false;
+                cancelRequested = false;
+                canceledByEscape = false;
                 status = ScrollingCaptureStatus.Failed;
                 Reset();
 
@@ -98,6 +115,7 @@ namespace ShareX.ScreenCaptureLib
                 int capturedFrames = 0;
 
                 ScrollingCaptureRegionWindow regionWindow = null;
+                WindowsRegionEscapeHook escapeHook = null;
                 (POINT From, POINT To)? movedCursor = null;
                 ScrollingWheelInputMode wheelInputMode = NormalizeWheelInputMode(Options.WheelInputMode);
                 using ScrollingCaptureStitcher stitcher = new();
@@ -111,18 +129,21 @@ namespace ShareX.ScreenCaptureLib
                         $"Method={Options.ScrollMethod}, WheelMode={wheelInputMode}, Amount={Options.ScrollAmount}, StartDelay={Options.StartDelay}ms, ScrollDelay={Options.ScrollDelay}ms, " +
                         $"AutoScrollTop={Options.AutoScrollTop}, AutoIgnoreBottomEdge={Options.AutoIgnoreBottomEdge}, ShowRegion={Options.ShowRegion}");
 
-                    if (Options.ShowRegion)
+                    escapeHook = StartEscapeHook(() => CancelCapture(byEscape: true));
+
+                    if (Options.ShowRegion && !SkipNativeWindowActivationForTesting)
                     {
                         regionWindow = new ScrollingCaptureRegionWindow(selectedRectangle);
                         regionWindow.Show();
                     }
 
-                    bool activated = selectedWindow.IsHandleCreated && NativeMethods.SetForegroundWindow(selectedWindow.Handle);
+                    bool activated = !SkipNativeWindowActivationForTesting && selectedWindow.IsHandleCreated && NativeMethods.SetForegroundWindow(selectedWindow.Handle);
 
                     bool isFullWindow = selectedWindow.IsHandleCreated && IsFullWindowCapture(selectedRectangle, selectedWindow.Rectangle);
                     bool useCenterTarget = isFullWindow;
 
                     if (OperatingSystem.IsWindows()
+                        && !SkipNativeWindowActivationForTesting
                         && Options.ScrollMethod == ScrollMethod.MouseWheel
                         && wheelInputMode == ScrollingWheelInputMode.QuietGutterPark)
                     {
@@ -132,13 +153,18 @@ namespace ShareX.ScreenCaptureLib
 
                     await DelayCancelableAsync(Options.StartDelay, cts.Token);
 
-                    if (stopRequested)
+                    if (cancelRequested)
+                    {
+                        stopReason = canceledByEscape ? "CanceledByEscape" : "CanceledByUser";
+                        status = ScrollingCaptureStatus.Canceled;
+                    }
+                    else if (stopRequested)
                     {
                         stopReason = "StoppedByUser";
                     }
                     else
                     {
-                        if (OperatingSystem.IsWindows())
+                        if (OperatingSystem.IsWindows() && !SkipNativeWindowActivationForTesting)
                         {
                             IntPtr fgHandle = NativeMethods.GetForegroundWindow();
                             if (!activated || fgHandle != selectedWindow.Handle)
@@ -148,7 +174,7 @@ namespace ShareX.ScreenCaptureLib
                             }
                         }
 
-                        if (Options.AutoScrollTop)
+                        if (Options.AutoScrollTop && !SkipNativeWindowActivationForTesting)
                         {
                             await WaitForModifiersReleasedAsync(cts.Token);
                             if (!stopRequested && !cts.Token.IsCancellationRequested)
@@ -163,10 +189,13 @@ namespace ShareX.ScreenCaptureLib
                             }
                         }
 
-                        Screenshot screenshot = new Screenshot()
-                        {
-                            CaptureCursor = false
-                        };
+                        Screenshot screenshot = CaptureFrameOverride == null
+                            ? new Screenshot() { CaptureCursor = false }
+                            : null;
+
+                        Bitmap CaptureNextFrame() => CaptureFrameOverride != null
+                            ? CaptureFrameOverride(selectedRectangle)
+                            : screenshot.CaptureRectangle(selectedRectangle);
 
                         bool retriedFirstScroll = false;
                         bool retriedCenterTarget = isFullWindow;
@@ -191,7 +220,7 @@ namespace ShareX.ScreenCaptureLib
 
                             // Move the cursor first when parking it so any hover effect settles during the wait instead of mid-capture.
                             bool cursorMovedNow = false;
-                            if (wheelInputMode == ScrollingWheelInputMode.QuietGutterPark && movedCursor == null)
+                            if (!SkipNativeWindowActivationForTesting && wheelInputMode == ScrollingWheelInputMode.QuietGutterPark && movedCursor == null)
                             {
                                 POINT parkTarget = useCenterTarget ? GetRegionCenterPoint(selectedRectangle) : GetQuietGutterPoint(selectedRectangle);
                                 movedCursor = EnsureCursorAtTarget(parkTarget, useCenterTarget ? "region center" : "quiet gutter");
@@ -260,7 +289,7 @@ namespace ShareX.ScreenCaptureLib
 
                             // Check where the scroll-back actually landed against frame 1: exact return or undershoot keeps
                             // frame 1 intact (no lost content); overshoot resets and starts fresh from the current view.
-                            using Bitmap afterBack = screenshot.CaptureRectangle(selectedRectangle);
+                            using Bitmap afterBack = CaptureNextFrame();
                             if (afterBack == null)
                             {
                                 stopReason = "CaptureReturnedNull";
@@ -319,7 +348,14 @@ namespace ShareX.ScreenCaptureLib
 
                         while (!stopRequested)
                         {
-                            using Bitmap frame = screenshot.CaptureRectangle(selectedRectangle);
+                            using Bitmap frame = CaptureNextFrame();
+
+                            if (cancelRequested)
+                            {
+                                stopReason = canceledByEscape ? "CanceledByEscape" : "CanceledByUser";
+                                status = ScrollingCaptureStatus.Canceled;
+                                break;
+                            }
 
                             if (frame == null)
                             {
@@ -336,6 +372,13 @@ namespace ShareX.ScreenCaptureLib
                             Stopwatch stitchTimer = Stopwatch.StartNew();
                             StitchResult stitch = await Task.Run(() => stitcher.AddFrame(frame, Options.AutoIgnoreBottomEdge));
                             stitchTimer.Stop();
+
+                            if (cancelRequested)
+                            {
+                                stopReason = canceledByEscape ? "CanceledByEscape" : "CanceledByUser";
+                                status = ScrollingCaptureStatus.Canceled;
+                                break;
+                            }
 
                             if (stitch.Outcome == StitchOutcome.FirstFrame)
                             {
@@ -393,7 +436,7 @@ namespace ShareX.ScreenCaptureLib
                                     retriedFirstScroll = false;
                                     DebugHelper.WriteLine($"ScrollingCapture: Quiet gutter gave no movement on first scroll ({stitch.FormatSummary()}); falling back to region center.");
 
-                                    if (wheelInputMode == ScrollingWheelInputMode.QuietGutterPark)
+                                    if (!SkipNativeWindowActivationForTesting && wheelInputMode == ScrollingWheelInputMode.QuietGutterPark)
                                     {
                                         movedCursor = EnsureCursorAtTarget(GetRegionCenterPoint(selectedRectangle), "region center", movedCursor);
                                     }
@@ -532,19 +575,34 @@ namespace ShareX.ScreenCaptureLib
                             }
                         }
 
-                        if (stopRequested && stopReason == "Unknown")
+                        if (cancelRequested)
                         {
-                            stopReason = "StoppedByUser";
+                            stopReason = canceledByEscape ? "CanceledByEscape" : "CanceledByUser";
+                            status = ScrollingCaptureStatus.Canceled;
+                            Reset();
                         }
-
-                        if (stitcher.StitchedFrameCount > 0)
+                        else
                         {
-                            Result = await Task.Run(() => stitcher.BuildResult());
-                        }
+                            if (stopRequested && stopReason == "Unknown")
+                            {
+                                stopReason = "StoppedByUser";
+                            }
 
-                        if (Result == null)
-                        {
-                            status = ScrollingCaptureStatus.Failed;
+                            if (stitcher.StitchedFrameCount > 0)
+                            {
+                                Result = await Task.Run(() => stitcher.BuildResult());
+                            }
+
+                            if (cancelRequested)
+                            {
+                                stopReason = canceledByEscape ? "CanceledByEscape" : "CanceledByUser";
+                                status = ScrollingCaptureStatus.Canceled;
+                                Reset();
+                            }
+                            else if (Result == null)
+                            {
+                                status = ScrollingCaptureStatus.Failed;
+                            }
                         }
                     }
                 }
@@ -556,6 +614,7 @@ namespace ShareX.ScreenCaptureLib
                 finally
                 {
                     captureCts = null;
+                    StopEscapeHook(escapeHook, triggeredByEscape: canceledByEscape);
                     regionWindow?.Close();
                     RestoreCursor(movedCursor);
 
@@ -684,6 +743,11 @@ namespace ShareX.ScreenCaptureLib
             if (stopRequested || token.IsCancellationRequested)
             {
                 return false;
+            }
+
+            if (SendScrollOverride != null)
+            {
+                return await SendScrollOverride(method, reverse, wheelDeltaOverride, wheelInputMode, useCenterTarget, token);
             }
 
             bool ok = true;
@@ -842,6 +906,100 @@ namespace ShareX.ScreenCaptureLib
             }
         }
 
+        public void CancelCapture(bool byEscape = false)
+        {
+            if (IsCapturing)
+            {
+                if (byEscape)
+                {
+                    canceledByEscape = true;
+                }
+
+                cancelRequested = true;
+                stopRequested = true;
+                try
+                {
+                    captureCts?.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+        }
+
+        internal static WindowsRegionEscapeHook StartEscapeHookInternal(Action onEscapePressed, Action<bool> testLifecycleCallback = null)
+        {
+            testLifecycleCallback?.Invoke(true);
+
+            if (!OperatingSystem.IsWindows() || SimHarnessGuard.IsActive)
+            {
+                if (SimHarnessGuard.IsActive)
+                {
+                    SimHarnessGuard.RecordEscapeHookBlocked();
+                }
+                return null;
+            }
+
+            WindowsRegionEscapeHook previousLingering;
+            lock (EscapeHookLock)
+            {
+                previousLingering = _lingeringEscapeHook;
+                _lingeringEscapeHook = null;
+            }
+            previousLingering?.Dispose();
+
+            // Passing hwnd=0 arms Escape interception regardless of foreground window (the target scrolling app has focus).
+            return WindowsRegionEscapeHook.Start(onEscapePressed, initialHwnd: 0, initialArmed: true);
+        }
+
+        internal static void StopEscapeHookInternal(WindowsRegionEscapeHook hook, bool triggeredByEscape, Action<bool> testLifecycleCallback = null)
+        {
+            testLifecycleCallback?.Invoke(false);
+
+            if (hook == null)
+            {
+                return;
+            }
+
+            if (triggeredByEscape)
+            {
+                WindowsRegionEscapeHook oldLingering;
+                lock (EscapeHookLock)
+                {
+                    oldLingering = _lingeringEscapeHook;
+                    _lingeringEscapeHook = hook;
+                }
+                oldLingering?.Dispose();
+                hook.BeginLingerStop(triggeredByEscape: true);
+            }
+            else
+            {
+                hook.Dispose();
+            }
+        }
+
+        private WindowsRegionEscapeHook StartEscapeHook(Action onEscapePressed)
+        {
+            if (CaptureFrameOverride != null)
+            {
+                OnEscapeHookLifecycleForTesting?.Invoke(true);
+                return null;
+            }
+
+            return StartEscapeHookInternal(onEscapePressed, OnEscapeHookLifecycleForTesting);
+        }
+
+        private void StopEscapeHook(WindowsRegionEscapeHook hook, bool triggeredByEscape)
+        {
+            if (CaptureFrameOverride != null)
+            {
+                OnEscapeHookLifecycleForTesting?.Invoke(false);
+                return;
+            }
+
+            StopEscapeHookInternal(hook, triggeredByEscape, OnEscapeHookLifecycleForTesting);
+        }
+
         public async Task<bool> SelectWindowAsync()
         {
             // Window detection must stay on to select a window to scroll, so only the active monitor setting is taken from the user's region capture options.
@@ -850,7 +1008,9 @@ namespace ShareX.ScreenCaptureLib
                 ActiveMonitorMode = regionCaptureOptions != null && regionCaptureOptions.ActiveMonitorMode
             };
 
-            var selection = await RegionCaptureTasks.GetRectangleRegionAsync(selectionOptions);
+            var selection = SelectRegionOverride != null
+                ? await SelectRegionOverride(selectionOptions)
+                : await RegionCaptureTasks.GetRectangleRegionAsync(selectionOptions);
             if (selection == null)
             {
                 DebugHelper.WriteLine("ScrollingCapture: Selection cancelled.");
