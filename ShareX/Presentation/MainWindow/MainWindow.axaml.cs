@@ -1230,6 +1230,10 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
                     if (!entry.StaysOpenOnClick)
                     {
+                        // The command manages the idle memory release itself (a capture with a screenshot delay counts
+                        // down first): the tray menu's anchor closing for it does not bring the release back.
+                        IdleMemoryCoordinator.NoteMenuCommandPicked();
+
                         // Modal WinForms dialogs and capture overlays cannot be opened while
                         // the Avalonia popup is still processing its click event. Dismiss the
                         // entire menu first, then run the command on the next dispatcher turn.
@@ -2587,7 +2591,9 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             HideToTray();
             if (wasVisible)
             {
-                IdleMemoryCoordinator.Schedule();
+                // As before change A, unless a fullscreen wait or the settle after one holds the idle period: then the
+                // release comes once that is over.
+                IdleMemoryCoordinator.ScheduleAfterWindowGone();
             }
             SettingManager.SaveAllSettingsAsync();
 

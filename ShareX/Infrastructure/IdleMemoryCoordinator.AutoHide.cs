@@ -68,6 +68,8 @@ internal static partial class IdleMemoryCoordinator
         typeof(ScrollingCaptureWindow).GetField("_service", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly FieldInfo? ScrollingWindowCaptureOpField =
         typeof(ScrollingCaptureWindow).GetField("_captureOperation", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? ScrollingWindowTiffSaveField =
+        typeof(ScrollingCaptureWindow).GetField("_savingTiffGeneration", BindingFlags.Instance | BindingFlags.NonPublic);
 
     private static readonly string[] BusyBoolPropertyNames =
         ["IsBusy", "IsEncoding", "IsWorking", "IsProcessing", "IsRunning", "IsMonitoring", "IsPlaying", "IsLoading", "IsSaving"];
@@ -200,9 +202,36 @@ internal static partial class IdleMemoryCoordinator
         CancellationToken token = cts.Token;
         try
         {
-            if (delayMs > 0)
+            // The last FullscreenSettleMilliseconds before the sweep are watched (a look at the settle check's spacing, or the
+            // retry delay while one is in front, written to the fullscreen watch), so a game that began and ended while
+            // this timer slept, with no other wait looking (the window release already paged out), still holds the sweep
+            // for the settle after it. The sweep itself comes after the same delay as before.
+            int observeMs = Math.Min(Math.Max(0, delayMs), Math.Max(0, FullscreenSettleMilliseconds));
+            if (delayMs - observeMs > 0)
             {
-                await Task.Delay(delayMs, token).ConfigureAwait(false);
+                await Task.Delay(delayMs - observeMs, token).ConfigureAwait(false);
+            }
+
+            long observeUntil = Environment.TickCount64 + observeMs;
+            while (true)
+            {
+                if (token.IsCancellationRequested ||
+                    Volatile.Read(ref _shutdown) != 0 ||
+                    ApplicationLifecycle.IsClosing ||
+                    ticket != Volatile.Read(ref _ticket))
+                {
+                    return;
+                }
+
+                IsHeldByFullscreenWatch(ticket, writeLine: true, out bool inFront, out _);
+                long leftMs = observeUntil - Environment.TickCount64;
+                if (leftMs <= 0)
+                {
+                    break;
+                }
+
+                int nextLookMs = inFront ? Math.Max(1, TidyRetryDelayMilliseconds) : Math.Max(1, FullscreenSettleCheckMilliseconds);
+                await Task.Delay((int)Math.Min(leftMs, nextLookMs), token).ConfigureAwait(false);
             }
 
             if (token.IsCancellationRequested ||
@@ -277,15 +306,10 @@ internal static partial class IdleMemoryCoordinator
         }
 
         // Nothing is hidden or closed while a fullscreen window is in front, or until none has been for the settle time
-        // (seen by this sweep or by any other wait in this idle period).
-        if (IsHeldByFullscreenWatch(writeLine: true, out bool inFront, out long settleLeftMs))
+        // (seen by this sweep, while it slept or now, or by any other wait in this idle period).
+        if (IsHeldByFullscreenWatch(ticket, writeLine: true, out bool inFront, out long settleLeftMs))
         {
-            ArmAutoHideTimer(
-                ticket,
-                inFront
-                    ? Math.Max(0, TidyRetryDelayMilliseconds)
-                    : (int)Math.Min(settleLeftMs, Math.Max(1, FullscreenSettleCheckMilliseconds)),
-                keepIfArmed: false);
+            ArmAutoHideTimer(ticket, NextFullscreenWatchLookMilliseconds(inFront, settleLeftMs), keepIfArmed: false);
             return;
         }
 
@@ -298,6 +322,7 @@ internal static partial class IdleMemoryCoordinator
         bool showTray = IsShowTrayEnabled();
         int hiddenCount = 0;
         int closedCount = 0;
+        bool fullscreenCameInFront = false;
 
         Volatile.Write(ref _autoHideSweepInProgress, 1);
         try
@@ -311,6 +336,14 @@ internal static partial class IdleMemoryCoordinator
                     AnyWindowActive() ||
                     IsBusyForWindowWatch())
                 {
+                    break;
+                }
+
+                // A fullscreen window that came in front during the sweep: nothing more is hidden or closed.
+                if (IsForegroundFullscreenForTidy())
+                {
+                    NoteFullscreenWatchInFront(ticket, writeLine: true);
+                    fullscreenCameInFront = true;
                     break;
                 }
 
@@ -357,13 +390,44 @@ internal static partial class IdleMemoryCoordinator
         if (hiddenCount > 0 || closedCount > 0)
         {
             DebugHelper.WriteLine($"Idle window cleanup: hid {hiddenCount} main window(s) to tray, closed {closedCount} clean unfocused window(s).");
-            Schedule();
+            ScheduleAfterSweep(ticket);
         }
-        else
+        else if (fullscreenCameInFront)
+        {
+            ArmAutoHideTimer(ticket, Math.Max(1, TidyRetryDelayMilliseconds), keepIfArmed: false);
+        }
+        else if (!IsHeldByFullscreenWatch(ticket))
         {
             // A context loss a window wait held back (see OnCompositorContextDisposed): the settle is over, so a new idle
             // release sweeps for it.
             ScheduleForHeldContextLoss(ticket);
+        }
+    }
+
+    // The release after a sweep that hid or closed windows. It ends, replaces or shortens no wait another path holds: while a
+    // deferred release of this idle period waits (for a mouse hook, say), while the release while windows stay open waits
+    // for a mouse hook to go, or while a fullscreen window came in front or its settle runs (a window that came in front
+    // during the sweep), the release is owed instead and starts once that wait is over (OweReleaseAfterWait).
+    private static void ScheduleAfterSweep(long ticket)
+    {
+        bool otherWaitHolds;
+        lock (Sync)
+        {
+            if (ticket != Volatile.Read(ref _ticket))
+            {
+                return;
+            }
+
+            otherWaitHolds = Volatile.Read(ref _tidyDeferred) || IsWindowReleaseHeldByMouseHookLocked(ticket);
+        }
+
+        if (otherWaitHolds || IsHeldByFullscreenWatch(ticket))
+        {
+            OweReleaseAfterWait(ticket);
+        }
+        else
+        {
+            Schedule();
         }
     }
 
@@ -450,9 +514,14 @@ internal static partial class IdleMemoryCoordinator
             return pixelEditorWindow.HasUnsavedChanges ? IdleWindowAutoHideAction.Skip : IdleWindowAutoHideAction.Close;
         }
 
-        // A running capture, or its options open (edits there are kept only on Save).
+        // A running capture, its options open (edits there are kept only on Save), a finished capture that may not be
+        // uploaded, copied or saved yet (closing the window disposes it; only with auto-upload on was it handed on when it
+        // was shown), or its tall-TIFF save still running.
         if (window is ScrollingCaptureWindow scrollingWindow &&
-            (IsScrollingCaptureWindowActive(scrollingWindow) || scrollingWindow.IsOptionsOverlayOpen))
+            (IsScrollingCaptureWindowActive(scrollingWindow) ||
+             scrollingWindow.IsOptionsOverlayOpen ||
+             HoldsScrollingCaptureResult(scrollingWindow) ||
+             IsScrollingCaptureTiffSaveRunning(scrollingWindow)))
         {
             return IdleWindowAutoHideAction.Skip;
         }
@@ -468,7 +537,64 @@ internal static partial class IdleMemoryCoordinator
             return IdleWindowAutoHideAction.Skip;
         }
 
+        // Skip a settings or tool window holding what the user entered and closing would lose (an in-window editor open,
+        // a hotkey being recorded, frames added, a trim selection made, edited OCR text).
+        if (HasUserInputToLose(window))
+        {
+            return IdleWindowAutoHideAction.Skip;
+        }
+
         return IdleWindowAutoHideAction.Close;
+    }
+
+    private static bool HoldsScrollingCaptureResult(ScrollingCaptureWindow window)
+    {
+        try
+        {
+            return window.Service.Result != null && !window.Options.AutoUpload;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private static bool IsScrollingCaptureTiffSaveRunning(ScrollingCaptureWindow window)
+    {
+        try
+        {
+            return ScrollingWindowTiffSaveField?.GetValue(window) is long generation && generation != -1;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool HasUserInputToLose(Window window)
+    {
+        try
+        {
+            return window switch
+            {
+                ApplicationSettingsWindow settings => settings.HasOpenEditor,
+                TaskSettingsWindow taskSettings => taskSettings.HasOpenEditor,
+                HotkeySettingsWindow hotkeys => hotkeys.HasPendingEdit,
+                _ => window.DataContext switch
+                {
+                    ShareX.Tools.AnimatedGifMakerViewModel gifMaker => gifMaker.HasImages,
+                    ShareX.Tools.AnimatedGifTrimmerViewModel gifTrimmer => gifTrimmer.CanTrim,
+                    ShareX.Tools.VideoTrimmerViewModel videoTrimmer => videoTrimmer.CanTrim,
+                    ShareX.Tools.OCRViewModel ocr => ocr.HasUserEdits,
+                    _ => false
+                }
+            };
+        }
+        catch
+        {
+            // When in doubt, keep the window.
+            return true;
+        }
     }
 
     private static bool IsProtectedFromAutoHide(string windowTypeName) => windowTypeName is
