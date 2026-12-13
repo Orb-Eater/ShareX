@@ -261,11 +261,12 @@ public partial class ScrollingCaptureWindow : Window
     {
         _captureOperation = true;
         ScrollingCaptureWindowIntegration.NoteWindowCaptureStarted();
-        OptionsOverlay.IsVisible = false;
-        WindowState = Avalonia.Controls.WindowState.Minimized;
 
         try
         {
+            OptionsOverlay.IsVisible = false;
+            WindowState = Avalonia.Controls.WindowState.Minimized;
+
             int canceledDuringDelay = 0;
             using (CancellationTokenSource delayCts = new())
             {

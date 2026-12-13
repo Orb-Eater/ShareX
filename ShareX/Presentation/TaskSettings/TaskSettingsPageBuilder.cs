@@ -507,9 +507,13 @@ internal sealed class TaskSettingsPageBuilder
     {
         try
         {
+            WeakReference<CheckBox> weakCheck = new(skipPreviewCheck);
             await TaskHelpers.OpenScrollingCaptureOptions(_settings, () =>
             {
-                skipPreviewCheck.IsChecked = scrollingOptions.SkipPreviewWindow;
+                if (weakCheck.TryGetTarget(out CheckBox? check))
+                {
+                    check.IsChecked = scrollingOptions.SkipPreviewWindow;
+                }
             });
         }
         catch (Exception ex)

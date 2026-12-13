@@ -90,7 +90,24 @@ public static class ScrollingCaptureWindowIntegration
             {
                 if (_window != null)
                 {
-                    await _window.StartStopAsync();
+                    if (_window.IsBusy || ReferenceEquals(_window.Options, options))
+                    {
+                        await _window.StartStopAsync();
+                    }
+                    else
+                    {
+                        ScrollingCaptureWindow previous = _window;
+                        _window = null;
+                        previous.Close();
+                        await RunFreshCaptureSessionAsync(
+                            options,
+                            uploadRequested,
+                            playNotificationSound,
+                            regionCaptureOptions,
+                            uploadWithSavedPathRequested,
+                            saveTallTiffRequested,
+                            onHeadlessSessionEnded);
+                    }
                 }
                 else if (_activeSession != null)
                 {
