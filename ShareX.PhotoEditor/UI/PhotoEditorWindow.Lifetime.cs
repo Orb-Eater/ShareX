@@ -96,6 +96,8 @@ public sealed partial class PhotoEditorWindow
         Activate();
     }
 
+    public bool HasUnsavedChanges => IsBusy || _views.Any(v => v.Document.IsDirty);
+
     // ------------------------------------------------------------------ closing
 
     private async void OnClosing(object? sender, WindowClosingEventArgs e)

@@ -212,6 +212,32 @@ public sealed class ApplicationSettingsViewModel : INotifyPropertyChanged, IDisp
 
     public bool SilentRunEnabled => ShowTray;
     public bool SilentRun { get => Settings.SilentRun; set => SetSetting(Settings.SilentRun, value, x => Settings.SilentRun = x); }
+
+    public bool AutoHideIdleWindows
+    {
+        get => Settings.AutoHideIdleWindows;
+        set
+        {
+            if (SetSetting(Settings.AutoHideIdleWindows, value, x => Settings.AutoHideIdleWindows = x))
+            {
+                IdleMemoryCoordinator.NotifyAutoHideSettingsChanged();
+            }
+        }
+    }
+
+    public decimal AutoHideIdleWindowsMinutes
+    {
+        get => Math.Clamp(Settings.AutoHideIdleWindowsMinutes, 1, 1440);
+        set
+        {
+            int clamped = Math.Clamp((int)Math.Round(value), 1, 1440);
+            if (SetSetting(Settings.AutoHideIdleWindowsMinutes, clamped, x => Settings.AutoHideIdleWindowsMinutes = x))
+            {
+                IdleMemoryCoordinator.NotifyAutoHideSettingsChanged();
+            }
+        }
+    }
+
     public bool TrayIconProgressEnabled { get => Settings.TrayIconProgressEnabled; set => SetSetting(Settings.TrayIconProgressEnabled, value, x => Settings.TrayIconProgressEnabled = x); }
 
     public bool TaskbarProgressEnabled

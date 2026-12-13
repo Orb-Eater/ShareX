@@ -599,6 +599,15 @@
   <data name="ApplicationSettingsWindow_MinimizeToTrayOnStart" xml:space="preserve">
     <value>Minimize to tray on start</value>
   </data>
+  <data name="ApplicationSettingsWindow_AutoHideIdleWindows" xml:space="preserve">
+    <value>Automatically hide or close idle windows</value>
+  </data>
+  <data name="ApplicationSettingsWindow_AutoHideIdleWindowsMinutesLabel" xml:space="preserve">
+    <value>Idle window timeout (minutes):</value>
+  </data>
+  <data name="ApplicationSettingsWindow_AutoHideIdleWindowsHint" xml:space="preserve">
+    <value>Hides the main window to tray and closes clean unfocused windows after idle. Keeps editors with unsaved edits and pinned images open.</value>
+  </data>
   <data name="ApplicationSettingsWindow_NumberOfFilesToKeepLabel" xml:space="preserve">
     <value>Number of files to keep:</value>
   </data>

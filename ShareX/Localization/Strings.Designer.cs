@@ -1577,6 +1577,21 @@ namespace ShareX.Localization {
                 return ResourceManager.GetString("ApplicationSettingsWindow_MinimizeToTrayOnStart", resourceCulture);
             }
         }
+        public static string ApplicationSettingsWindow_AutoHideIdleWindows {
+            get {
+                return ResourceManager.GetString("ApplicationSettingsWindow_AutoHideIdleWindows", resourceCulture);
+            }
+        }
+        public static string ApplicationSettingsWindow_AutoHideIdleWindowsMinutesLabel {
+            get {
+                return ResourceManager.GetString("ApplicationSettingsWindow_AutoHideIdleWindowsMinutesLabel", resourceCulture);
+            }
+        }
+        public static string ApplicationSettingsWindow_AutoHideIdleWindowsHint {
+            get {
+                return ResourceManager.GetString("ApplicationSettingsWindow_AutoHideIdleWindowsHint", resourceCulture);
+            }
+        }
         public static string ApplicationSettingsWindow_ShowProgressInTrayIcon {
             get {
                 return ResourceManager.GetString("ApplicationSettingsWindow_ShowProgressInTrayIcon", resourceCulture);
