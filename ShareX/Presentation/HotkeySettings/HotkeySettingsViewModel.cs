@@ -83,6 +83,9 @@ public sealed class HotkeySettingsViewModel : INotifyPropertyChanged, IDisposabl
         private set => SetField(ref _areHotkeysDisabled, value);
     }
 
+    /// <summary>The row whose hotkey is being recorded, if any.</summary>
+    public HotkeySettingsItem? CapturingItem => _capturingItem;
+
     public bool IsResetConfirmationVisible
     {
         get => _isResetConfirmationVisible;

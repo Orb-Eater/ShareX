@@ -174,6 +174,9 @@ public partial class ApplicationSettingsWindow : Window
         }
     }
 
+    /// <summary>An in-window editor is open (its edits are kept only on Save): the idle auto-hide leaves the window open.</summary>
+    internal bool HasOpenEditor => ClipboardFormatEditorOverlay.IsVisible;
+
     private void ShowClipboardFormatEditor(ClipboardFormatItem? format)
     {
         _editedClipboardFormat = format;

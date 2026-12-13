@@ -64,6 +64,11 @@ public partial class HotkeySettingsWindow : Window
         MinWidth = Math.Max(MinWidth, requiredWidth);
     }
 
+    /// <summary>A hotkey is being recorded (its old one is already cleared) or the reset confirmation is showing: the idle
+    /// auto-hide leaves the window open.</summary>
+    internal bool HasPendingEdit => _viewModel is { } viewModel &&
+        (viewModel.CapturingItem != null || viewModel.IsResetConfirmationVisible);
+
     public HotkeySettingsWindow(IHotkeySettingsService service) : this()
     {
         _viewModel = new HotkeySettingsViewModel(service);

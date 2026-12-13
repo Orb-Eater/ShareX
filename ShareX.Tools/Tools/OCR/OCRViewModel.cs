@@ -134,6 +134,11 @@ public sealed partial class OCRViewModel : ViewModelBase, IDisposable
     public bool HasServices => ServiceLinks.Count > 0;
     public bool HasEditingService => EditingServiceLink != null;
     public string Result => ResultText.Trim();
+    /// <summary>The user changed the recognized text, or is editing the service links: closing the window would lose it.</summary>
+    public bool HasUserEdits => IsEditingServices ||
+        (_lastResult != null
+            ? !string.Equals(ResultText, GetResultText(_lastResult), StringComparison.Ordinal)
+            : !IsBusy && !string.IsNullOrEmpty(ResultText));
 
     public OCRViewModel(
         byte[] sourceImageData,
