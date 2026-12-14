@@ -398,8 +398,8 @@ internal static partial class IdleMemoryCoordinator
         }
         else if (!IsHeldByFullscreenWatch(ticket))
         {
-            // A context loss a window wait held back (see OnCompositorContextDisposed): the settle is over, so a new idle
-            // release sweeps for it.
+            // A context loss held for a fullscreen window (see OnCompositorContextDisposed): the settle is over, so a new
+            // idle release sweeps for it.
             ScheduleForHeldContextLoss(ticket);
         }
     }

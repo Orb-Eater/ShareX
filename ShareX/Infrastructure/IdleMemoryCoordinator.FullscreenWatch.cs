@@ -42,16 +42,15 @@ internal static partial class IdleMemoryCoordinator
     // A new idle period (activity, a new release, shutdown) ends the watch, as it ends the deferred release's wait; so does
     // a look that finds the settle over. Every method takes the idle period it looks for: a look that began in an earlier
     // one writes nothing. Written under Sync.
+    // The fullscreen record (IdleMemoryCoordinator.FullscreenLookout.cs), which no idle period ends, is ORed into every hold
+    // the watch gives (IsFullscreenHoldLocked, FullscreenWatchSettleLeftMilliseconds, the activation check): a game the
+    // look-out alone saw, or one an earlier idle period saw, holds these paths too.
     private static bool _fullscreenWatchSeen;
     // The first look that found none in front since one was (null: one was in front at the last look, or a look was held
     // back by a mouse hook and the next one comes only after the retry delay).
     private static long? _fullscreenWatchGoneAt;
     // One line names the program in front, once per watch.
     private static bool _fullscreenWatchLogged;
-    // A path of the window watch (not the deferred release alone) saw the fullscreen window, or a ShareX window took focus
-    // during its wait: a ShareX window is part of this wait, so a context loss in it is held (OnCompositorContextDisposed).
-    // With no ShareX window open the deferred release decides alone, as before change A.
-    private static bool _fullscreenWatchByWindow;
 
     // Must be called while holding Sync.
     private static void EndFullscreenWatchLocked()
@@ -59,7 +58,6 @@ internal static partial class IdleMemoryCoordinator
         _fullscreenWatchSeen = false;
         _fullscreenWatchGoneAt = null;
         _fullscreenWatchLogged = false;
-        _fullscreenWatchByWindow = false;
     }
 
     // Must be called while holding Sync. Whether a fullscreen window was seen in this idle period and the settle after it is
@@ -68,13 +66,16 @@ internal static partial class IdleMemoryCoordinator
         _fullscreenWatchSeen &&
         (_fullscreenWatchGoneAt is not long goneAt || now - goneAt < FullscreenSettleMilliseconds);
 
+    // Must be called while holding Sync. A fullscreen window is in front or its settle runs: seen by this idle period's watch,
+    // or by any look at all (the fullscreen record). Reads only.
+    private static bool IsFullscreenHoldLocked(long now) => IsFullscreenWatchHeldLocked(now) || FullscreenRecordHolds(now);
+
     // Must be called while holding Sync, with the ticket checked. A look found a fullscreen window in front; returns whether
     // the caller writes the one line that names the program in front.
     private static bool NoteFullscreenWatchInFrontLocked(bool writeLine, bool lineWrittenElsewhere)
     {
         _fullscreenWatchSeen = true;
         _fullscreenWatchGoneAt = null;
-        _fullscreenWatchByWindow |= !lineWrittenElsewhere;
         bool log = writeLine && !_fullscreenWatchLogged;
         _fullscreenWatchLogged |= log || lineWrittenElsewhere;
         return log;
@@ -104,21 +105,22 @@ internal static partial class IdleMemoryCoordinator
             $"{FullscreenSettleMilliseconds} ms.");
 
     // A look found none in front and nothing else held it back: how much longer the settle after the window runs (0: none
-    // was seen in this watch, or none has been in front for FullscreenSettleMilliseconds, which ends the watch). A look from
-    // an earlier idle period changes nothing and reports the settle as still running (its caller re-arms for a period that
-    // is over, and stops there).
+    // was seen, neither in this watch nor by the fullscreen record, or none has been in front for
+    // FullscreenSettleMilliseconds). The watch ends once its own settle is over. A look from an earlier idle period changes
+    // nothing and reports the settle as still running (its caller re-arms for a period that is over, and stops there).
     private static long FullscreenWatchSettleLeftMilliseconds(long ticket)
     {
         lock (Sync)
         {
             if (ticket != Volatile.Read(ref _ticket)) return Math.Max(1, FullscreenSettleCheckMilliseconds);
-            if (!_fullscreenWatchSeen) return 0;
             long now = Environment.TickCount64;
+            long recordLeft = FullscreenRecordHoldLeftMilliseconds(now, out _);
+            if (!_fullscreenWatchSeen) return recordLeft;
             _fullscreenWatchGoneAt ??= now;
             long left = FullscreenSettleMilliseconds - (now - _fullscreenWatchGoneAt.Value);
-            if (left > 0) return left;
+            if (left > 0) return Math.Max(left, recordLeft);
             EndFullscreenWatchLocked();
-            return 0;
+            return recordLeft;
         }
     }
 
@@ -163,40 +165,34 @@ internal static partial class IdleMemoryCoordinator
             ? Math.Max(1, TidyRetryDelayMilliseconds)
             : (int)Math.Max(1, Math.Min(settleLeftMs, Math.Max(1, FullscreenSettleCheckMilliseconds)));
 
-    // A ShareX window was activated: is a fullscreen wait running (the watch, or the deferred release's own wait)? Windows
-    // activates the next window when a game closes, and a ShareX window left open can be it, so that activation must not
-    // end the wait. A ShareX window in front means none is: the settle runs from now at the latest.
+    // A ShareX window was activated: is a fullscreen wait running (the watch, the fullscreen record, or the deferred release's
+    // own wait)? Windows activates the next window when a game closes, and a ShareX window left open can be it, so that
+    // activation must not end the wait (nor read everything back in bulk), also for a game no wait of this idle period saw.
+    // A ShareX window in front means none is: the settle runs from now at the latest.
     private static bool IsFullscreenWaitRunningOnActivation()
     {
         lock (Sync)
         {
             bool deferredReleaseWaits = Volatile.Read(ref _tidyDeferred) && _fullscreenSeenInDeferral;
+            long now = Environment.TickCount64;
             if (_fullscreenWatchSeen)
             {
-                long now = Environment.TickCount64;
                 _fullscreenWatchGoneAt ??= now;
                 if (now - _fullscreenWatchGoneAt.Value < FullscreenSettleMilliseconds)
                 {
-                    // A ShareX window is part of this wait now.
-                    _fullscreenWatchByWindow = true;
                     return true;
                 }
 
                 EndFullscreenWatchLocked();
             }
 
-            if (deferredReleaseWaits)
-            {
-                _fullscreenWatchByWindow = true;
-            }
-
-            return deferredReleaseWaits;
+            return deferredReleaseWaits || FullscreenRecordHolds(now);
         }
     }
 
-    // Must be called while holding Sync. A fullscreen wait or the settle after one holds this idle period: the watch, or the
-    // deferred release waiting after a fullscreen window it saw.
+    // Must be called while holding Sync. A fullscreen wait or the settle after one holds this idle period: the watch, the
+    // fullscreen record, or the deferred release waiting after a fullscreen window it saw.
     private static bool IsFullscreenWaitHeldLocked(long now) =>
-        IsFullscreenWatchHeldLocked(now) ||
+        IsFullscreenHoldLocked(now) ||
         (Volatile.Read(ref _tidyDeferred) && _fullscreenSeenInDeferral);
 }

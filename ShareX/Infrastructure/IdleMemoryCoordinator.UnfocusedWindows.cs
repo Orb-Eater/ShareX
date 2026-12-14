@@ -67,8 +67,9 @@ internal static partial class IdleMemoryCoordinator
     // The idle period in which the unfocused-window release stopped looking because a mouse hook stayed installed past
     // its retry limit: removing the hooks looks again. -1: none.
     private static long _unfocusedHookGaveUpTicket = -1;
-    // A context loss in this idle period started no new one because a window wait held a fullscreen wait (under Sync).
-    private static bool _contextLossHeldByWindowWait;
+    // A context loss in this idle period started no new one because a fullscreen window was in front or its settle ran (the
+    // fullscreen watch or the fullscreen record; see OnCompositorContextDisposed). Under Sync.
+    private static bool _contextLossHeldForFullscreen;
     // The idle period in which a release is owed once the wait that holds it is over (see OweReleaseAfterWait): an image
     // window or the main window went, an auto-hide sweep closed windows, or a context loss came, while a fullscreen wait,
     // the settle after one, or another path's wait held this period. -1: none. Under Sync.
@@ -180,7 +181,12 @@ internal static partial class IdleMemoryCoordinator
     /// a fullscreen wait or the settle after one holds this idle period. Then the release comes once that is over, as for a
     /// plain window closing: such a close ends no wait.
     /// </summary>
-    internal static void ScheduleAfterWindowGone()
+    internal static void ScheduleAfterWindowGone() => ScheduleOrOweRelease();
+
+    // The idle release now, unless a fullscreen wait or the settle after one holds this idle period (the fullscreen watch, the
+    // fullscreen record, or a deferred release waiting after a fullscreen window): then it is owed and starts once that is
+    // over. Starts no new idle period inside such a hold.
+    private static void ScheduleOrOweRelease()
     {
         if (Volatile.Read(ref _shutdown) != 0 || ApplicationLifecycle.IsClosing)
         {
@@ -549,7 +555,8 @@ internal static partial class IdleMemoryCoordinator
                 return true;
             }
 
-            bool watchHeld = IsFullscreenWatchHeldLocked(Environment.TickCount64);
+            // (The fullscreen watch or the fullscreen record.)
+            bool watchHeld = IsFullscreenHoldLocked(Environment.TickCount64);
             bool windowWaitHeld = watchHeld &&
                 ((_unfocusedReleaseCts != null && _unfocusedReleaseTicket == ticket) ||
                  (_autoHideCtsField != null && _autoHideTicket == ticket));
@@ -807,9 +814,9 @@ internal static partial class IdleMemoryCoordinator
                 return;
             }
 
-            // A context loss a window wait held back (see OnCompositorContextDisposed): now that the settle is over, a new
-            // idle release sweeps for it (with an image window open, its quiet maintenance does), and this wait starts again
-            // after that release.
+            // A context loss held for a fullscreen window (see OnCompositorContextDisposed): now that the settle is over, a
+            // new idle release sweeps for it (with an image window open, its quiet maintenance does), and this wait starts
+            // again after that release.
             if (ScheduleForHeldContextLoss(ticket))
             {
                 return;
@@ -912,15 +919,15 @@ internal static partial class IdleMemoryCoordinator
         }
     }
 
-    // A context loss came while a window wait (the release while windows stay open, the auto-hide sweep, the release after
-    // the last window) held a fullscreen wait or its settle, so it started no new idle period (OnCompositorContextDisposed).
-    // Once that wait is over, the idle release sweeps for it. Returns whether it was scheduled.
+    // A context loss came while a fullscreen window was in front or its settle ran, so it started no new idle period
+    // (OnCompositorContextDisposed). Once a window wait (the release while windows stay open, the auto-hide sweep) finds
+    // that over, the idle release sweeps for it. Returns whether it was scheduled.
     private static bool ScheduleForHeldContextLoss(long ticket)
     {
         bool held;
         lock (Sync)
         {
-            held = _contextLossHeldByWindowWait &&
+            held = _contextLossHeldForFullscreen &&
                 ticket == Volatile.Read(ref _ticket) &&
                 Volatile.Read(ref _pendingContextLossFinalizerSweeps) > 0;
         }
@@ -1032,7 +1039,7 @@ internal static partial class IdleMemoryCoordinator
         _owedReleaseCts = null;
         _owedReleaseLookTicket = 0;
         _releaseOwedTicket = -1;
-        _contextLossHeldByWindowWait = false;
+        _contextLossHeldForFullscreen = false;
         EndFullscreenWatchLocked();
         return timers with { QuietRecheck = previousRecheck, OwedRelease = previousOwed };
     }

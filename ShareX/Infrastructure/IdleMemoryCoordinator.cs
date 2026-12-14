@@ -788,6 +788,29 @@ internal static partial class IdleMemoryCoordinator
                 return;
             }
 
+            // The one funnel every Schedule() ends in: inside the settle after a fullscreen window the fullscreen record saw,
+            // the release waits until it is over (it stays pending meanwhile, so whatever leaves work to a pending release
+            // still does). Then no caller of Schedule() starts a release inside the settle. With one in front at the last look
+            // it goes on as before: the release itself holds its tidy and page-out back for it.
+            bool waitLogged = false;
+            while (FullscreenRecordHoldLeftMilliseconds(Environment.TickCount64, out bool inFront) is long holdLeftMs &&
+                holdLeftMs > 0 && !inFront)
+            {
+                if (!waitLogged)
+                {
+                    waitLogged = true;
+                    LogReleaseWaitsForFullscreenSettle(holdLeftMs);
+                }
+
+                await Task.Delay((int)Math.Min(holdLeftMs, int.MaxValue), token).ConfigureAwait(false);
+                if (token.IsCancellationRequested || Volatile.Read(ref _shutdown) != 0 ||
+                    ApplicationLifecycle.IsClosing || ticket != Volatile.Read(ref _ticket))
+                {
+                    Interlocked.Increment(ref _releaseSkippedCount);
+                    return;
+                }
+            }
+
             await Dispatcher.UIThread.InvokeAsync(() => ExecuteScopedReleaseOnUiAsync(ticket, token));
         }
         catch (OperationCanceledException)
@@ -838,6 +861,27 @@ internal static partial class IdleMemoryCoordinator
 
             cts.Dispose();
         }
+    }
+
+    private static void LogReleaseWaitsForFullscreenSettle(long holdLeftMs)
+    {
+        if (Volatile.Read(ref _shutdown) != 0 || ApplicationLifecycle.IsClosing) return;
+        long goneForMs = Math.Max(0, FullscreenSettleMilliseconds - holdLeftMs);
+        DebugHelper.WriteLine(
+            $"Idle memory release waits: a fullscreen window was in front until {goneForMs / 1000.0:0} s ago; it runs once none " +
+            $"has been for {FullscreenSettleMilliseconds} ms.");
+    }
+
+    // TryGetDeferredWaitReason for the idle release, also held by the settle after a fullscreen window the fullscreen record
+    // saw (one that went while this release ran: the release started with it in front). Reads the record after the look
+    // TryGetDeferredWaitReason makes; adds no look.
+    private static bool TryGetReleaseWaitReason(out string? reason, out bool byMouseHook)
+    {
+        if (TryGetDeferredWaitReason(out reason, out byMouseHook)) return true;
+        if (!FullscreenRecordHolds(Environment.TickCount64)) return false;
+        reason = FullscreenWaitReason;
+        byMouseHook = false;
+        return true;
     }
 
     internal static async Task ExecuteScopedReleaseOnUiAsync(long ticket, CancellationToken token)
@@ -930,7 +974,7 @@ internal static partial class IdleMemoryCoordinator
             bool deferredByMouseHook = false;
             if (Volatile.Read(ref _pendingContextLossFinalizerSweeps) > 0)
             {
-                if (TryGetDeferredWaitReason(out string? lossWaitReason, out bool lossByMouseHook))
+                if (TryGetReleaseWaitReason(out string? lossWaitReason, out bool lossByMouseHook))
                 {
                     deferTidy = true;
                     deferReason = lossWaitReason;
@@ -1000,7 +1044,7 @@ internal static partial class IdleMemoryCoordinator
             bool tidyAfterOtherWork = Volatile.Read(ref _otherSinceRelease) != 0;
             if (!EnableAggressiveGc && deferReason != FullscreenWaitReason && ShouldTidyHeap(tidyAfterOtherWork))
             {
-                if (TryGetDeferredWaitReason(out string? waitReason, out bool byMouseHook))
+                if (TryGetReleaseWaitReason(out string? waitReason, out bool byMouseHook))
                 {
                     deferTidy = true;
                     deferReason = waitReason;
@@ -1073,9 +1117,11 @@ internal static partial class IdleMemoryCoordinator
             {
                 if (deferTidy)
                 {
-                    pageOutWaitsForFullscreen = deferReason == FullscreenWaitReason || IsForegroundFullscreenForTidy();
+                    // (The record is read after the look, which writes it.)
+                    pageOutWaitsForFullscreen = deferReason == FullscreenWaitReason || IsForegroundFullscreenForTidy() ||
+                        FullscreenRecordHolds(Environment.TickCount64);
                 }
-                else if (TryGetDeferredWaitReason(out string? pageOutWaitReason, out bool pageOutByMouseHook))
+                else if (TryGetReleaseWaitReason(out string? pageOutWaitReason, out bool pageOutByMouseHook))
                 {
                     pageOutWaitsForFullscreen = pageOutWaitReason == FullscreenWaitReason;
                     if (pageOutWaitsForFullscreen)
@@ -1276,14 +1322,25 @@ internal static partial class IdleMemoryCoordinator
     // replaced it, and the deferral, the wait and a page-out held back included, is the replacement's (it looks only
     // QuietDelayMilliseconds later, time no look covered). Decided under Sync, where OnMouseHooksCleared swaps the retry; a
     // current retry is no longer marked as waiting for a mouse hook from here, so it cannot be replaced after this.
+    // A deferral that saw no fullscreen window itself (it waited for a mouse hook or a context loss) takes over a settle the
+    // fullscreen record holds: from then on it is a deferral after a fullscreen window everywhere (the context-loss hold, the
+    // window-in-use wait, the activation check, the auto-hide check). Either way it waits at least as long as the record.
     private static long FullscreenSettleLeftMilliseconds(long ticket, CancellationTokenSource retryCts)
     {
         lock (Sync)
         {
             if (ticket != Volatile.Read(ref _ticket) || !ReferenceEquals(_tidyRetryCts, retryCts)) return -1;
             Volatile.Write(ref _tidyDeferredByMouseHook, false);
-            if (!_fullscreenSeenInDeferral) return 0;
             long now = Environment.TickCount64;
+            long recordLeft = FullscreenRecordHoldLeftMilliseconds(now, out _);
+            if (!_fullscreenSeenInDeferral)
+            {
+                if (recordLeft == 0) return 0;
+                _fullscreenSeenInDeferral = true;
+                _fullscreenDeferredAt = now;
+                _fullscreenGoneAt = FullscreenRecordGoneAt;
+            }
+
             _fullscreenGoneAt ??= now;
             if (_fullscreenWatchSeen)
             {
@@ -1297,7 +1354,7 @@ internal static partial class IdleMemoryCoordinator
                 EndFullscreenWatchLocked();
             }
 
-            return left;
+            return Math.Max(left, recordLeft);
         }
     }
 
@@ -1541,7 +1598,9 @@ internal static partial class IdleMemoryCoordinator
         }
         else if (releaseOwed)
         {
-            Schedule();
+            // The wait gave up on a mouse hook, maybe inside the settle after a fullscreen window: the release is owed again
+            // until that is over (no new idle period inside it).
+            ScheduleOrOweRelease();
         }
     }
 
@@ -1655,8 +1714,10 @@ internal static partial class IdleMemoryCoordinator
 
         if (lossLeftOver || releaseOwed)
         {
-            // The new release queues the unfocused-window check itself when it ends.
-            Schedule();
+            // The new release queues the unfocused-window check itself when it ends. A deferral that ended before its look for
+            // a fullscreen window (nothing left to do) may end with one in front or inside its settle: then the release is owed
+            // until that is over (no new idle period inside it); the deferral is cleared, so the owed release has its own look.
+            ScheduleOrOweRelease();
         }
         else if (HasVisibleNonMaintenanceWindow())
         {
@@ -3027,12 +3088,15 @@ internal static partial class IdleMemoryCoordinator
         _idleGarbageMark = GC.GetTotalAllocatedBytes();
     }
 
-    // The idle release's own conditions for paging out, asked again for each extra page-out. UI thread only.
+    // The idle release's own conditions for paging out, asked again for each extra page-out. UI thread only. The settle after
+    // a fullscreen window the fullscreen record saw holds it too (read after the look TryGetTidyWaitReason makes): it holds
+    // the gen-0 collection before the page-out as well (that runs only after this said yes); the next check asks again.
     private static bool CanPageOutAgainOnUi(long ticket, CancellationToken token, bool allowUnfocusedImageWindows = false) =>
         (allowUnfocusedImageWindows ? CanRunQuietGpuMaintenanceOnUi(ticket, token) : CanReleaseOnUi(ticket, token)) &&
         !AnyWindowActive() &&
         !ShareX.Tools.MouseHighlighterManager.IsManuallyActive &&
-        !TryGetTidyWaitReason(out _, out _);
+        !TryGetTidyWaitReason(out _, out _) &&
+        FullscreenRecordHoldLeftMilliseconds(Environment.TickCount64, out _) == 0;
 
     private static bool IsDriftWatchCurrent(long ticket, CancellationToken token) =>
         !token.IsCancellationRequested &&
@@ -3657,20 +3721,19 @@ internal static partial class IdleMemoryCoordinator
             // A game exit or a display mode switch disposes the context. A deferral that has seen a fullscreen window
             // sweeps for the loss itself, once none has been in front for FullscreenSettleMilliseconds; a new idle period
             // would drop it and release QuietDelayMilliseconds after the loss, with no wait after the window.
-            // The same holds while the fullscreen watch holds a wait a ShareX window is part of (a window wait saw the game,
-            // or a window took focus during the wait, or one of the window watch's timers is armed), whether or not a
-            // window timer is armed now (Windows activating a ShareX window at a game exit cancels them): the loss starts no
-            // new idle period, and the owed release sweeps for it once the settle is over.
+            // The same holds, in every state (ShareX windows open or not), while a fullscreen window is in front or its settle
+            // runs (the fullscreen watch of this idle period, or the fullscreen record, which the look-out writes even when
+            // nothing else looks): the loss starts no new idle period. A release pending (it waits out the settle first) or
+            // a deferral (it takes the settle over) sweeps for it; otherwise the release is owed, and the owed release's look
+            // starts it once the settle is over.
             ticket = Volatile.Read(ref _ticket);
             bool deferralHolds = Volatile.Read(ref _tidyDeferred) && _fullscreenSeenInDeferral;
-            bool windowTimerArmed = _unfocusedReleaseCts != null || _autoHideCtsField != null || _releaseAfterSettleCts != null;
-            bool windowWaitHolds = IsFullscreenWatchHeldLocked(Environment.TickCount64) &&
-                (_fullscreenWatchByWindow || windowTimerArmed);
+            bool fullscreenHolds = IsFullscreenHoldLocked(Environment.TickCount64);
             bool canStart = _initialized && Volatile.Read(ref _shutdown) == 0 && _delayCts == null && !deferralHolds;
-            shouldSchedule = canStart && !windowWaitHolds;
-            if (windowWaitHolds)
+            shouldSchedule = canStart && !fullscreenHolds;
+            if (fullscreenHolds)
             {
-                _contextLossHeldByWindowWait = true;
+                _contextLossHeldForFullscreen = true;
                 if (canStart)
                 {
                     _releaseOwedTicket = ticket;
