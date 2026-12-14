@@ -1143,7 +1143,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
             var version = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
             _appVersion = version != null ? $"v{version.Major}.{version.Minor}.{version.Build}" : "v1.0.0";
 
-            _isLoadingOptions = true;
+            _loadingOptionsDepth++;
             try
             {
                 OnPropertyChanged(nameof(EffectStrengthMaximum));
@@ -1152,7 +1152,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
             }
             finally
             {
-                _isLoadingOptions = false;
+                _loadingOptionsDepth--;
             }
 
             ApplySelectedBackgroundMode();
