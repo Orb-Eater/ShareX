@@ -134,7 +134,9 @@ public partial class EditorSelectionController
 
     private void SelectShapeCore(Control shape, bool autoOpenSpeechBalloonEditor)
     {
-        var wasNull = _selectedShape == null;
+        // Any change of shape is announced, not only the first one: a right-click, paste or duplicate while another shape
+        // is selected otherwise left the view-model (and the toolbar) on the old shape.
+        var changed = !ReferenceEquals(_selectedShape, shape);
         _selectedShape = shape;
         UpdateBoundsObserver();
 
@@ -150,7 +152,7 @@ public partial class EditorSelectionController
         UpdateSelectionHandles();
 
         // Notify selection changed
-        if (wasNull && shape != null)
+        if (changed && shape != null)
         {
             SelectionChanged?.Invoke(true);
         }

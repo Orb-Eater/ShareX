@@ -393,6 +393,11 @@ namespace ShareX.ImageEditor.Presentation.Views
         {
             if (DataContext is MainViewModel vm)
             {
+                // Selecting or deselecting is not an edit: the toolbar's values change, but nothing is saved as any tool's
+                // defaults and nothing is written onto a shape. Raised before SelectedAnnotation changes, as that changes
+                // the strength slider's range, which can push a clamped value back.
+                using var showOnly = vm.ShowSelectedAnnotationOptions();
+
                 vm.HasSelectedAnnotation = hasSelection;
                 var annotation = _selectionController.SelectedShape?.Tag as Annotation;
                 vm.SelectedAnnotation = annotation;
@@ -410,13 +415,8 @@ namespace ShareX.ImageEditor.Presentation.Views
                 // Sync VM properties with selected annotation to update UI.
                 // With a drawing tool active (a right-click or paste selects a shape without switching tools), a shape of
                 // another type is not shown: the toolbar keeps the tool's own values, which its next shape is drawn with.
-                if (vm.SelectedAnnotation != null &&
-                    (vm.ActiveTool == EditorTool.Select || vm.SelectedAnnotation.ToolType == vm.ActiveTool))
+                if (vm.SelectedAnnotation != null && vm.ToolbarShowsAnnotation(vm.SelectedAnnotation))
                 {
-                    // Selecting is not an edit: the values are shown, not saved as any tool's defaults (a right-clicked
-                    // rectangle used to become the Text tool's outline colour).
-                    using var showOnly = vm.ShowSelectedAnnotationOptions();
-
                     // Prevent feedback loop: UI update -> VM Property Changed -> Apply to Annotation (redundant)
                     // But Apply... methods limit damage.
 
@@ -528,6 +528,12 @@ namespace ShareX.ImageEditor.Presentation.Views
                             vm.FillColor = highlight.FillColor;
                         }
                     }
+                }
+                else
+                {
+                    // Nothing the toolbar edits is selected (the selection ended, or a shape of another type): it shows the
+                    // active tool's saved values again, so the next shape and the next editor get the same values.
+                    vm.ShowActiveToolOptions();
                 }
             }
         }
