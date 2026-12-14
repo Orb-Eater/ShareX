@@ -791,10 +791,13 @@ internal static partial class IdleMemoryCoordinator
             // The one funnel every Schedule() ends in: inside the settle after a fullscreen window the fullscreen record saw,
             // the release waits until it is over (it stays pending meanwhile, so whatever leaves work to a pending release
             // still does). Then no caller of Schedule() starts a release inside the settle. With one in front at the last look
-            // it goes on as before: the release itself holds its tidy and page-out back for it.
+            // it goes on as before: the release itself holds its tidy and page-out back for it. Once it has waited, one back in
+            // front (the user went back into the game before the settle was over) keeps it waiting, looking at the record
+            // again after the retry delay; only while the look-out runs, since nothing else would end that "in front".
             bool waitLogged = false;
+            bool waited = false;
             while (FullscreenRecordHoldLeftMilliseconds(Environment.TickCount64, out bool inFront) is long holdLeftMs &&
-                holdLeftMs > 0 && !inFront)
+                holdLeftMs > 0 && (!inFront || (waited && Volatile.Read(ref _fullscreenLookout) != null)))
             {
                 if (!waitLogged)
                 {
@@ -802,7 +805,9 @@ internal static partial class IdleMemoryCoordinator
                     LogReleaseWaitsForFullscreenSettle(holdLeftMs);
                 }
 
-                await Task.Delay((int)Math.Min(holdLeftMs, int.MaxValue), token).ConfigureAwait(false);
+                long waitMs = inFront ? Math.Max(1, TidyRetryDelayMilliseconds) : holdLeftMs;
+                await Task.Delay((int)Math.Min(waitMs, int.MaxValue), token).ConfigureAwait(false);
+                waited = true;
                 if (token.IsCancellationRequested || Volatile.Read(ref _shutdown) != 0 ||
                     ApplicationLifecycle.IsClosing || ticket != Volatile.Read(ref _ticket))
                 {
@@ -873,7 +878,8 @@ internal static partial class IdleMemoryCoordinator
     }
 
     // TryGetDeferredWaitReason for the idle release, also held by the settle after a fullscreen window the fullscreen record
-    // saw (one that went while this release ran: the release started with it in front). Reads the record after the look
+    // saw (one that went while this release ran: the release started with it in front; or one seen during the deferral's
+    // heap tidy, for the page-out after it). Reads the record after the look
     // TryGetDeferredWaitReason makes; adds no look.
     private static bool TryGetReleaseWaitReason(out string? reason, out bool byMouseHook)
     {
@@ -1898,15 +1904,24 @@ internal static partial class IdleMemoryCoordinator
             {
                 if (needsLossSweep && CanReleaseOnUi(ticket, token) && !IsForegroundFullscreen())
                 {
-                    Volatile.Write(ref _pendingImageWindowGpuTrim, 0);
-                    await RenderJanitorTrimFrameAsync(ticket, token, purgeAllGpuResources: false);
+                    if (FullscreenRecordHolds(Environment.TickCount64))
+                    {
+                        // A fullscreen window was seen during the tidy: the janitor frame waits out its settle (the retry below
+                        // runs it, with the sweep put back).
+                        Interlocked.Increment(ref _pendingContextLossFinalizerSweeps);
+                    }
+                    else
+                    {
+                        Volatile.Write(ref _pendingImageWindowGpuTrim, 0);
+                        await RenderJanitorTrimFrameAsync(ticket, token, purgeAllGpuResources: false);
+                    }
                 }
                 if (!token.IsCancellationRequested && Volatile.Read(ref _pendingContextLossFinalizerSweeps) > 0)
                 {
                     RetryAfterWork(ticket, attempt, "context loss during deferred GPU trim", byMouseHook: false, cts);
                 }
                 else if (needsPageOut && !token.IsCancellationRequested &&
-                    TryGetDeferredWaitReason(out string? afterTidyWaitReason, out bool afterTidyByMouseHook))
+                    TryGetReleaseWaitReason(out string? afterTidyWaitReason, out bool afterTidyByMouseHook))
                 {
                     // Something came back in front (or a hook was installed) during the tidy: the page-out waits again.
                     RetryAfterWait(ticket, attempt, afterTidyWaitReason, afterTidyByMouseHook, cts);
