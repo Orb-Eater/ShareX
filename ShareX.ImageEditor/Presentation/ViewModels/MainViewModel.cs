@@ -976,6 +976,8 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
             ImageEditorOptions next = options ?? new ImageEditorOptions();
             if (ReferenceEquals(_options, next))
             {
+                // Same object, but its values may have changed since (another editor saved into it): show them.
+                ShowActiveToolOptions();
                 return;
             }
 

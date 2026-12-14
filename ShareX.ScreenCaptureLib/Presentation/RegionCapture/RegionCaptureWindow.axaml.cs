@@ -103,7 +103,6 @@ public partial class RegionCaptureWindow : Window
     private bool _disposed;
     private EditorView _editorWorkspace = null!;
     private MainViewModel? _viewModel;
-    private ImageEditorOptions? _boundEditorOptions;
     private bool _boundEnableAnnotations;
     private string? _boundToolbarSignature;
     private Grid _regionInputSurface = null!;
@@ -503,7 +502,6 @@ public partial class RegionCaptureWindow : Window
         bool viewModelRecreated = _viewModel == null;
         if (viewModelRecreated)
         {
-            _boundEditorOptions = request.ImageEditorOptions;
             _viewModel = new MainViewModel(request.ImageEditorOptions)
             {
                 WorkspaceCopyImageAsync = CopyWorkspaceImageAsync,
@@ -528,11 +526,9 @@ public partial class RegionCaptureWindow : Window
         }
         else
         {
-            if (!ReferenceEquals(_boundEditorOptions, request.ImageEditorOptions))
-            {
-                _boundEditorOptions = request.ImageEditorOptions;
-                _viewModel!.RebindOptions(request.ImageEditorOptions, hostOwnsToolbarItems: true);
-            }
+            // Always, also for the same options object: the Image Editor may have saved new tool values into it while
+            // this window was parked, and the rebind reloads the active tool's values from it.
+            _viewModel!.RebindOptions(request.ImageEditorOptions, hostOwnsToolbarItems: true);
             double scaling = GetRenderScaling();
             if (_viewModel!.DpiScale != scaling) _viewModel.DpiScale = scaling;
             if (_viewModel.Zoom != 1) _viewModel.Zoom = 1;
@@ -1449,7 +1445,6 @@ public partial class RegionCaptureWindow : Window
             return;
         }
 
-        _boundEditorOptions = _request.ImageEditorOptions;
         _viewModel = new MainViewModel(_request.ImageEditorOptions)
         {
             WorkspaceCopyImageAsync = CopyWorkspaceImageAsync,
