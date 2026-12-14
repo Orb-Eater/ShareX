@@ -397,9 +397,16 @@ namespace ShareX.ImageEditor.Presentation.Views
                     _editorCore.Deselect();
                 }
 
-                // Sync VM properties with selected annotation to update UI
-                if (vm.SelectedAnnotation != null)
+                // Sync VM properties with selected annotation to update UI.
+                // With a drawing tool active (a right-click or paste selects a shape without switching tools), a shape of
+                // another type is not shown: the toolbar keeps the tool's own values, which its next shape is drawn with.
+                if (vm.SelectedAnnotation != null &&
+                    (vm.ActiveTool == EditorTool.Select || vm.SelectedAnnotation.ToolType == vm.ActiveTool))
                 {
+                    // Selecting is not an edit: the values are shown, not saved as any tool's defaults (a right-clicked
+                    // rectangle used to become the Text tool's outline colour).
+                    using var showOnly = vm.ShowSelectedAnnotationOptions();
+
                     // Prevent feedback loop: UI update -> VM Property Changed -> Apply to Annotation (redundant)
                     // But Apply... methods limit damage.
 
