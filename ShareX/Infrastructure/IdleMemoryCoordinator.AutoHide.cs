@@ -607,6 +607,12 @@ internal static partial class IdleMemoryCoordinator
                     ShareX.Tools.ImageWatermarkViewModel watermark => watermark.HasImages,
                     // Typed text (or text filled in for the user: kept too, the safe side).
                     ShareX.Tools.QRCodeViewModel qrCode => !string.IsNullOrEmpty(qrCode.Text),
+                    // A result held only in this window: the image waiting for Save, the AI answer (a paid request), the
+                    // index, and a custom uploader's test upload running or its result shown.
+                    ShareX.Tools.BackgroundRemoverViewModel backgroundRemover => backgroundRemover.HasProcessedImage,
+                    ShareX.Tools.AnalyzeImageViewModel analyzeImage => analyzeImage.HasResult,
+                    ShareX.Tools.DirectoryIndexerViewModel indexer => indexer.HasSource,
+                    CustomUploaderSettingsViewModel customUploader => customUploader.IsTesting || customUploader.LastResult != null,
                     _ => false
                 }
             };
