@@ -94,24 +94,29 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
                 case EditorTool.Select:
                     if (SelectedAnnotation != null)
                     {
-                        // TODO: Update SelectedAnnotation color if needed
+                        // The outline colour picked for a selected shape is kept as its own type's default, like its
+                        // width (ShowBorderColor: the types that have an outline colour).
+                        if (ShowBorderColor)
+                        {
+                            UpdateDefaultOptionsColor(color, SelectedAnnotation.ToolType);
+                        }
                     }
                     else
                     {
                         // Fallback to update generic options if no annotation is selected but tool is active?
                         // Or just update default options.
-                        UpdateDefaultOptionsColor(color);
+                        UpdateDefaultOptionsColor(color, ActiveTool);
                     }
                     break;
                 default:
-                    UpdateDefaultOptionsColor(color);
+                    UpdateDefaultOptionsColor(color, ActiveTool);
                     break;
             }
         }
 
-        private void UpdateDefaultOptionsColor(Color color)
+        private void UpdateDefaultOptionsColor(Color color, EditorTool tool)
         {
-            switch (ActiveTool)
+            switch (tool)
             {
                 case EditorTool.Step:
                     Options.StepBorderColor = color;
@@ -231,7 +236,15 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
         private void UpdateOptionsFromFillColor()
         {
             var color = FillColorValue;
-            switch (ActiveTool)
+            EditorTool tool = ActiveTool;
+            if (ActiveTool == EditorTool.Select && SelectedAnnotation != null)
+            {
+                // A fill picked in Select mode is the selected shape's own: a Step's fill is not the rectangle fill.
+                if (!ShowFillColor) return;
+                tool = SelectedAnnotation.ToolType;
+            }
+
+            switch (tool)
             {
                 case EditorTool.Step:
                     Options.StepFillColor = color;
@@ -522,10 +535,36 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
         private int _loadingOptionsDepth;
 
         /// <summary>
-        /// True while the options of a newly chosen tool are being loaded. The values set then belong to the tool,
-        /// not to an annotation that is still selected.
+        /// True while values are being loaded into the toolbar (a tool switch, a rebind, a selection or its end) rather
+        /// than changed by the user: they are not saved as defaults and not written onto the selected annotation.
         /// </summary>
         public bool IsLoadingToolOptions => _loadingOptionsDepth > 0;
+
+        /// <summary>
+        /// True when the toolbar shows and edits <paramref name="annotation"/>: in Select mode, or when it is of the active
+        /// tool's own type. A shape of another type, selected with a drawing tool active (a right-click or a paste), is
+        /// left as it is; the toolbar keeps the tool's own values and edits go to that tool.
+        /// </summary>
+        internal bool ToolbarShowsAnnotation(Annotation annotation) =>
+            ActiveTool == EditorTool.Select || annotation.ToolType == ActiveTool;
+
+        /// <summary>
+        /// Shows the active tool's saved values in the toolbar again (nothing is saved), as choosing the tool does:
+        /// what the next shape is drawn with, and what the next editor opens with.
+        /// </summary>
+        internal void ShowActiveToolOptions()
+        {
+            _loadingOptionsDepth++;
+            try
+            {
+                OnPropertyChanged(nameof(EffectStrengthMaximum));
+                LoadOptionsForTool(ActiveTool);
+            }
+            finally
+            {
+                _loadingOptionsDepth--;
+            }
+        }
 
         /// <summary>
         /// Raises <see cref="IsLoadingToolOptions"/> until disposed, so the values of a selected annotation can be shown

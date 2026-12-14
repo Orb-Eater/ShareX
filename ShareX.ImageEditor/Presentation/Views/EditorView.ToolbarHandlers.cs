@@ -289,7 +289,7 @@ namespace ShareX.ImageEditor.Presentation.Views
 
         private void OnToolbarArrowRoundedCornersChanged(object? sender, bool isEnabled)
         {
-            var selected = _selectionController.SelectedShape;
+            var selected = GetToolbarEditTarget();
 
             if (selected?.Tag is ArrowAnnotation arrowAnnotation && selected is global::Avalonia.Controls.Shapes.Path arrowPath)
             {
@@ -300,7 +300,7 @@ namespace ShareX.ImageEditor.Presentation.Views
 
         private void OnToolbarFreehandArrowChanged(object? sender, bool isEnabled)
         {
-            var selected = _selectionController.SelectedShape;
+            var selected = GetToolbarEditTarget();
 
             if (selected?.Tag is FreehandAnnotation freehandAnnotation && selected is global::Avalonia.Controls.Shapes.Path freehandPath)
             {
@@ -361,11 +361,26 @@ namespace ShareX.ImageEditor.Presentation.Views
             // TODO: Restore toolbar scrollbar overlay logic
         }
 
+        // The selected shape a toolbar value is written onto. None while values are only being loaded into the toolbar (a
+        // tool switch, a selection or its end), and none of another type while a drawing tool is active: the toolbar then
+        // holds that tool's values, and they go to the tool (MainViewModel.ToolbarShowsAnnotation).
+        private Control? GetToolbarEditTarget()
+        {
+            var selected = _selectionController.SelectedShape;
+            if (selected?.Tag is Annotation annotation && DataContext is MainViewModel vm &&
+                (vm.IsLoadingToolOptions || !vm.ToolbarShowsAnnotation(annotation)))
+            {
+                return null;
+            }
+
+            return selected;
+        }
+
         // --- Restored from ref\3babd33_EditorView.axaml.cs lines 767-829 ---
 
         private void ApplySelectedColor(string colorHex)
         {
-            var selected = _selectionController.SelectedShape;
+            var selected = GetToolbarEditTarget();
             if (selected == null) return;
 
             // Ensure the annotation model property is updated so changes persist and effects render correctly
@@ -411,7 +426,7 @@ namespace ShareX.ImageEditor.Presentation.Views
 
         private void ApplySelectedFillColor(string colorHex)
         {
-            var selected = _selectionController.SelectedShape;
+            var selected = GetToolbarEditTarget();
             if (selected == null) return;
 
             // Ensure the annotation model property is updated so changes persist and effects render correctly
@@ -457,7 +472,7 @@ namespace ShareX.ImageEditor.Presentation.Views
 
         private void ApplySelectedTextColor(string colorHex)
         {
-            var selected = _selectionController.SelectedShape;
+            var selected = GetToolbarEditTarget();
             if (selected == null) return;
 
             if (selected.Tag is TextAnnotation textAnnotation)
@@ -493,7 +508,7 @@ namespace ShareX.ImageEditor.Presentation.Views
 
         private void ApplySelectedStrokeWidth(int width)
         {
-            var selected = _selectionController.SelectedShape;
+            var selected = GetToolbarEditTarget();
             if (selected == null) return;
 
             if (selected.Tag is Annotation annotation)
@@ -540,7 +555,7 @@ namespace ShareX.ImageEditor.Presentation.Views
 
         private void ApplySelectedCornerRadius(int cornerRadius)
         {
-            var selected = _selectionController.SelectedShape;
+            var selected = GetToolbarEditTarget();
             if (selected == null) return;
 
             int clampedRadius = Math.Max(0, cornerRadius);
@@ -567,7 +582,7 @@ namespace ShareX.ImageEditor.Presentation.Views
 
         private void ApplySelectedFontSize(float fontSize)
         {
-            var selected = _selectionController.SelectedShape;
+            var selected = GetToolbarEditTarget();
             if (selected?.Tag is TextAnnotation textAnn)
             {
                 textAnn.FontSize = fontSize;
@@ -599,7 +614,7 @@ namespace ShareX.ImageEditor.Presentation.Views
 
         private void ApplySelectedTextHorizontalAlignment(TextHorizontalAlignment alignment)
         {
-            var selected = _selectionController.SelectedShape;
+            var selected = GetToolbarEditTarget();
             if (selected?.Tag is TextAnnotation textAnnotation)
             {
                 textAnnotation.HorizontalAlignment = alignment;
@@ -676,7 +691,7 @@ namespace ShareX.ImageEditor.Presentation.Views
                 return;
             }
 
-            var selected = _selectionController.SelectedShape;
+            var selected = GetToolbarEditTarget();
 
             if (selected?.Tag is TextAnnotation textAnnotation)
             {
@@ -703,7 +718,7 @@ namespace ShareX.ImageEditor.Presentation.Views
 
         private void ApplySelectedArrowStyle(ArrowStyle arrowStyle)
         {
-            var selected = _selectionController.SelectedShape;
+            var selected = GetToolbarEditTarget();
 
             if (selected?.Tag is ArrowAnnotation arrowAnnotation && selected is global::Avalonia.Controls.Shapes.Path arrowPath)
             {
@@ -715,7 +730,7 @@ namespace ShareX.ImageEditor.Presentation.Views
 
         private void ApplySelectedBorderStyle(BorderStyle borderStyle)
         {
-            var selected = _selectionController.SelectedShape;
+            var selected = GetToolbarEditTarget();
 
             switch (selected?.Tag)
             {
@@ -748,7 +763,7 @@ namespace ShareX.ImageEditor.Presentation.Views
 
         private void ApplySelectedCursorType(CursorType cursorType)
         {
-            var selected = _selectionController.SelectedShape;
+            var selected = GetToolbarEditTarget();
 
             if (selected?.Tag is CursorAnnotation cursorAnnotation && selected is Image cursorImage)
             {
@@ -767,7 +782,7 @@ namespace ShareX.ImageEditor.Presentation.Views
 
         private void ApplySelectedEffectStrength(float strength)
         {
-            var selected = _selectionController.SelectedShape;
+            var selected = GetToolbarEditTarget();
             if (selected?.Tag is BaseEffectAnnotation effectAnn)
             {
                 effectAnn.Amount = strength;
@@ -789,7 +804,7 @@ namespace ShareX.ImageEditor.Presentation.Views
 
         private void ApplySelectedSpotlightBlur(float blurAmount)
         {
-            if (_selectionController.SelectedShape?.Tag is SpotlightAnnotation spotlightAnnotation)
+            if (GetToolbarEditTarget()?.Tag is SpotlightAnnotation spotlightAnnotation)
             {
                 spotlightAnnotation.BlurAmount = blurAmount;
                 RefreshSpotlightOverlay();
@@ -798,7 +813,7 @@ namespace ShareX.ImageEditor.Presentation.Views
 
         private void ApplySelectedEffectEllipse(bool isEllipse)
         {
-            var selected = _selectionController.SelectedShape;
+            var selected = GetToolbarEditTarget();
 
             if (selected?.Tag is MagnifyAnnotation magnifyAnnotation)
             {
@@ -830,7 +845,7 @@ namespace ShareX.ImageEditor.Presentation.Views
 
         private void ApplySelectedShadowState(bool isEnabled)
         {
-            var selected = _selectionController.SelectedShape;
+            var selected = GetToolbarEditTarget();
             if (selected?.Tag is not Annotation annotation)
             {
                 return;
@@ -848,17 +863,19 @@ namespace ShareX.ImageEditor.Presentation.Views
                 return;
             }
 
-            var selected = _selectionController.SelectedShape;
+            var selected = GetToolbarEditTarget();
             if (selected?.Tag is not Annotation annotation)
             {
                 return;
             }
 
-            annotation.ShadowColor = vm.Options.ShadowColorHex;
-            annotation.ShadowBlurRadius = vm.Options.ShadowBlurRadius;
-            annotation.ShadowOpacity = vm.Options.ShadowOpacity;
-            annotation.ShadowOffsetX = vm.Options.ShadowOffsetX;
-            annotation.ShadowOffsetY = vm.Options.ShadowOffsetY;
+            // The toolbar's values: the shape's own shadow plus the one value the user changed (the saved defaults are
+            // not this shape's, since selecting it no longer saves its shadow).
+            annotation.ShadowColor = vm.ShadowColor;
+            annotation.ShadowBlurRadius = vm.ShadowBlurRadius;
+            annotation.ShadowOpacity = vm.ShadowOpacity;
+            annotation.ShadowOffsetX = vm.ShadowOffsetX;
+            annotation.ShadowOffsetY = vm.ShadowOffsetY;
 
             if (annotation.ShadowEnabled)
             {
@@ -868,7 +885,7 @@ namespace ShareX.ImageEditor.Presentation.Views
 
         private void ApplySelectedSpeechBalloonTail(bool isEnabled)
         {
-            if (_selectionController.SelectedShape is SpeechBalloonControl balloonControl &&
+            if (GetToolbarEditTarget() is SpeechBalloonControl balloonControl &&
                 balloonControl.Annotation is SpeechBalloonAnnotation balloonAnnotation)
             {
                 balloonAnnotation.TailEnabled = isEnabled;
@@ -882,7 +899,7 @@ namespace ShareX.ImageEditor.Presentation.Views
                 return;
             }
 
-            if (_selectionController.SelectedShape is StepControl stepControl &&
+            if (GetToolbarEditTarget() is StepControl stepControl &&
                 stepControl.Annotation is NumberAnnotation numberAnnotation)
             {
                 numberAnnotation.TailEnabled = isEnabled;
@@ -893,7 +910,7 @@ namespace ShareX.ImageEditor.Presentation.Views
 
         private void ApplySelectedSpeechBalloonAutoSize(bool isEnabled)
         {
-            if (_selectionController.SelectedShape is SpeechBalloonControl { Annotation: SpeechBalloonAnnotation balloonAnnotation })
+            if (GetToolbarEditTarget() is SpeechBalloonControl { Annotation: SpeechBalloonAnnotation balloonAnnotation })
             {
                 balloonAnnotation.AutoSize = isEnabled;
 
@@ -917,7 +934,7 @@ namespace ShareX.ImageEditor.Presentation.Views
 
         private void ApplySelectedTextStyle(bool? isBold = null, bool? isItalic = null)
         {
-            var selected = _selectionController.SelectedShape;
+            var selected = GetToolbarEditTarget();
 
             switch (selected?.Tag)
             {
