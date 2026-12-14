@@ -228,8 +228,11 @@ public partial class EditorSelectionController
         {
             if (!vm.ToolbarShowsAnnotation(textAnnotation))
             {
-                // Another tool is active (Step, say): its toolbar size stays, and the size is saved as the Text default.
-                vm.Options.TextFontSize = scaledFontSize;
+                // Another tool is active (Step, say): its toolbar size stays, and a changed size is saved as the Text default.
+                if (Math.Abs(scaledFontSize - currentFontSize) > 0.001f)
+                {
+                    vm.Options.TextFontSize = scaledFontSize;
+                }
             }
             else if (Math.Abs(vm.FontSize - scaledFontSize) > 0.001f)
             {
