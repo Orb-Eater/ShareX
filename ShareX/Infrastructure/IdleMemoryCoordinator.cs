@@ -277,6 +277,18 @@ internal static partial class IdleMemoryCoordinator
     internal static int ReleaseSkippedCount => Volatile.Read(ref _releaseSkippedCount);
     internal static int QuietMaintenanceCompletedCount => Volatile.Read(ref _quietMaintenanceCompletedCount);
 
+    // Test seams: every page-out (the idle release's, the window release's, the deferred one and the drift check's), every
+    // blocking collection, and every call into a GPU step (overlay trim, hidden-window reset, janitor frame, DXGI trims) this
+    // class makes, so a check can prove that nothing of the kind ran in a stretch of time.
+    internal static int IdlePageOutCount => Volatile.Read(ref _idlePageOutCount);
+    internal static int IdleBlockingCollectionCount => Volatile.Read(ref _idleBlockingCollectionCount);
+    internal static int IdleGpuTrimCount => Volatile.Read(ref _idleGpuTrimCount);
+    private static int _idlePageOutCount;
+    private static int _idleBlockingCollectionCount;
+    private static int _idleGpuTrimCount;
+
+    private static void CountGpuTrim() => Interlocked.Increment(ref _idleGpuTrimCount);
+
     internal static void Initialize()
     {
         Dispatcher.UIThread.VerifyAccess();
@@ -297,6 +309,7 @@ internal static partial class IdleMemoryCoordinator
         if (OperatingSystem.IsWindows())
         {
             UserReturnWatcher.Start(PrefetchForUserReturn);
+            StartFullscreenLookout();
         }
     }
 
@@ -566,6 +579,7 @@ internal static partial class IdleMemoryCoordinator
         previousWatches.Cancel();
         previousGuard?.Dispose();
         linkKeeper?.Dispose();
+        StopFullscreenLookout();
         Interlocked.Exchange(ref _pagedOut, null);
         Interlocked.Exchange(ref _capturePagesForWake, null);
         if (OperatingSystem.IsWindows())
@@ -657,6 +671,10 @@ internal static partial class IdleMemoryCoordinator
         IdleGarbageCollectBytes = DefaultIdleGarbageCollectBytes;
         Volatile.Write(ref _idleGarbageCollectionCount, 0);
         Volatile.Write(ref _driftPageOutCount, 0);
+        Volatile.Write(ref _idlePageOutCount, 0);
+        Volatile.Write(ref _idleBlockingCollectionCount, 0);
+        Volatile.Write(ref _idleGpuTrimCount, 0);
+        ResetFullscreenLookoutForTesting();
     }
 
     // Must be called while holding Sync.
@@ -892,6 +910,7 @@ internal static partial class IdleMemoryCoordinator
             {
                 DxgiDesktopCapturer.ReleasePooledTilesForIdle();
             }
+            CountGpuTrim();
             await RegionCaptureIntegration.TrimParkedWindowForIdleAsync();
             if (!CanReleaseOnUi(ticket, token))
             {
@@ -955,6 +974,7 @@ internal static partial class IdleMemoryCoordinator
                 // next capture starts warm; the keeper below closes it for fullscreen apps and keeps it usable.
                 // The fullscreen check comes last, so it runs only when a link is wanted (the IdleRamPurge tests count it).
                 bool keepLink = KeepScreenLinkOpen && DxgiDesktopCapturer.IsLinkWanted && !IsForegroundFullscreen();
+                CountGpuTrim();
                 DxgiDesktopCapturer.TrimIdle(keepLink);
                 if (KeepScreenLinkOpen && DxgiDesktopCapturer.IsLinkWanted)
                 {
@@ -1011,6 +1031,7 @@ internal static partial class IdleMemoryCoordinator
                     return;
                 }
 
+                Interlocked.Increment(ref _idleBlockingCollectionCount);
                 await Task.Run(() =>
                     GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true));
 
@@ -1134,6 +1155,7 @@ internal static partial class IdleMemoryCoordinator
         // The flags are read again here: a window opened since the snapshot sets "other" without stopping the release.
         bool capture = Interlocked.Exchange(ref _captureSinceRelease, 0) != 0;
         bool other = Interlocked.Exchange(ref _otherSinceRelease, 0) != 0;
+        Interlocked.Increment(ref _idlePageOutCount);
         var pagedRanges = PagePrivateDataOut(FindResidentPrivateRuns(), capture && !other ? usedByCapture : null, snapshotMs);
         bool stillQuiet;
         lock (Sync)
@@ -1366,6 +1388,7 @@ internal static partial class IdleMemoryCoordinator
             return false;
         }
 
+        CountGpuTrim();
         DxgiDesktopCapturer.RetireIdleTrimOutcome outcome = DxgiDesktopCapturer.TryRetireIdleTrim();
         if (outcome == DxgiDesktopCapturer.RetireIdleTrimOutcome.LockBusy)
         {
@@ -1383,6 +1406,7 @@ internal static partial class IdleMemoryCoordinator
                 return false;
             }
 
+            CountGpuTrim();
             outcome = DxgiDesktopCapturer.TryRetireIdleTrim();
             if (outcome is DxgiDesktopCapturer.RetireIdleTrimOutcome.LockBusy
                 or DxgiDesktopCapturer.RetireIdleTrimOutcome.LiveSnapshot
@@ -2007,7 +2031,18 @@ internal static partial class IdleMemoryCoordinator
     /// <summary>A game or other fullscreen app is in front (the same check the idle tidy waits on).</summary>
     internal static bool IsForegroundFullscreen() => IsForegroundFullscreenForTidy();
 
+    // Every look writes the fullscreen record (NoteFullscreenLook), the test override's answer included (tests fake games
+    // through it). Invariant, keep it: no existing path gets an extra call of this method. The gates that read the record do
+    // so after the look their path already makes, or without a look: several idle-suite checks hand out answers in order
+    // from a counting fake, and one extra call on a path breaks them. Only the look-out adds looks.
     private static bool IsForegroundFullscreenForTidy()
+    {
+        bool inFront = LookForFullscreenWindowInFront();
+        NoteFullscreenLook(inFront);
+        return inFront;
+    }
+
+    private static bool LookForFullscreenWindowInFront()
     {
         Func<bool>? testOverride = FullscreenCheckOverride;
         if (testOverride != null)
@@ -2020,8 +2055,20 @@ internal static partial class IdleMemoryCoordinator
             return false;
         }
 
-        IntPtr handle = NativeMethods.GetForegroundWindow();
-        if (handle == IntPtr.Zero)
+        return IsForegroundWindowFullscreenForTidy(NativeMethods.GetForegroundWindow());
+    }
+
+    // The look for the window in front (foreground). A window of ShareX's own is never the fullscreen app: the look-out looks
+    // during captures too, and the region capture overlay is a borderless window covering its monitor, so without this every
+    // capture would count as a game. A ShareX window in front also means no game is.
+    internal static bool IsForegroundWindowFullscreenForTidy(IntPtr foreground)
+    {
+        if (!OperatingSystem.IsWindows() || foreground == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        if (NativeMethods.GetWindowThreadProcessId(foreground, out uint processId) != 0 && processId == (uint)Environment.ProcessId)
         {
             return false;
         }
@@ -2034,7 +2081,7 @@ internal static partial class IdleMemoryCoordinator
             return true;
         }
 
-        return IsWindowHandleFullscreenForTidy(handle);
+        return IsWindowHandleFullscreenForTidy(foreground);
     }
 
     internal static bool IsWindowHandleFullscreenForTidy(IntPtr handle)
@@ -2046,8 +2093,7 @@ internal static partial class IdleMemoryCoordinator
             return false;
         }
 
-        string className = NativeMethods.GetClassName(handle);
-        if (IsDesktopShellClass(className))
+        if (IsDesktopShellWindow(handle))
         {
             return false;
         }
@@ -2064,9 +2110,10 @@ internal static partial class IdleMemoryCoordinator
         bool hasCaption = (style & (uint)WindowStyles.WS_CAPTION) == (uint)WindowStyles.WS_CAPTION;
         bool hasThickFrame = (style & (uint)WindowStyles.WS_THICKFRAME) != 0;
 
+        // (The shell check above already said no for this window's class.)
         return IsWindowFullscreenForTidy(
             isD3DFullscreen: false,
-            className,
+            className: null,
             isMinimized: false,
             isMaximized,
             hasCaption,
@@ -2123,11 +2170,32 @@ internal static partial class IdleMemoryCoordinator
 
     private static bool HasPositiveArea(System.Drawing.Rectangle rect) => rect.Width > 0 && rect.Height > 0;
 
-    private static bool IsDesktopShellClass(string? className) =>
-        string.Equals(className, "Progman", StringComparison.OrdinalIgnoreCase) ||
-        string.Equals(className, "WorkerW", StringComparison.OrdinalIgnoreCase) ||
-        string.Equals(className, "Shell_TrayWnd", StringComparison.OrdinalIgnoreCase) ||
-        string.Equals(className, "Shell_SecondaryTrayWnd", StringComparison.OrdinalIgnoreCase);
+    private static bool IsDesktopShellClass(ReadOnlySpan<char> className) =>
+        className.Equals("Progman", StringComparison.OrdinalIgnoreCase) ||
+        className.Equals("WorkerW", StringComparison.OrdinalIgnoreCase) ||
+        className.Equals("Shell_TrayWnd", StringComparison.OrdinalIgnoreCase) ||
+        className.Equals("Shell_SecondaryTrayWnd", StringComparison.OrdinalIgnoreCase);
+
+    // The window's class is one of the desktop shell's. The class name is read into a stack buffer and compared as a span,
+    // so the look allocates nothing (the look-out looks every 2 s for the life of the process; the drift check collects
+    // at every 1 MB allocated). Same answers as reading it with NativeMethods.GetClassName (a 256-char buffer, no name for
+    // a handle outside 1..int.MaxValue).
+    private static unsafe bool IsDesktopShellWindow(IntPtr handle)
+    {
+        long value = handle.ToInt64();
+        if (value <= 0 || value > int.MaxValue)
+        {
+            return false;
+        }
+
+        const int capacity = 256;
+        char* buffer = stackalloc char[capacity];
+        int length = GetClassNameW(handle, buffer, capacity);
+        return length > 0 && IsDesktopShellClass(new ReadOnlySpan<char>(buffer, Math.Min(length, capacity)));
+    }
+
+    [DllImport("user32.dll", EntryPoint = "GetClassNameW", ExactSpelling = true)]
+    private static extern unsafe int GetClassNameW(IntPtr hWnd, char* className, int maxCount);
 
     private static bool TryGetWindowMonitorBounds(IntPtr handle, out System.Drawing.Rectangle monitorRect)
     {
@@ -2158,6 +2226,7 @@ internal static partial class IdleMemoryCoordinator
         if (LowLevelMouseHooks.AnyInstalled) return (false, false);
 
         bool finalizersCompleted = false;
+        Interlocked.Increment(ref _idleBlockingCollectionCount);
         long before = GC.GetTotalMemory(forceFullCollection: false);
         // Aggressive compacts every generation, the large-object heap included, and decommits the freed room. A forced
         // compacting collection freed the heap but kept the room committed (probe: heap 1049 -> 363 MB, committed
@@ -2269,6 +2338,7 @@ internal static partial class IdleMemoryCoordinator
         if (RegionCaptureIntegration.HasUntrimmedParkedWindow && !IsHeldByFullscreenWatch(ticket))
         {
             Volatile.Write(ref _otherSinceRelease, 1);
+            CountGpuTrim();
             await RegionCaptureIntegration.TrimParkedWindowForIdleAsync();
             trimmedOverlay = !RegionCaptureIntegration.HasUntrimmedParkedWindow;
         }
@@ -2347,6 +2417,7 @@ internal static partial class IdleMemoryCoordinator
             if (OperatingSystem.IsWindows())
             {
                 bool keepLink = KeepScreenLinkOpen && DxgiDesktopCapturer.IsLinkWanted && !IsForegroundFullscreen();
+                CountGpuTrim();
                 DxgiDesktopCapturer.TrimIdle(keepLink);
                 if (KeepScreenLinkOpen && DxgiDesktopCapturer.IsLinkWanted)
                 {
@@ -2370,6 +2441,7 @@ internal static partial class IdleMemoryCoordinator
     private static bool CollectFinalizableGpuWrappers()
     {
         if (LowLevelMouseHooks.AnyInstalled) return false;
+        Interlocked.Increment(ref _idleBlockingCollectionCount);
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: false);
         if (LowLevelMouseHooks.AnyInstalled) return false;
         GC.WaitForPendingFinalizers();
@@ -2642,6 +2714,7 @@ internal static partial class IdleMemoryCoordinator
         bool purgeAllGpuResources = false,
         bool allowImageWindows = false)
     {
+        CountGpuTrim();
         if (!OperatingSystem.IsWindows()) return;
 
         Window window = CreateJanitorWindow(new PixelPoint(JanitorOffscreenMinCoord, JanitorOffscreenMinCoord));
@@ -2945,6 +3018,7 @@ internal static partial class IdleMemoryCoordinator
             // Asked again on this thread just before the pause (see TryGetTidyWaitReason for the mouse hook; a hotkey
             // may also have come in since the UI thread was asked). A collection held back here runs at a later check.
             if (LowLevelMouseHooks.AnyInstalled || !IsDriftWatchCurrent(ticket, token)) return;
+            Interlocked.Increment(ref _idleBlockingCollectionCount);
             GC.Collect(0, GCCollectionMode.Forced, blocking: true);
             Interlocked.Increment(ref _idleGarbageCollectionCount);
         }
@@ -3003,6 +3077,7 @@ internal static partial class IdleMemoryCoordinator
         Dispatcher.UIThread.VerifyAccess();
         MemoryRange[]? earlier = Volatile.Read(ref _pagedOut);
         if (earlier == null) return false;
+        Interlocked.Increment(ref _idlePageOutCount);
         MemoryRange[] again = PagePrivateDataOut(scan, usedByCapture: null);
         // Published even when nothing new went out: the lists may have dropped freed memory.
         if (Interlocked.CompareExchange(ref _pagedOut, _out, earlier) == earlier)
@@ -3661,6 +3736,7 @@ internal static partial class IdleMemoryCoordinator
     private static async Task<int> ResetHiddenWindowsRenderTargetsAsync(CancellationToken token)
     {
         Dispatcher.UIThread.VerifyAccess();
+        CountGpuTrim();
         EnsureCompositionReflectionInitialized();
         if (_compVisualRootProp == null || _compTargetServerProp == null ||
             _serverTargetRenderTargetField == null || _serverTargetLayerField == null ||
