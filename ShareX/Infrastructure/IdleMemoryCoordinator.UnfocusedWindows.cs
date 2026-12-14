@@ -823,6 +823,7 @@ internal static partial class IdleMemoryCoordinator
                 DxgiDesktopCapturer.ReleasePooledTilesForIdle();
             }
 
+            CountGpuTrim();
             await RegionCaptureIntegration.TrimParkedWindowForIdleAsync();
             if (!CanRunQuietGpuMaintenanceOnUi(ticket, token) || AnyWindowActive() || !HasVisibleNonMaintenanceWindow())
             {
@@ -841,6 +842,7 @@ internal static partial class IdleMemoryCoordinator
             if (OperatingSystem.IsWindows())
             {
                 bool keepLink = KeepScreenLinkOpen && DxgiDesktopCapturer.IsLinkWanted && !IsForegroundFullscreen();
+                CountGpuTrim();
                 DxgiDesktopCapturer.TrimIdle(keepLink);
                 if (KeepScreenLinkOpen && DxgiDesktopCapturer.IsLinkWanted)
                 {
