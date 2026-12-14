@@ -82,6 +82,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
         {
             OnPropertyChanged(nameof(SelectedColorBrush));
             OnPropertyChanged(nameof(SelectedColorValue));
+            if (IsLoadingToolOptions) return;
             UpdateOptionsFromSelectedColor();
         }
 
@@ -135,6 +136,8 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
 
         partial void OnStrokeWidthChanged(int value)
         {
+            if (IsLoadingToolOptions) return;
+
             if (ActiveTool == EditorTool.Step)
             {
                 Options.StepThickness = value;
@@ -178,6 +181,8 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
                 return;
             }
 
+            if (IsLoadingToolOptions) return;
+
             bool appliesToCornerRadius = ActiveTool is EditorTool.Rectangle or EditorTool.SpeechBalloon;
 
             if (ActiveTool == EditorTool.Select && SelectedAnnotation != null)
@@ -219,6 +224,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
         {
             OnPropertyChanged(nameof(FillColorBrush));
             OnPropertyChanged(nameof(FillColorValue));
+            if (IsLoadingToolOptions) return;
             UpdateOptionsFromFillColor();
         }
 
@@ -267,6 +273,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
         {
             OnPropertyChanged(nameof(TextColorBrush));
             OnPropertyChanged(nameof(TextColorValue));
+            if (IsLoadingToolOptions) return;
             UpdateOptionsFromTextColor();
         }
 
@@ -337,6 +344,8 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
                 return;
             }
 
+            if (IsLoadingToolOptions) return;
+
             Options.StepType = normalizedStepType;
         }
 
@@ -348,6 +357,8 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
                 SelectedTextHorizontalAlignment = normalizedAlignment;
                 return;
             }
+
+            if (IsLoadingToolOptions) return;
 
             bool isText = ActiveTool == EditorTool.Text;
             bool isSpeechBalloon = ActiveTool == EditorTool.SpeechBalloon;
@@ -370,6 +381,8 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
 
         partial void OnFontSizeChanged(float value)
         {
+            if (IsLoadingToolOptions) return;
+
             bool isStep = ActiveTool == EditorTool.Step;
             bool isSpeechBalloon = ActiveTool == EditorTool.SpeechBalloon;
 
@@ -414,6 +427,8 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
                 return;
             }
 
+            if (IsLoadingToolOptions) return;
+
             bool isText = ActiveTool == EditorTool.Text;
             bool isSpeechBalloon = ActiveTool == EditorTool.SpeechBalloon;
 
@@ -442,6 +457,8 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
                 return;
             }
 
+            if (IsLoadingToolOptions) return;
+
             EditorTool tool = ActiveTool == EditorTool.Select && SelectedAnnotation != null ? SelectedAnnotation.ToolType : ActiveTool;
 
             if (tool is EditorTool.Rectangle or EditorTool.Ellipse or EditorTool.Line or EditorTool.Freehand)
@@ -462,6 +479,8 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
                 SelectedArrowStyle = normalizedArrowStyle;
                 return;
             }
+
+            if (IsLoadingToolOptions) return;
 
             bool isArrow = ActiveTool == EditorTool.Arrow;
 
@@ -485,6 +504,8 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
                 return;
             }
 
+            if (IsLoadingToolOptions) return;
+
             bool isCursor = ActiveTool == EditorTool.Cursor;
 
             if (ActiveTool == EditorTool.Select && SelectedAnnotation != null)
@@ -498,7 +519,13 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
             }
         }
 
-        private bool _isLoadingOptions;
+        private int _loadingOptionsDepth;
+
+        /// <summary>
+        /// True while the options of a newly chosen tool are being loaded. The values set then belong to the tool,
+        /// not to an annotation that is still selected.
+        /// </summary>
+        public bool IsLoadingToolOptions => _loadingOptionsDepth > 0;
 
         [ObservableProperty]
         private float _effectStrength = 1;
@@ -543,7 +570,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
 
             // Don't write back to Options while we're loading values for a tool switch,
             // otherwise the clamped stale value overwrites the correct stored option.
-            if (_isLoadingOptions)
+            if (IsLoadingToolOptions)
             {
                 return;
             }
@@ -577,7 +604,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
                 return;
             }
 
-            if (_isLoadingOptions)
+            if (IsLoadingToolOptions)
             {
                 return;
             }
@@ -634,6 +661,8 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
 
         partial void OnEffectEllipseChanged(bool value)
         {
+            if (IsLoadingToolOptions) return;
+
             bool isMagnify = ActiveTool == EditorTool.Magnify;
             bool isSpotlight = ActiveTool == EditorTool.Spotlight;
 
@@ -658,6 +687,8 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
 
         partial void OnShadowEnabledChanged(bool value)
         {
+            if (IsLoadingToolOptions) return;
+
             Options.Shadow = value;
         }
 
@@ -687,6 +718,8 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
             OnPropertyChanged(nameof(ShadowColorBrush));
             OnPropertyChanged(nameof(ShadowColorValue));
 
+            if (IsLoadingToolOptions) return;
+
             if (Color.TryParse(value, out Color color))
             {
                 Options.ShadowColor = color;
@@ -705,6 +738,8 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
                 return;
             }
 
+            if (IsLoadingToolOptions) return;
+
             Options.ShadowBlurRadius = clamped;
         }
 
@@ -720,6 +755,8 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
                 return;
             }
 
+            if (IsLoadingToolOptions) return;
+
             Options.ShadowOpacity = clamped;
         }
 
@@ -728,6 +765,8 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
 
         partial void OnShadowOffsetXChanged(double value)
         {
+            if (IsLoadingToolOptions) return;
+
             Options.ShadowOffsetX = value;
         }
 
@@ -736,6 +775,8 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
 
         partial void OnShadowOffsetYChanged(double value)
         {
+            if (IsLoadingToolOptions) return;
+
             Options.ShadowOffsetY = value;
         }
 
@@ -744,6 +785,8 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
 
         partial void OnArrowRoundedCornersChanged(bool value)
         {
+            if (IsLoadingToolOptions) return;
+
             bool isArrow = ActiveTool == EditorTool.Arrow;
 
             if (ActiveTool == EditorTool.Select && SelectedAnnotation != null)
@@ -762,6 +805,8 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
 
         partial void OnFreehandArrowChanged(bool value)
         {
+            if (IsLoadingToolOptions) return;
+
             bool isFreehand = ActiveTool == EditorTool.Freehand;
 
             if (ActiveTool == EditorTool.Select && SelectedAnnotation != null)
@@ -780,6 +825,8 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
 
         partial void OnSpeechBalloonTailChanged(bool value)
         {
+            if (IsLoadingToolOptions) return;
+
             bool appliesToSpeechBalloon = ActiveTool == EditorTool.SpeechBalloon;
             bool appliesToStep = ActiveTool == EditorTool.Step;
 
@@ -804,6 +851,8 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
 
         partial void OnSpeechBalloonAutoSizeChanged(bool value)
         {
+            if (IsLoadingToolOptions) return;
+
             if (ActiveTool == EditorTool.SpeechBalloon ||
                 (ActiveTool == EditorTool.Select && SelectedAnnotation is SpeechBalloonAnnotation))
             {
@@ -816,6 +865,8 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
 
         partial void OnTextBoldChanged(bool value)
         {
+            if (IsLoadingToolOptions) return;
+
             bool isText = ActiveTool == EditorTool.Text;
             bool isSpeechBalloon = ActiveTool == EditorTool.SpeechBalloon;
             bool isStep = ActiveTool == EditorTool.Step;
@@ -846,6 +897,8 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
 
         partial void OnTextItalicChanged(bool value)
         {
+            if (IsLoadingToolOptions) return;
+
             bool isText = ActiveTool == EditorTool.Text;
             bool isSpeechBalloon = ActiveTool == EditorTool.SpeechBalloon;
 
@@ -1178,7 +1231,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
             RememberAnnotationToolIfEligible(value);
             UpdateToolbarActiveStates();
 
-            _isLoadingOptions = true;
+            _loadingOptionsDepth++;
             try
             {
                 // Update the maximum FIRST so the UI control (slider/numeric)
@@ -1193,7 +1246,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
             }
             finally
             {
-                _isLoadingOptions = false;
+                _loadingOptionsDepth--;
             }
         }
 
