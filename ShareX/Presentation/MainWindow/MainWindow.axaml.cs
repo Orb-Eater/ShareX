@@ -365,6 +365,8 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
         // Not a window the user opened: the idle memory release leaves it out of its watch on open ShareX windows.
         IdleMemoryCoordinator.IgnoreHelperWindow(anchor);
+        // A fresh tray menu: only a command picked from it keeps its closing from bringing the idle release back.
+        IdleMemoryCoordinator.ClearMenuCommandMark();
         return anchor;
     }
 
@@ -1027,6 +1029,8 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
     private void ExecuteGridMenuEntry(ContextMenu menu, MainMenuEntry entry)
     {
+        // As in BuildMenuControls: the command manages the idle memory release itself.
+        IdleMemoryCoordinator.NoteMenuCommandPicked();
         menu.Close();
         QueueGridMenuEntry(entry);
     }
