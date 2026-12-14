@@ -346,8 +346,18 @@ internal static partial class IdleMemoryCoordinator
     /// release back (the command manages it, as before change A).</summary>
     internal static void NoteMenuCommandPicked() => Volatile.Write(ref _menuCommandTicket, Volatile.Read(ref _ticket));
 
-    private static bool IsTrayMenuGoneForItsCommand(Window window) =>
-        IsHelperWindow(window) && Volatile.Read(ref _menuCommandTicket) == Volatile.Read(ref _ticket);
+    /// <summary>A fresh tray menu: only a command picked from it counts (a mark a pick in another ShareX menu left does not
+    /// silence it).</summary>
+    internal static void ClearMenuCommandMark() => Volatile.Write(ref _menuCommandTicket, -1);
+
+    // The tray menu's anchor closed for the command picked from it: the mark is used up here, so a later tray menu dismissed
+    // with nothing picked in the same idle period still brings the release back.
+    private static bool IsTrayMenuGoneForItsCommand(Window window)
+    {
+        if (!IsHelperWindow(window)) return false;
+        long ticket = Volatile.Read(ref _ticket);
+        return Interlocked.CompareExchange(ref _menuCommandTicket, -1, ticket) == ticket;
+    }
 
     private static void AttachWindowFocusHandlers(Window window)
     {

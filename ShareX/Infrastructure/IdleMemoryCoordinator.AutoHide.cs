@@ -396,11 +396,24 @@ internal static partial class IdleMemoryCoordinator
         {
             ArmAutoHideTimer(ticket, Math.Max(1, TidyRetryDelayMilliseconds), keepIfArmed: false);
         }
-        else if (!IsHeldByFullscreenWatch(ticket))
+        else if (!IsHeldByFullscreenWatch(ticket) && !IsOtherWaitHolding(ticket))
         {
             // A context loss held for a fullscreen window (see OnCompositorContextDisposed): the settle is over, so a new
-            // idle release sweeps for it.
+            // idle release sweeps for it. Not while another wait holds this idle period (ScheduleAfterSweep): a deferred
+            // release sweeps for the loss itself, and the window release calls ScheduleForHeldContextLoss when it runs.
             ScheduleForHeldContextLoss(ticket);
+        }
+    }
+
+    // A deferred release of this idle period waits (for a mouse hook, say), or the release while windows stay open waits for
+    // a mouse hook to go. (A stale ticket counts as held: the sweep starts nothing for an idle period that is over.)
+    private static bool IsOtherWaitHolding(long ticket)
+    {
+        lock (Sync)
+        {
+            return ticket != Volatile.Read(ref _ticket) ||
+                Volatile.Read(ref _tidyDeferred) ||
+                IsWindowReleaseHeldByMouseHookLocked(ticket);
         }
     }
 
@@ -538,7 +551,7 @@ internal static partial class IdleMemoryCoordinator
         }
 
         // Skip a settings or tool window holding what the user entered and closing would lose (an in-window editor open,
-        // a hotkey being recorded, frames added, a trim selection made, edited OCR text).
+        // a hotkey being recorded, frames or images added, a trim selection made, edited OCR text, QR code text).
         if (HasUserInputToLose(window))
         {
             return IdleWindowAutoHideAction.Skip;
@@ -586,6 +599,14 @@ internal static partial class IdleMemoryCoordinator
                     ShareX.Tools.AnimatedGifTrimmerViewModel gifTrimmer => gifTrimmer.CanTrim,
                     ShareX.Tools.VideoTrimmerViewModel videoTrimmer => videoTrimmer.CanTrim,
                     ShareX.Tools.OCRViewModel ocr => ocr.HasUserEdits,
+                    // The image tools hold a list of images the user built.
+                    ShareX.Tools.ImageCombinerViewModel combiner => combiner.HasImages,
+                    ShareX.Tools.ImageConverterViewModel converter => converter.HasImages,
+                    ShareX.Tools.ImageResizerViewModel resizer => resizer.HasImages,
+                    ShareX.Tools.ImageThumbnailerViewModel thumbnailer => thumbnailer.HasImages,
+                    ShareX.Tools.ImageWatermarkViewModel watermark => watermark.HasImages,
+                    // Typed text (or text filled in for the user: kept too, the safe side).
+                    ShareX.Tools.QRCodeViewModel qrCode => !string.IsNullOrEmpty(qrCode.Text),
                     _ => false
                 }
             };
