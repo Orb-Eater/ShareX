@@ -527,6 +527,28 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
         /// </summary>
         public bool IsLoadingToolOptions => _loadingOptionsDepth > 0;
 
+        /// <summary>
+        /// Raises <see cref="IsLoadingToolOptions"/> until disposed, so the values of a selected annotation can be shown
+        /// in the toolbar without being saved as a tool's defaults: selecting a shape is not a change the user made.
+        /// </summary>
+        internal IDisposable ShowSelectedAnnotationOptions()
+        {
+            _loadingOptionsDepth++;
+            return new LoadingOptionsScope(this);
+        }
+
+        private sealed class LoadingOptionsScope(MainViewModel owner) : IDisposable
+        {
+            private MainViewModel? _owner = owner;
+
+            public void Dispose()
+            {
+                if (_owner == null) return;
+                _owner._loadingOptionsDepth--;
+                _owner = null;
+            }
+        }
+
         [ObservableProperty]
         private float _effectStrength = 1;
 
