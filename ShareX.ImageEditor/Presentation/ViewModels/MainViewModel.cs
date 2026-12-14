@@ -1184,7 +1184,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
 
             _appVersion = s_cachedAppVersion;
 
-            _isLoadingOptions = true;
+            _loadingOptionsDepth++;
             try
             {
                 OnPropertyChanged(nameof(EffectStrengthMaximum));
@@ -1193,7 +1193,7 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
             }
             finally
             {
-                _isLoadingOptions = false;
+                _loadingOptionsDepth--;
             }
 
             ApplySelectedBackgroundMode();
@@ -1282,37 +1282,26 @@ namespace ShareX.ImageEditor.Presentation.ViewModels
 
             if (!sameToolDefaults)
             {
-                _isLoadingOptions = true;
+                _loadingOptionsDepth++;
                 try
                 {
+                    EditorTool previousTool = ActiveTool;
                     if (prev.LastUsedAnnotationTool != next.LastUsedAnnotationTool)
                     {
                         ActiveTool = GetInitialAnnotationTool();
                     }
-                    TextColor = $"#{_options.TextTextColor.A:X2}{_options.TextTextColor.R:X2}{_options.TextTextColor.G:X2}{_options.TextTextColor.B:X2}";
-                    FillColor = $"#{_options.FillColor.A:X2}{_options.FillColor.R:X2}{_options.FillColor.G:X2}{_options.FillColor.B:X2}";
-                    SelectedColor = $"#{_options.BorderColor.A:X2}{_options.BorderColor.R:X2}{_options.BorderColor.G:X2}{_options.BorderColor.B:X2}";
-                    StrokeWidth = _options.Thickness;
-                    CornerRadius = _options.CornerRadius;
-                    FontSize = _options.TextFontSize;
-                    SelectedFontFamily = NormalizeFontFamily(_options.TextFontFamily);
-                    SelectedBorderStyle = NormalizeBorderStyle(_options.BorderStyle);
-                    SelectedArrowStyle = NormalizeArrowStyle(_options.ArrowStyle);
-                    ShadowEnabled = _options.Shadow;
-                    ShadowColor = _options.ShadowColorHex;
-                    ShadowBlurRadius = _options.ShadowBlurRadius;
-                    ShadowOpacity = _options.ShadowOpacity;
-                    ShadowOffsetX = _options.ShadowOffsetX;
-                    ShadowOffsetY = _options.ShadowOffsetY;
-                    TextBold = _options.TextBold;
-                    TextItalic = _options.TextItalic;
-                    OnPropertyChanged(nameof(EffectStrengthMaximum));
-                    LoadOptionsForTool(ActiveTool);
-                    UpdateToolOptionsVisibility();
+
+                    // Changing ActiveTool already reloads the tool's options and visibility via OnActiveToolChanged.
+                    if (ActiveTool == previousTool)
+                    {
+                        OnPropertyChanged(nameof(EffectStrengthMaximum));
+                        LoadOptionsForTool(ActiveTool);
+                        UpdateToolOptionsVisibility();
+                    }
                 }
                 finally
                 {
-                    _isLoadingOptions = false;
+                    _loadingOptionsDepth--;
                 }
             }
 
