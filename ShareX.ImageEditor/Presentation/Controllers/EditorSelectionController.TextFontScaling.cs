@@ -224,9 +224,17 @@ public partial class EditorSelectionController
         textAnnotation.SetStoredRect(scaledRect.Left, scaledRect.Top, scaledRect.Width, scaledRect.Height);
         textAnnotation.UpdateVisual(outlinedText);
 
-        if (_view.DataContext is MainViewModel vm && Math.Abs(vm.FontSize - scaledFontSize) > 0.001f)
+        if (_view.DataContext is MainViewModel vm)
         {
-            vm.FontSize = scaledFontSize;
+            if (!vm.ToolbarShowsAnnotation(textAnnotation))
+            {
+                // Another tool is active (Step, say): its toolbar size stays, and the size is saved as the Text default.
+                vm.Options.TextFontSize = scaledFontSize;
+            }
+            else if (Math.Abs(vm.FontSize - scaledFontSize) > 0.001f)
+            {
+                vm.FontSize = scaledFontSize;
+            }
         }
 
         _didTextFontScaleDuringDrag = true;
