@@ -1,3 +1,5 @@
+_The numbers on this page were measured on 2026-12-06, on build `75054d7c3`. On 2026-12-19 the three branches below were brought up to the build in daily use since 2026-12-14; its later measurements are in the update on [ShareX/ShareX#8956](https://github.com/ShareX/ShareX/issues/8956)._
+
 # ShareX v22.5.0 (.NET 11) Fork Benchmarks (2026-12-06)
 
 **Note:** AI agents wrote and independently reviewed these changes for a user, with the user's go-ahead. This benchmark summary was generated from real measured runs on the user's PC (Windows 11 x64, dual-monitor NVIDIA desktop, 100 % scaling, Release x64, `.NET 11.0.0`, `TieredPGO=false`). **Real measured numbers only — no simulated 3-hour trims are included.**
