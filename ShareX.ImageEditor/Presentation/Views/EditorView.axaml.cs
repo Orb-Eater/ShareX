@@ -729,7 +729,12 @@ namespace ShareX.ImageEditor.Presentation.Views
                 }
                 else if (e.PropertyName == nameof(MainViewModel.SelectedStepType))
                 {
-                    ApplyStepTypeToAnnotations(vm.SelectedStepType);
+                    // Loading tool options (choosing the Step tool, the reload when a selection ends) only shows the saved
+                    // type; it does not rewrite the steps already on the canvas.
+                    if (!vm.IsLoadingToolOptions)
+                    {
+                        ApplyStepTypeToAnnotations(vm.SelectedStepType);
+                    }
                 }
             }
         }
