@@ -571,7 +571,7 @@ tr.sec td { background: var(--surf-2); font-weight: 700; color: var(--ink); }
   <div>
     <div class="hdr">
       <h1>ShareX v21.0 → 22.5.0 (.NET 11) Speed Fork (2026-12-06)</h1>
-      <span class="meta">base 706503d26 · fork 75054d7c3 · full-speed fbb03911d · 0 conflicts vs develop</span>
+      <span class="meta">base 706503d26 · fork 75054d7c3 · branches updated 2026-12-19: full-speed cfe152db4 · 0 conflicts vs develop</span>
     </div>
     <div class="tagline">
       Real measured numbers only (no simulated 3 h trims) — 2.2–3.2× faster than our v22.4 fork across capture &amp; startup, 151.5× faster copy+save vs Stock v22.5.0, real 3-hour idle soak PASS
@@ -730,7 +730,7 @@ tr.sec td { background: var(--surf-2); font-weight: 700; color: var(--ink); }
     <div class="card">
       <div class="card-head">
         <h2>v22.5.0 (.NET 11) Architecture &amp; Known Limits</h2>
-        <span class="card-sub">95 speed · 26 text-tool · 131 combined commits</span>
+        <span class="card-sub">178 speed · 33 text-tool · 224 combined commits (2026-12-19)</span>
       </div>
       <ul class="feat">
         <li><span class="ic">✓</span><span><b>AVX2 PNG / DIB &amp; Shared Copy+Save:</b> SIMD scanline filtering + direct-to-HGLOBAL AVX2 24-bpp DIB (<b>3.32 ms</b>) + shared single PNG across disk &amp; clipboard (<b>1,729.5 → 11.42 ms</b>, 151.5× vs stock; PrintScreen <b>12.70 ms</b>).</span></li>
@@ -1096,9 +1096,9 @@ const clipItems = [
    'PASS (gap)', '',
    'Alternating stock 706503d26 vs fork 75054d7c3 (2× CPU-overlay rounds + GPU + pipeline; ClipCursor/input stubbed, zero clipboard). Beats stock on every latency metric, pre-capture RAM, burst PWS (−28.9 MB) and post-idle Commit (−60.9%), with known +71.5 MB CPU burst peak Commit trade-off.'],
   ['3 Clean Split Branches (0 conflicts vs ShareX/ShareX:develop)',
-   'full-speed (95), text-tool (26), speed-and-text (131) · 0E/0W (889 files) · 0 privacy hits',
+   'full-speed (178), text-tool (33), speed-and-text (224), updated 2026-12-19 · 0E/0W (889 files) · 0 privacy hits',
    '0E / 0W', '',
-   'full-speed-build-22.5 (fbb03911d), text-tool-22.5 (a0ddcae8f), speed-and-text-22.5 (3d3977fce, 0-byte diff vs 75054d7c3 outside local ShareX.ShellMenu/). Note: full-speed + text-tool conflict in 2 files if merged directly.']
+   'full-speed-build-22.5 (cfe152db4), text-tool-22.5 (89d19fe3b), speed-and-text-22.5 (595c2497e, same code as the build in daily use since 2026-12-14, outside a PC-local context-menu package). Note: full-speed + text-tool conflict in 6 files if merged directly.']
 ];
 const cl = document.getElementById('clipList');
 for (const [k, sub, badge, bcls, src] of clipItems) {
