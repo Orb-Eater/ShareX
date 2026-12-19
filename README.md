@@ -14,9 +14,9 @@ All three branches build with **0 errors / 0 warnings** (`889` files, Release x6
 
 | Fork Branch | Scope | Local Tip | Commits on `v22.5.0` |
 |---|---|---|---:|
-| [`full-speed-build-22.5`](https://github.com/Orb-Eater/ShareX/tree/full-speed-build-22.5) | Pure speed, RAM, DXGI/ANGLE capture, PNG/DIB, idle memory & bug fixes (no Text tool, no mouse hotkeys, no Win11 context menu, no optional scrolling-capture extras) | `2d3374d5a` | 180 |
+| [`full-speed-build-22.5`](https://github.com/Orb-Eater/ShareX/tree/full-speed-build-22.5) | Pure speed, RAM, DXGI/ANGLE capture, PNG/DIB, idle memory & bug fixes (no Text tool, no mouse hotkeys, no Win11 context menu; carries the scrolling-capture .tif auto-save and Escape-cancel that later speed work is built on) | `5da211cf4` | 185 |
 | [`text-tool-22.5`](https://github.com/Orb-Eater/ShareX/tree/text-tool-22.5) | Pure Image Editor UX features (WYSIWYG Text tool, Alt + drag font scaling, clickable strength slider, overlay `Tab`-in-text guard, auto-save/copy on exit, recent-capture hotkey, open-text-on-close fix, Text tool values fix) | `89d19fe3b` | 33 |
-| [`speed-and-text-22.5`](https://github.com/Orb-Eater/ShareX/tree/speed-and-text-22.5) | Combined everyday build (speed + Text tool + dormant mouse side-button hotkeys + optional scrolling-capture extras; same code as the build in daily use since 2026-12-14, outside a PC-local context-menu package) | `595c2497e` | 224 *(non-merge)* |
+| [`speed-and-text-22.5`](https://github.com/Orb-Eater/ShareX/tree/speed-and-text-22.5) | Combined everyday build (speed + Text tool + dormant mouse side-button hotkeys; same code as the build in daily use since 2026-12-14, outside a PC-local context-menu package) | `595c2497e` | 224 *(non-merge)* |
 
 *(Branch tips and counts updated 2026-12-19. The results below are from the 2026-12-06 build.)*
 
