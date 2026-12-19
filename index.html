@@ -571,7 +571,7 @@ tr.sec td { background: var(--surf-2); font-weight: 700; color: var(--ink); }
   <div>
     <div class="hdr">
       <h1>ShareX v21.0 → 22.5.0 (.NET 11) Speed Fork (2026-12-06)</h1>
-      <span class="meta">base 706503d26 · fork 75054d7c3 · branches updated 2026-12-19: full-speed cfe152db4 · 0 conflicts vs develop</span>
+      <span class="meta">base 706503d26 · fork 75054d7c3 · branches updated 2026-12-19: full-speed 2d3374d5a · 0 conflicts vs develop</span>
     </div>
     <div class="tagline">
       Real measured numbers only (no simulated 3 h trims) — 2.2–3.2× faster than our v22.4 fork across capture &amp; startup, 151.5× faster copy+save vs Stock v22.5.0, real 3-hour idle soak PASS
@@ -730,7 +730,7 @@ tr.sec td { background: var(--surf-2); font-weight: 700; color: var(--ink); }
     <div class="card">
       <div class="card-head">
         <h2>v22.5.0 (.NET 11) Architecture &amp; Known Limits</h2>
-        <span class="card-sub">178 speed · 33 text-tool · 224 combined commits (2026-12-19)</span>
+        <span class="card-sub">95 speed · 26 text-tool · 131 combined commits (2026-12-06 build; 180 · 33 · 224 on the 2026-12-19 branches)</span>
       </div>
       <ul class="feat">
         <li><span class="ic">✓</span><span><b>AVX2 PNG / DIB &amp; Shared Copy+Save:</b> SIMD scanline filtering + direct-to-HGLOBAL AVX2 24-bpp DIB (<b>3.32 ms</b>) + shared single PNG across disk &amp; clipboard (<b>1,729.5 → 11.42 ms</b>, 151.5× vs stock; PrintScreen <b>12.70 ms</b>).</span></li>
@@ -739,7 +739,7 @@ tr.sec td { background: var(--surf-2); font-weight: 700; color: var(--ink); }
         <li><span class="ic">✓</span><span><b>64 MB Capture Hot-Set &amp; Idle Trim:</b> pins up to 64 MB of capture pages to prevent HDD page-file wake stalls while cutting pre-capture PWS to <b>8.3 MB</b> and post-20 s Commit by <b>−60.9%</b> (<code>195.6 vs 499.8 MB</code>). Real 3 h soak stayed flat (<code>+7.1 MB</code>, GPU Local <code>29.4 MB</code> flat 5–180 m).</span></li>
         <li><span class="ic">✓</span><span><b>Dec 5 Fixes &amp; Editor UX:</b> <code>keeper-lock</code>, <code>editor-open-errors</code>, <code>angle-dispose</code>, <code>hotset-overflow</code>, <code>MemoryGrowthLog</code>, JPEG <code>&gt;65,500 px</code> guard, Region <code>Esc</code>, scrolling fixes, WYSIWYG Text tool + <code>W1D-M1</code>.</span></li>
         <li><span class="ic open">○</span><span><b>Dec 5 &amp; Dec 6/7 live memory trace:</b> <small>Prior build <code>aeeea2a27</code> hit 157–161 GB commit once (unreproduced, cause unproven; 2 bitmap exceptions). On <code>75054d7c3</code> S1 (20:13–00:32), one <code>Memory growth:</code> line fired at 23:28:33 (<code>1,289 MB</code> commit, <code>436 MB</code> block, <code>437 MB</code> GPU local, <code>0</code> leak-signature blocks <em>in that line</em> after <code>9,081</code> keeper frames), peaked <code>1,514 MB</code> (23:35), dipped <code>390 MB</code> (23:36–23:38), plateaued <code>516→844→1,013→990 MB</code> after Photo Editor opened (23:41), with one transient <code>1,361 MB</code> spike (00:26, <code>10.56 MB × 30</code> → <code>×3</code>, cause unchecked). S2 (00:33–01:37, ending <code>210.6 MB</code>) + 47 min on a local child sharing the same core (01:37–02:24, ending <code>331.8 MB</code>, <code>29.6 MB</code> GPU local) had <code>0</code> triggers / <code>0</code> <code>10.56</code>/<code>37.81 MB</code> blocks.</small></span></li>
-        <li><span class="ic open">○</span><span><b>Known limits &amp; caveats:</b> <small>Restart ShareX if <code>dwm.exe</code> restarts; <code>+71.5 MB</code> CPU burst peak commit; <code>31</code> Low review faults + <code>18</code> accepted trade-offs remain open; uses <code>TieredPGO=false</code>, <code>VirtualUnlock</code>, <code>NtQuerySystemInformation</code> (Store-cert hazard), and Stage 7B ON while live DWM gate stays open; <code>full-speed</code> + <code>text-tool</code> conflict in 2 files if merged directly; transparent PNGs fall back to single-core Skia (<code>340–450 ms</code> at 6200×1920); untested on HDR, AMD/Intel GPUs, ARM64, mixed-DPI hotplug, and native Linux/macOS.</small></span></li>
+        <li><span class="ic open">○</span><span><b>Known limits &amp; caveats:</b> <small>Restart ShareX if <code>dwm.exe</code> restarts; <code>+71.5 MB</code> CPU burst peak commit; <code>31</code> Low review faults + <code>18</code> accepted trade-offs remain open; uses <code>TieredPGO=false</code>, <code>VirtualUnlock</code>, <code>NtQuerySystemInformation</code> (Store-cert hazard), and Stage 7B ON while live DWM gate stays open; <code>full-speed</code> + <code>text-tool</code> conflict in 2 files on the 2026-12-06 branches (6 files on the 2026-12-19 ones) if merged directly; transparent PNGs fall back to single-core Skia (<code>340–450 ms</code> at 6200×1920); untested on HDR, AMD/Intel GPUs, ARM64, mixed-DPI hotplug, and native Linux/macOS.</small></span></li>
       </ul>
     </div>
   </div>
@@ -772,7 +772,7 @@ tr.sec td { background: var(--surf-2); font-weight: 700; color: var(--ink); }
   </div>
 
   <p class="note" style="text-align:center; margin-top:4px;">
-    Changes were written and independently reviewed by AI agents for a user, with the user's go-ahead. Source: <a href="https://github.com/Orb-Eater/ShareX" style="color:var(--info-foreground);text-decoration:none;">github.com/Orb-Eater/ShareX</a> (upstream base <code>ShareX/ShareX</code> v22.5.0 <code>706503d26</code> · GPL v3) · Updated 2026-12-07.
+    Changes were written and independently reviewed by AI agents for a user, with the user's go-ahead. Source: <a href="https://github.com/Orb-Eater/ShareX" style="color:var(--info-foreground);text-decoration:none;">github.com/Orb-Eater/ShareX</a> (upstream base <code>ShareX/ShareX</code> v22.5.0 <code>706503d26</code> · GPL v3) · Updated 2026-12-07; branch facts and dated note updated 2026-12-19.
   </p>
 </div>
 
@@ -1096,9 +1096,9 @@ const clipItems = [
    'PASS (gap)', '',
    'Alternating stock 706503d26 vs fork 75054d7c3 (2× CPU-overlay rounds + GPU + pipeline; ClipCursor/input stubbed, zero clipboard). Beats stock on every latency metric, pre-capture RAM, burst PWS (−28.9 MB) and post-idle Commit (−60.9%), with known +71.5 MB CPU burst peak Commit trade-off.'],
   ['3 Clean Split Branches (0 conflicts vs ShareX/ShareX:develop)',
-   'full-speed (178), text-tool (33), speed-and-text (224), updated 2026-12-19 · 0E/0W (889 files) · 0 privacy hits',
+   'full-speed (180), text-tool (33), speed-and-text (224), updated 2026-12-19 · 0E/0W (889 files) · 0 privacy hits',
    '0E / 0W', '',
-   'full-speed-build-22.5 (cfe152db4), text-tool-22.5 (89d19fe3b), speed-and-text-22.5 (595c2497e, same code as the build in daily use since 2026-12-14, outside a PC-local context-menu package). Note: full-speed + text-tool conflict in 6 files if merged directly.']
+   'full-speed-build-22.5 (2d3374d5a), text-tool-22.5 (89d19fe3b), speed-and-text-22.5 (595c2497e, same code as the build in daily use since 2026-12-14, outside a PC-local context-menu package). Note: full-speed + text-tool conflict in 6 files if merged directly.']
 ];
 const cl = document.getElementById('clipList');
 for (const [k, sub, badge, bcls, src] of clipItems) {

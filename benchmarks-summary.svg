@@ -29,7 +29,7 @@
 
   <!-- Header -->
   <text x="24" y="30" class="title">ShareX v21.0 → 22.5.0 (.NET 11) Speed Fork (2026-12-06)</text>
-  <text x="24" y="47" class="val-hi">Real measured numbers only (no simulated 3 h trims) · fork 75054d7c3 · full-speed fbb03911d · 3 h soak PASS</text>
+  <text x="24" y="47" class="val-hi">Real measured numbers only (no simulated 3 h trims) · fork 75054d7c3 (2026-12-06) · 3 h soak PASS</text>
   <text x="24" y="61" class="sub">Windows 11 x64 · Dual-monitor NVIDIA · Dec 6 ABBA + live 75054d7c3 logs + Nov 26 baselines · Shorter bars = faster / lower RAM</text>
 
   <!-- Legend -->
