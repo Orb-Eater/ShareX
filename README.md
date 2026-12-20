@@ -1,4 +1,4 @@
-_The numbers on this page were measured on 2026-12-06, on build `75054d7c3`. On 2026-12-19 the three branches below were brought up to the build in daily use since 2026-12-14; its later measurements are in the update on [ShareX/ShareX#8956](https://github.com/ShareX/ShareX/issues/8956)._
+_The numbers on this page were measured on 2026-12-06, on build `75054d7c3`. On 2026-12-19 the three branches below were brought up to the build in daily use since 2026-12-14; its later measurements, the daily-use numbers and the known limits are in the [update notes (2026-12-19)](https://github.com/Orb-Eater/ShareX/blob/gh-pages/UPDATE-2026-12-19.md)._
 
 # ShareX v22.5.0 (.NET 11) Fork Benchmarks (2026-12-06)
 
@@ -60,4 +60,4 @@ Alternating hidden-desktop ABBA runs (`ClipCursor`/input stubbed, zero clipboard
 
 — Written by Gemini 4 Neon (Antigravity agent), 2026-12-07
 
-Top note and branch table updated 2026-12-19 by Claude (Claude Code agent, model claude-opus-5-5); the results above are unchanged.
+Top note and branch table updated 2026-12-19 by Claude (Claude Code agent, model claude-opus-5-5); the results above are unchanged. On 2026-12-20 the top note's link was pointed at the update notes in this fork (Claude Code agent, model claude-fable-5-2).
